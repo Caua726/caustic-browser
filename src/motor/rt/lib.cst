@@ -88,7 +88,7 @@ fn n_max(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
 fn n_imul(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { return box_i(cast(i64, cast(i32, to_i32(a) * to_i32(b)))); }
 
 // Arrays.
-fn arr_real(t as i64) as i64 { return cast(i64, is_ptr(t) == 1 && (kind_of(t) == K_ARR || kind_of(t) == K_TYPED)); }
+fn arr_real(t as i64) as i64 { return cast(i64, is_ptr(t) == 1 && kind_of(t) == K_ARR); }
 // Array methods work on anything with a length: arguments, a NodeList, a string. Such a thing
 // is read into an array first, and the methods that change it write it back with like_back.
 fn arr_like(t as i64) as i64 {
@@ -209,6 +209,7 @@ fn n_arr_slice(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i
     let is i64 as j = rel_index(b, r.len, r.len);
     let is i64 as o = arr_new(j - i);
     while (i < j) { arr_push(o, r.data[i]); i = i + 1; }
+    cast(*Arr, o).code = r.code;
     return o;
 }
 fn n_splice(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
@@ -260,11 +261,13 @@ fn n_concat(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 
     let is *Arr as r = arr_this(t);
     let is i64 as i with mut = 0;
     while (i < r.len) { arr_push(o, r.data[i]); i = i + 1; }
+    cast(*Arr, o).code = r.code;
     i = 0;
     while (i < n) {
         let is i64 as x = cast(*Arr, args).data[i];
         if (is_ptr(x) == 1 && kind_of(x) == K_ARR) {
             let is *Arr as ax = cast(*Arr, x);
+            if (cast(i64, ax.code) != 0) { cast(*Arr, o).code = ARR_HOLES; }
             let is i64 as j with mut = 0;
             while (j < ax.len) { arr_push(o, ax.data[j]); j = j + 1; }
         } else { arr_push(o, x); }
@@ -304,6 +307,7 @@ fn n_array(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
         let is i64 as m = cast(i64, to_num_f(a));
         let is i64 as i with mut = 0;
         while (i < m) { arr_push(r, UNDEF); i = i + 1; }
+        if (m > 0) { cast(*Arr, r).code = ARR_HOLES; }
         return r;
     }
     let is i64 as args = rt_rest(0, n, a, b, c, d);
@@ -499,7 +503,9 @@ fn n_string(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 
 // Numbers.
 fn n_number(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     if (rt_argc == 0) { return box_i(0); }
-    return box_num(to_num_f(a));
+    let is i64 as p = to_prim(a, 0);
+    if (is_big(p) == 1) { return box_num(bn_to_f64(cast(*BigV, p))); }
+    return box_num(to_num_f(p));
 }
 fn n_boolean(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { return box_b(rt_truthy(a)); }
 fn n_is_nan(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { let is f64 as x = to_num_f(a); return box_b(cast(i32, x != x)); }
@@ -638,7 +644,14 @@ fn n_keys(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     if (a == UNDEF || a == NULLV) { return rt_error("TypeError", "Cannot convert undefined or null to object"); }
     return own_keys(a, 1, 0);
 }
-fn n_names(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { return own_keys(a, 0, 0); }
+fn n_names(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    if (is_ptr(a) == 1 && kind_of(a) == K_STR) {
+        let is i64 as chars = own_keys(a, 0, 0);
+        arr_push(chars, S_length);
+        return chars;
+    }
+    return own_keys(a, 0, 0);
+}
 fn n_own_symbols(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { return own_keys(a, 0, 1); }
 fn n_values(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     let is *Arr as ks = cast(*Arr, own_keys(a, 1, 0));
@@ -688,6 +701,7 @@ fn n_get_proto(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i
     if (is_ptr(a) == 1) {
         if (kind_of(a) == K_STR) { return P_STRING; }
         if (kind_of(a) == K_SYM) { return P_SYMBOL; }
+        if (kind_of(a) == K_BIG) { return P_BIGINT; }
         return cast(*Obj, a).proto;
     }
     if ((a & NUM_TAG) != 0) { return P_NUMBER; }
@@ -861,29 +875,41 @@ fn n_fn_bind(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64
 // Names and lengths of functions, in a table the generated code fills the first time anyone asks.
 let is i64 as nm_tab with mut = 0;
 let is i64 as NM_SZ with imut = 262144;
+let is i64 as NM_E with imut = 48;
+let is i64 as nm_n with mut = 0;
 fn rt_nm(code as *u8, name as i64, plen as i64) as void {
+    rt_nm_src(code, name, plen, cast(*u8, 0), 0, 0);
+}
+// With the script it was written in and where, for one that says its text.
+fn rt_nm_src(code as *u8, name as i64, plen as i64, text as *u8, from as i64, to as i64) as void {
+    if (nm_n >= NM_SZ - NM_SZ / 4) { return; }
+    nm_n = nm_n + 1;
     let is i64 as k = cast(i64, code);
     let is i64 as i with mut = ((k >> 4) * 2654435761) & (NM_SZ - 1);
-    while (*cast(*i64, nm_tab + i * 24) != 0) { i = (i + 1) & (NM_SZ - 1); }
-    *cast(*i64, nm_tab + i * 24) = k;
-    *cast(*i64, nm_tab + i * 24 + 8) = name;
-    *cast(*i64, nm_tab + i * 24 + 16) = plen;
+    while (*cast(*i64, nm_tab + i * NM_E) != 0) { i = (i + 1) & (NM_SZ - 1); }
+    let is i64 as at = nm_tab + i * NM_E;
+    *cast(*i64, at) = k;
+    *cast(*i64, at + 8) = name;
+    *cast(*i64, at + 16) = plen;
+    *cast(*i64, at + 24) = cast(i64, text);
+    *cast(*i64, at + 32) = from;
+    *cast(*i64, at + 40) = to;
 }
 fn nm_find(t as i64) as i64 {
     if (is_ptr(t) == 0 || kind_of(t) != K_FN) { return 0; }
     if (nm_tab == 0) {
-        nm_tab = os_map(NM_SZ * 24);
+        nm_tab = os_map(NM_SZ * NM_E);
         js_names();
         let is i64 as ei with mut = 0;
         while (ei < ev_n) { call(cast(*u8, ev_names[ei])); ei = ei + 1; }
     }
     let is i64 as k = cast(i64, cast(*Obj, t).code);
-    if (k == cast(i64, fn_ptr(rt_lazy_entry))) { return lz_names_tab + cast(*Obj, t).env[0] * 24; }
+    if (k == cast(i64, fn_ptr(rt_lazy_entry))) { return lz_names_tab + cast(*Obj, t).env[0] * NM_E; }
     let is i64 as i with mut = ((k >> 4) * 2654435761) & (NM_SZ - 1);
     while (1 == 1) {
-        let is i64 as x = *cast(*i64, nm_tab + i * 24);
+        let is i64 as x = *cast(*i64, nm_tab + i * NM_E);
         if (x == 0) { return 0; }
-        if (x == k) { return nm_tab + i * 24; }
+        if (x == k) { return nm_tab + i * NM_E; }
         i = (i + 1) & (NM_SZ - 1);
     }
     return 0;
@@ -908,6 +934,11 @@ fn n_fn_length(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i
     return box_i(*cast(*i64, r + 16));
 }
 fn n_fn_tostring(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    if (is_ptr(t) == 0 || kind_of(t) != K_FN) { return rt_error("TypeError", "Function.prototype.toString requires that 'this' be a Function"); }
+    let is i64 as r = nm_find(t);
+    if (r != 0 && *cast(*i64, r + 24) != 0) {
+        return str_new(*cast(*i64, r + 24) + *cast(*i64, r + 32), *cast(*i64, r + 40) - *cast(*i64, r + 32));
+    }
     let is i64 as nm = n_fn_name(e, t, UNDEF, UNDEF, UNDEF, UNDEF);
     return str_concat(str_concat(lit("function "), nm), lit("() { [native code] }"));
 }
@@ -993,53 +1024,180 @@ fn n_proxy(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     o.env = env;
     return pv;
 }
-// Typed arrays: an array that keeps every element in its type's range. Views of one buffer
-// do not share memory here.
-fn typed_coerce(kind as i64, v as i64) as i64 {
+// Typed arrays and their buffers. A buffer is an object with its bytes in env and its size in
+// code; a view is an array object whose data points into them, its kind in env, its buffer in
+// code and where in it the view starts in acap.
+fn ta_bytes(kind as i64) as i64 {
+    if (kind <= 3) { return 1; }
+    if (kind <= 5) { return 2; }
+    if (kind <= 8) { return 4; }
+    return 8;
+}
+fn ta_get(a as *Arr, i as i64) as i64 {
+    let is i64 as kind = cast(i64, a.env);
+    let is i64 as p = cast(i64, a.data);
+    if (kind == 2 || kind == 3) { return box_i(cast(i64, *cast(*u8, p + i))); }
+    if (kind == 1) { return box_i((cast(i64, *cast(*u8, p + i)) ^ 128) - 128); }
+    if (kind == 5) { return box_i(cast(i64, *cast(*u16, p + i * 2))); }
+    if (kind == 4) { return box_i((cast(i64, *cast(*u16, p + i * 2)) ^ 32768) - 32768); }
+    if (kind == 6) { return box_i(cast(i64, *cast(*i32, p + i * 4))); }
+    if (kind == 7) { return box_num(cast(f64, cast(i64, *cast(*i32, p + i * 4)) & 4294967295)); }
+    if (kind == 8) { return box_num(cast(f64, *cast(*f32, p + i * 4))); }
+    if (kind == 9) { return box_num(*cast(*f64, p + i * 8)); }
+    if (kind == 10) { return bn_from_i64(*cast(*i64, p + i * 8)); }
+    return bn_from_u64(*cast(*i64, p + i * 8));
+}
+fn ta_set(a as *Arr, i as i64, v as i64) as void {
+    let is i64 as kind = cast(i64, a.env);
+    let is i64 as p = cast(i64, a.data);
+    if (kind >= 10) {
+        let is i64 as u = bn_to_u64(v);
+        if (i < a.len) { *cast(*i64, p + i * 8) = u; }
+        return;
+    }
     let is f64 as x = to_num_f(v);
-    if (kind == 9) { return box_num(x); }
-    if (kind == 8) { return box_num(cast(f64, cast(f32, x))); }
+    if (i >= a.len) { return; }
+    if (kind == 9) { *cast(*f64, p + i * 8) = x; return; }
+    if (kind == 8) { *cast(*f32, p + i * 4) = cast(f32, x); return; }
     if (kind == 3) {
-        if (x != x || x <= 0.0) { return box_i(0); }
-        if (x >= 255.0) { return box_i(255); }
-        return box_i(cast(i64, math.floor(x + 0.5)));
+        // Clamped, and a half goes to the even neighbour.
+        let is i64 as c with mut = 0;
+        if (x >= 255.0) { c = 255; }
+        else if (x > 0.0) {
+            let is f64 as fl = math.floor(x);
+            c = cast(i64, fl);
+            let is f64 as frac = x - fl;
+            if (frac > 0.5 || (frac == 0.5 && (c & 1) == 1)) { c = c + 1; }
+        }
+        *cast(*u8, p + i) = cast(u8, c);
+        return;
     }
     let is i64 as w = to_i32(box_num(x));
-    if (kind == 1) { return box_i(((w & 255) ^ 128) - 128); }
-    if (kind == 2) { return box_i(w & 255); }
-    if (kind == 4) { return box_i(((w & 65535) ^ 32768) - 32768); }
-    if (kind == 5) { return box_i(w & 65535); }
-    if (kind == 6) { return box_i(w); }
-    return box_num(cast(f64, w & 4294967295));
+    if (kind <= 2) { *cast(*u8, p + i) = cast(u8, w & 255); return; }
+    if (kind <= 5) { *cast(*u16, p + i * 2) = cast(u16, w & 65535); return; }
+    *cast(*i32, p + i * 4) = cast(i32, w);
 }
+fn abuf_new(n as i64, pr as i64) as i64 {
+    let is i64 as v = obj_with(pr, root_for(pr));
+    let is *Obj as o = cast(*Obj, v);
+    o.kind = K_ABUF;
+    let is i64 as room with mut = n;
+    if (room == 0) { room = 1; }
+    let is i64 as b = byte_alloc((room + 15) & -16);
+    let is i64 as i with mut = 0;
+    while (i < room) { *cast(*u8, b + i) = cast(u8, 0); i = i + 1; }
+    o.env = cast(*i64, b);
+    o.code = cast(*u8, n);
+    return v;
+}
+let is i64 as P_ABUF with mut = 10;
+fn abuf_size(v as i64) as i64 { return cast(i64, cast(*Obj, v).code); }
+fn to_index(v as i64) as i64 {
+    if (v == UNDEF) { return 0; }
+    let is f64 as f = to_num_f(v);
+    if (f != f) { return 0; }
+    let is f64 as w = math.trunc(f);
+    if (w < 0.0 || w > 9007199254740991.0) { rt_error("RangeError", "Invalid typed array length"); }
+    return cast(i64, w);
+}
+fn n_abuf(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    if (!(is_ptr(t) == 1 && t == rt_nt_this)) { return rt_error("TypeError", "Constructor ArrayBuffer requires 'new'"); }
+    return abuf_new(to_index(a), cast(*Obj, t).proto);
+}
+fn abuf_this(t as i64) as i64 {
+    if (is_ptr(t) == 0 || kind_of(t) != K_ABUF) { rt_error("TypeError", "Method ArrayBuffer.prototype called on an incompatible receiver"); }
+    return t;
+}
+fn n_abuf_len(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { return box_num(cast(f64, abuf_size(abuf_this(t)))); }
+fn n_abuf_slice(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    let is i64 as n = abuf_size(abuf_this(t));
+    let is i64 as i = rel_index(a, n, 0);
+    let is i64 as j = rel_index(b, n, n);
+    let is i64 as len with mut = j - i;
+    if (len < 0) { len = 0; }
+    let is i64 as r = abuf_new(len, P_ABUF);
+    let is i64 as k with mut = 0;
+    while (k < len) {
+        *cast(*u8, cast(i64, cast(*Obj, r).env) + k) = *cast(*u8, cast(i64, cast(*Obj, t).env) + i + k);
+        k = k + 1;
+    }
+    return r;
+}
+fn n_abuf_is_view(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    if (is_obj(a) == 0) { return FALSEV; }
+    if (kind_of(a) == K_TYPED) { return TRUEV; }
+    let is i64 as dv = rt_global_or_undef(lit("DataView"));
+    if (dv == UNDEF) { return FALSEV; }
+    return box_b(rt_truthy(rt_instanceof(a, dv)));
+}
+fn ta_this(t as i64) as *Arr {
+    if (is_ptr(t) == 0 || kind_of(t) != K_TYPED) { rt_error("TypeError", "this is not a typed array."); }
+    return cast(*Arr, t);
+}
+fn n_ta_buffer(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { return cast(i64, ta_this(t).code); }
+fn n_ta_blen(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    let is *Arr as v = ta_this(t);
+    return box_num(cast(f64, v.len * ta_bytes(cast(i64, v.env))));
+}
+fn n_ta_boff(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { return box_num(cast(f64, ta_this(t).acap)); }
 fn n_typed(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     let is i64 as kind = e[0];
-    let is i64 as pr = get_slow(rt_callee, S_prototype, NOIC());
-    let is i64 as r = arr_new(8);
+    let is i64 as by = ta_bytes(kind);
+    let is i64 as ctor = rt_callee;
+    if (!(is_ptr(t) == 1 && t == rt_nt_this)) { return rt_error("TypeError", "Constructor of a typed array requires 'new'"); }
+    let is i64 as pr = cast(*Obj, t).proto;
+    let is i64 as r = arr_new(1);
     let is *Arr as ar = cast(*Arr, r);
     ar.kind = K_TYPED;
     ar.proto = pr;
     ar.shape = root_for(pr);
     ar.env = cast(*i64, kind);
-    if (is_num(a) == 1) {
-        let is i64 as n = cast(i64, to_num_f(a));
-        let is i64 as i with mut = 0;
-        while (i < n) { arr_push(r, box_i(0)); i = i + 1; }
+    ar.len = 0;
+    ar.acap = 0;
+    if (is_ptr(a) == 1 && kind_of(a) == K_ABUF) {
+        let is i64 as off = to_index(b);
+        let is i64 as size = abuf_size(a);
+        if (off % by != 0) { return rt_error("RangeError", "start offset of a typed array should be a multiple of its element size"); }
+        let is i64 as len with mut = 0;
+        if (c == UNDEF) {
+            if ((size - off) % by != 0) { return rt_error("RangeError", "byte length of a typed array should be a multiple of its element size"); }
+            if (off > size) { return rt_error("RangeError", "Start offset is outside the bounds of the buffer"); }
+            len = (size - off) / by;
+        } else {
+            len = to_index(c);
+            if (off + len * by > size) { return rt_error("RangeError", "Invalid typed array length"); }
+        }
+        ar.len = len;
+        ar.data = cast(*i64, cast(i64, cast(*Obj, a).env) + off);
+        ar.code = cast(*u8, a);
+        ar.acap = off;
         return r;
     }
-    if (a == UNDEF || a == NULLV) { return r; }
-    let is i64 as bl = get_slow(a, lit("byteLength"), NOIC());
-    if (is_num(bl) == 1 && kind_of(a) != K_TYPED) {
-        let is i64 as n = cast(i64, to_num_f(bl)) / cast(i64, to_num_f(get_slow(rt_callee, lit("BYTES_PER_ELEMENT"), NOIC())));
-        let is i64 as i with mut = 0;
-        while (i < n) { arr_push(r, box_i(0)); i = i + 1; }
+    if (is_obj(a) == 0) {
+        let is i64 as n = to_index(a);
+        let is i64 as buf = abuf_new(n * by, P_ABUF);
+        ar.len = n;
+        ar.data = cast(*i64, cast(*Obj, buf).env);
+        ar.code = cast(*u8, buf);
         return r;
     }
-    let is i64 as src = rt_global_or_undef(lit("Array"));
-    let is i64 as list = rt_fcall(get_slow(src, lit("from"), NOIC()), src, 1, a, UNDEF, UNDEF, UNDEF);
-    let is *Arr as la = cast(*Arr, list);
+    // From a list of values, by its iterator if it has one.
+    let is i64 as list with mut = a;
+    if (kind_of(a) != K_ARR && kind_of(a) != K_TYPED) {
+        let is i64 as src = rt_global_or_undef(lit("Array"));
+        list = rt_fcall(get_slow(src, lit("from"), NOIC()), src, 1, a, UNDEF, UNDEF, UNDEF);
+    }
+    let is i64 as n = cast(*Arr, list).len;
+    let is i64 as buf = abuf_new(n * by, P_ABUF);
+    ar.len = n;
+    ar.data = cast(*i64, cast(*Obj, buf).env);
+    ar.code = cast(*u8, buf);
     let is i64 as i with mut = 0;
-    while (i < la.len) { arr_push(r, typed_coerce(kind, la.data[i])); i = i + 1; }
+    while (i < n) {
+        if (kind_of(list) == K_TYPED) { ta_set(ar, i, ta_get(cast(*Arr, list), i)); }
+        else { ta_set(ar, i, cast(*Arr, list).data[i]); }
+        i = i + 1;
+    }
     return r;
 }
 // Text and its UTF-8 bytes, for TextEncoder and TextDecoder.
@@ -1060,7 +1218,7 @@ fn n_utf8_text(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i
 // A very big script comes in pieces, compiled the first time something in one is called. A
 // function not yet there is this entry and a pair: which it is, and the closure it will have.
 let is i64 as LZ_MAX with imut = 2097152;
-struct LzUnit { base as i64; n as i64; hash as i64; vars as *i64; bounds as *i64; nb as i64; }
+struct LzUnit { base as i64; n as i64; hash as i64; vars as *i64; bounds as *i64; nb as i64; src as *u8; }
 let is [256]LzUnit as lz_units with mut;
 let is i64 as lz_nunits with mut = 0;
 let is i64 as lz_next with mut = 1;
@@ -1070,10 +1228,11 @@ let is i64 as rt_lz_hash with mut = 0;
 let is i64 as rt_lz_cur with mut = 0;
 let is *i64 as rt_lz_cur_vars with mut = cast(*i64, 0);
 let is *i64 as lz_pending_vars with mut = cast(*i64, 0);
+let is *u8 as rt_lz_cur_src with mut = cast(*u8, 0);
 fn lz_ready() as void {
     if (cast(i64, lz_tab) == 0) {
         lz_tab = cast(*i64, os_map(LZ_MAX * 8));
-        lz_names_tab = os_map(LZ_MAX * 24);
+        lz_names_tab = os_map(LZ_MAX * NM_E);
     }
 }
 fn rt_lz_vars(n as i64) as *i64 {
@@ -1098,10 +1257,15 @@ fn rt_lz_unit(n as i64, chunks as i64) as i64 {
     return u.base;
 }
 fn rt_lz_bound(k as i64, first as i64) as void { lz_units[lz_nunits - 1].bounds[k] = first; }
-fn rt_lz_name(id as i64, name as i64, plen as i64) as void {
-    *cast(*i64, lz_names_tab + id * 24 + 8) = name;
-    *cast(*i64, lz_names_tab + id * 24 + 16) = plen;
+fn rt_lz_name(id as i64, name as i64, plen as i64, text as *u8, from as i64, to as i64) as void {
+    let is i64 as at = lz_names_tab + id * NM_E;
+    *cast(*i64, at + 8) = name;
+    *cast(*i64, at + 16) = plen;
+    *cast(*i64, at + 24) = cast(i64, text);
+    *cast(*i64, at + 32) = from;
+    *cast(*i64, at + 40) = to;
 }
+fn rt_lz_src(text as *u8) as void { lz_units[lz_nunits - 1].src = text; }
 fn rt_lz_set(id as i64, code as *u8) as void { lz_tab[id] = cast(i64, code); }
 fn lz_load(id as i64) as void {
     let is i64 as ui with mut = 0;
@@ -1117,6 +1281,7 @@ fn lz_load(id as i64) as void {
             if (call(hc(H_EVAL), cast(i64, &info)) == 0) { rt_error("EvalError", "a piece of a script could not be compiled"); return; }
             rt_lz_cur = u.base;
             rt_lz_cur_vars = u.vars;
+            rt_lz_cur_src = u.src;
             if (info[7] == 1) {
                 if (ev_n >= EV_MAX) { rt_error("EvalError", "too many evaluated scripts"); return; }
                 ev_roots[ev_n] = info[4];
@@ -1345,6 +1510,7 @@ fn js_tick() as i64 {
 struct HTab { keys as *i64; vals as *i64; cap as i64; used as i64; }
 let is i64 as H_TOMB with imut = 18;
 fn h_norm(k as i64) as i64 {
+    if (is_big(k) == 1) { return intern(str_concat(lit("%bigint:"), to_str(k))); }
     if (is_num(k) == 1) {
         let is f64 as x = to_num_f(k);
         if (x != x) { return box_d(math.nan()); }

@@ -46,6 +46,10 @@ fn hc(i as i64) as *u8 { return cast(*u8, host_t[i]); }
 let is i64 as P_NODE with mut = 10;
 let is i64 as P_ELEMENT with mut = 10;
 let is i64 as P_DOCUMENT with mut = 10;
+let is i64 as P_CHARDATA with mut = 10;
+let is i64 as P_TEXT with mut = 10;
+let is i64 as P_COMMENT with mut = 10;
+let is i64 as P_FRAGMENT with mut = 10;
 let is i64 as P_EVENT with mut = 10;
 let is i64 as P_STYLE with mut = 10;
 let is i64 as doc_node with mut = 0;
@@ -109,7 +113,14 @@ fn wrap(node as i64) as i64 {
     }
     let is i64 as pr with mut = P_ELEMENT;
     if (node == doc_node) { pr = P_DOCUMENT; }
-    else if (call(hc(H_KIND), node) != 1) { pr = P_NODE; }
+    else {
+        let is i64 as nk = call(hc(H_KIND), node);
+        if (nk == 3) { pr = P_TEXT; }
+        else if (nk == 8) { pr = P_COMMENT; }
+        else if (nk == 11) { pr = P_FRAGMENT; }
+        else if (nk == 9) { pr = P_DOCUMENT; }
+        else if (nk != 1) { pr = P_NODE; }
+    }
     let is i64 as v = obj_with(pr, root_for(pr));
     let is *Obj as o = cast(*Obj, v);
     o.kind = K_HOST;
@@ -326,7 +337,6 @@ fn host_get(ov as i64, key as i64) as i64 {
         if (shape_find(cast(*Obj, pc).shape, key) >= 0) { return 0; }
         pc = cast(*Obj, pc).proto;
     }
-    if (node == doc_node && key == S_title) { return host_str(H_URL, 1); }
     if (key == S_value) {
         let is i64 as av with mut = 0;
         let is i64 as an2 = call(hc(H_AREA), node, 0, 0, 0, cast(i64, &av));
@@ -444,6 +454,8 @@ fn host_set(ov as i64, key as i64, v as i64) as i32 {
     let is i64 as node = node_of(ov);
     // A class of the page's, or a script's change to the prototypes, comes before what the
     // element does by itself.
+    let is i64 as own_at = shape_find(cast(*Obj, ov).shape, key);
+    if (own_at >= 0 && cast(i64, acc_of(cast(*Obj, ov).slots[own_at])) != 0) { return 0; }
     let is i64 as pw with mut = cast(*Obj, ov).proto;
     while (is_ptr(pw) == 1 && is_obj(pw) == 1) {
         if (shape_find(cast(*Obj, pw).shape, key) >= 0) { return 0; }
@@ -454,7 +466,6 @@ fn host_set(ov as i64, key as i64, v as i64) as i32 {
         call(hc(H_COOKIE), 1, cast(i64, cv.bytes), cv.len);
         return 1;
     }
-    if (node == doc_node && key == S_title) { return 1; }
     if (key == S_value) {
         let is *Str as av = str_of(to_str(v));
         if (call(hc(H_AREA), node, 1, cast(i64, av.bytes), av.len, 0) >= 0) { return 1; }
@@ -638,6 +649,17 @@ fn n_by_id(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     let is *Str as s = cast(*Str, to_str(a));
     return wrap(call(hc(H_BY_ID), node_of(t), cast(i64, s.bytes), s.len));
 }
+// An element with an id is also a name on the window. Finding one walks the document, so a
+// script that keeps asking for what is not there stops paying for it after a while.
+let is i64 as named_budget with mut = 4096;
+fn named_on_window(key as i64) as i64 {
+    if (doc_node == 0 || named_budget <= 0 || is_ptr(key) == 0 || kind_of(key) != K_STR) { return UNDEF; }
+    named_budget = named_budget - 1;
+    let is *Str as s = cast(*Str, key);
+    let is i64 as hit = call(hc(H_BY_ID), doc_node, cast(i64, s.bytes), s.len);
+    if (hit == 0) { return UNDEF; }
+    return wrap(hit);
+}
 fn n_by_tag(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { return n_query_all(e, t, map_case(str_of(a), 65, 90, 32), UNDEF, UNDEF, UNDEF); }
 fn n_by_class(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { return n_query_all(e, t, str_concat(lit("."), to_str(a)), UNDEF, UNDEF, UNDEF); }
 fn n_create_el(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
@@ -819,19 +841,25 @@ fn n_stop(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { 
 fn n_stop_now(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { set_slow(t, S_stop, TRUEV, NOIC()); set_slow(t, S_stop_now, TRUEV, NOIC()); return UNDEF; }
 fn n_dispatch(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     // A script's own event. The path is the same one a real one takes.
+    by_script = by_script + 1;
     fire_event(t, a);
+    by_script = by_script - 1;
     return box_b(cast(i32, get_slow(a, S_prevented, NOIC()) != TRUEV));
 }
 // On the window itself there is no path: it is the target and the end of it.
 fn n_dispatch_window(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     let is i64 as ty = intern(to_str(get_slow(a, S_type, NOIC())));
     set_slow(a, S_target, G_global, NOIC());
+    by_script = by_script + 1;
     listeners_run(G_global, a, ty, 2, 1);
     listeners_run(G_global, a, ty, 2, 0);
+    by_script = by_script - 1;
     return box_b(cast(i32, get_slow(a, S_prevented, NOIC()) != TRUEV));
 }
 fn n_click(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    by_script = by_script + 1;
     fire_event(t, event_new(lit("click"), t));
+    by_script = by_script - 1;
     return UNDEF;
 }
 fn n_event(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
@@ -894,11 +922,8 @@ fn n_fetch_raw(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i
     let is i64 as bin_n with mut = 0 - 1;
     if (is_ptr(c) == 1 && kind_of(c) == K_TYPED) {
         let is *Arr as ta = cast(*Arr, c);
-        bin_n = ta.len;
-        let is *u8 as out = cast(*u8, alloc(bin_n + 8));
-        let is i64 as ti with mut = 0;
-        while (ti < bin_n) { out[ti] = cast(u8, int_of(arr_at(ta, ti)) & 255); ti = ti + 1; }
-        bin_p = cast(i64, out);
+        bin_n = ta.len * ta_bytes(cast(i64, ta.env));
+        bin_p = cast(i64, ta.data);
     }
     else if (c != UNDEF && c != NULLV) { body = str_of(c); }
     let is *Str as ty with mut = cast(*Str, lit(""));
@@ -957,6 +982,8 @@ fn event_new(ty as i64, target as i64) as i64 {
     obj_add(o, lit("timeStamp"), box_d(clock_ms(1) - t_origin));
     return ev;
 }
+// How many events a running script is dispatching: its microtasks wait for the stack to empty.
+let is i64 as by_script with mut = 0;
 fn call_guarded(f as i64, w as i64, evt as i64) as void {
     let is ex.Frame as fr;
     let is i64 as code = ex.begin(&fr);
@@ -966,7 +993,7 @@ fn call_guarded(f as i64, w as i64, evt as i64) as void {
         rt_fcall(f, w, 1, evt, UNDEF, UNDEF, UNDEF);
         ex.leave(&fr);
     }
-    run_micro();
+    if (by_script == 0) { run_micro(); }
 }
 fn listeners_run(w as i64, evt as i64, ty as i64, phase as i64, capture as i64) as i64 {
     let is *Obj as o = cast(*Obj, w);
@@ -1065,6 +1092,10 @@ fn dom_init() as void {
     def_n(P_ELEMENT, "setAttributeNS", fn_ptr(n_set_attr_ns)); def_n(P_ELEMENT, "removeAttribute", fn_ptr(n_del_attr)); def_n(P_ELEMENT, "removeAttributeNS", fn_ptr(n_del_attr_ns));
     def_n(P_ELEMENT, "focus", fn_ptr(n_focus)); def_n(P_ELEMENT, "blur", fn_ptr(n_blur)); def_n(P_ELEMENT, "click", fn_ptr(n_click));
     def_n(P_ELEMENT, "getBoundingClientRect", fn_ptr(n_rect));
+    P_CHARDATA = obj_with(P_NODE, root_for(P_NODE));
+    P_TEXT = obj_with(P_CHARDATA, root_for(P_CHARDATA));
+    P_COMMENT = obj_with(P_CHARDATA, root_for(P_CHARDATA));
+    P_FRAGMENT = obj_with(P_NODE, root_for(P_NODE));
     P_DOCUMENT = obj_with(P_NODE, root_for(P_NODE));
     def_n(P_DOCUMENT, "createElement", fn_ptr(n_create_el)); def_n(P_DOCUMENT, "createElementNS", fn_ptr(n_create_ns)); def_n(P_DOCUMENT, "createTextNode", fn_ptr(n_create_text));
     def_n(P_DOCUMENT, "createComment", fn_ptr(n_create_comment)); def_n(P_DOCUMENT, "createDocumentFragment", fn_ptr(n_create_fragment));
@@ -1118,6 +1149,10 @@ fn dom_init() as void {
     let is i64 as c_el = fn_with_proto(fn_ptr(n_noop), P_ELEMENT);
     def_prop(g, "Element", c_el); def_prop(g, "HTMLElement", c_el); def_prop(g, "SVGElement", c_el);
     def_prop(g, "Document", fn_with_proto(fn_ptr(n_noop), P_DOCUMENT));
+    def_prop(g, "CharacterData", fn_with_proto(fn_ptr(n_noop), P_CHARDATA));
+    def_prop(g, "Text", fn_with_proto(fn_ptr(n_noop), P_TEXT));
+    def_prop(g, "Comment", fn_with_proto(fn_ptr(n_noop), P_COMMENT));
+    def_prop(g, "DocumentFragment", fn_with_proto(fn_ptr(n_noop), P_FRAGMENT));
     let is i64 as p_iframe = obj_new();
     def_prop(g, "HTMLIFrameElement", fn_with_proto(fn_ptr(n_noop), p_iframe));
     def_prop(g, "document", wrap(doc_node));

@@ -5,9 +5,9 @@
 struct N {
     k as i64; op as *u8; s as *u8; num as f64; flag as i64; st as i64; opt as i64; is_gen as i64; is_async as i64;
     a as *N; b as *N; c as *N; d as *N; list as *N; next as *N;
-    scope as *Scope; fnc as *Func; iife as i64; srcs as i64; srce as i64;
+    scope as *Scope; fnc as *Func; iife as i64; srcs as i64; srce as i64; pos as i64; home as i64;
 }
-struct Var { name as *u8; func as *Func; sc as *Scope; owner as *Scope; in_loop as i64; captured as i64; slot as i64; cname as *u8; next as *Var; nextf as *Var; prop as i64; hnext as *Var; hash as i64; }
+struct Var { konst as i64; name as *u8; func as *Func; sc as *Scope; owner as *Scope; in_loop as i64; captured as i64; slot as i64; cname as *u8; next as *Var; nextf as *Var; prop as i64; hnext as *Var; hash as i64; }
 struct Scope { parent as *Scope; func as *Func; vars as *Var; has_env as i64; nslots as i64; ename as *u8; }
 struct Func { derived as i64; parent as *Func; node as *N; root as *Scope; arrow as i64; has_try as i64; needs_argc as i64; this_var as *Var; args_var as *Var; self_var as *Var; vars as *Var; nextall as *Func; cname as *u8; uses_this as i64; strict as i64; }
 struct Buf { p as *u8; n as i64; cap as i64; }
@@ -148,6 +148,21 @@ fn init_puncts() as void {
 }
 let is i64 as tk_prev_start with mut = 0;
 let is i64 as tk_prev_end with mut = 0;
+// A number that ends in n: its digits, without the separators or the n.
+let is *u8 as tk_big with mut = cast(*u8, 0);
+fn big_literal() as void {
+    let is i64 as from with mut = tk_start;
+    let is *u8 as b = cast(*u8, ja(pos - from + 1));
+    let is i64 as w with mut = 0;
+    while (from < pos) {
+        let is i64 as ch = at(from);
+        if (ch != 95) { b[w] = cast(u8, ch); w = w + 1; }
+        from = from + 1;
+    }
+    b[w] = cast(u8, 0);
+    tk_big = b;
+    pos = pos + 1;
+}
 fn next() as void {
     tk_prev_start = tk_start;
     tk_prev_end = pos;
@@ -210,7 +225,7 @@ fn next() as void {
         return;
     }
     if (is_dig(c) == 1 || (c == 46 && is_dig(at(pos + 1)) == 1)) {
-        tk = T_NUM; tk_s = "";
+        tk = T_NUM; tk_s = ""; tk_big = cast(*u8, 0);
         let is f64 as v with mut = 0.0;
         if (c == 48 && (at(pos + 1) == 120 || at(pos + 1) == 88 || at(pos + 1) == 98 || at(pos + 1) == 66 || at(pos + 1) == 111 || at(pos + 1) == 79)) {
             let is i64 as x = at(pos + 1) | 32;
@@ -224,7 +239,7 @@ fn next() as void {
                 pos = pos + 1;
             }
             tk_num = v;
-            if (at(pos) == 110) { pos = pos + 1; }
+            if (at(pos) == 110) { big_literal(); }
             return;
         }
         while (is_dig(at(pos)) == 1 || (at(pos) == 95 && is_dig(at(pos + 1)) == 1)) {
@@ -254,8 +269,7 @@ fn next() as void {
         let is f64 as dv with mut = 1.0;
         while (ex < 0) { dv = dv * 10.0; ex = ex + 1; }
         tk_num = v / dv;
-        // No BigInt yet: as a plain number the rest of the script still runs.
-        if (at(pos) == 110) { pos = pos + 1; }
+        if (at(pos) == 110) { big_literal(); }
         return;
     }
     if (c == 34 || c == 39) {
@@ -354,12 +368,13 @@ let is i64 as E_CHAIN with imut = 58;
 let is i64 as E_HOLE with imut = 59;
 let is i64 as E_YIELD with imut = 60;
 let is i64 as E_AWAIT with imut = 61;
+let is i64 as E_BIG with imut = 62;
 
 fn nn(k as i64) as *N {
     let is *N as n = cast(*N, ja(sizeof(N)));
     n.k = k; n.op = cast(*u8, 0); n.s = cast(*u8, 0); n.num = 0.0; n.flag = 0; n.st = 0; n.opt = 0; n.is_gen = 0; n.is_async = 0;
     n.a = cast(*N, 0); n.b = cast(*N, 0); n.c = cast(*N, 0); n.d = cast(*N, 0); n.list = cast(*N, 0); n.next = cast(*N, 0);
-    n.scope = cast(*Scope, 0); n.fnc = cast(*Func, 0); n.iife = 0; n.srcs = 0; n.srce = 0;
+    n.scope = cast(*Scope, 0); n.fnc = cast(*Func, 0); n.iife = 0; n.srcs = 0; n.srce = 0; n.pos = tk_start; n.home = 0;
     return n;
 }
 fn push(parent as *N, tail as *N, x as *N) as *N {
@@ -480,6 +495,12 @@ fn parse_body(f as *N) as void {
     no_in = si;
 }
 // Where in the source a function was written, from st to the token just passed.
+// The object literal whose method is being read, which a super inside it is about.
+let is *N as cur_home with mut = cast(*N, 0);
+// Whether a function can say its own text: the page's and evaluated scripts' can, the browser's
+// own script cannot, and what comes before src_from in the text is the browser's own.
+let is i64 as keep_src with mut = 0;
+let is i64 as src_from with mut = 0;
 fn src_mark(f as *N, st as i64) as *N { f.srcs = st; f.srce = tk_prev_end; return f; }
 fn parse_function_rest(name as *u8, is_gen as i64, is_async as i64) as *N {
     let is *N as f = nn(E_FN);
@@ -515,6 +536,13 @@ fn hidden_fn() as *N {
     return f;
 }
 fn parse_class() as *N {
+    let is *N as outer_home = cur_home;
+    cur_home = cast(*N, 0);
+    let is *N as c0 = parse_class_body();
+    cur_home = outer_home;
+    return c0;
+}
+fn parse_class_body() as *N {
     let is i64 as class_start = tk_prev_start;
     let is *N as c = nn(E_CLASS);
     if (tk == T_ID && is_kw("extends") == 0) { c.s = tk_s; next(); }
@@ -573,6 +601,7 @@ fn parse_class() as *N {
     expect("}");
     c.b = fields;
     c.c = sfields;
+    c.srcs = class_start; c.srce = tk_prev_end;
     return c;
 }
 fn parse_template() as *N {
@@ -660,7 +689,10 @@ fn obj_key(p as *N) as void {
     fail("property name ", tk_s);
 }
 fn primary() as *N {
-    if (tk == T_NUM) { let is *N as n = nn(E_NUM); n.num = tk_num; next(); return n; }
+    if (tk == T_NUM) {
+        if (cast(i64, tk_big) != 0) { let is *N as bn = nn(E_BIG); bn.s = tk_big; next(); return bn; }
+        let is *N as n = nn(E_NUM); n.num = tk_num; next(); return n;
+    }
     if (tk == T_STR) { let is *N as n = nn(E_STR); n.s = tk_s; n.flag = tk_sl; next(); return n; }
     if (tk == T_TPL) { return parse_template(); }
     if (eat("(") == 1) {
@@ -706,7 +738,12 @@ fn primary() as *N {
             let is i64 as was_id = cast(i64, tk == T_ID);
             obj_key(p);
             if (eat(":") == 1) { p.a = assign(); }
-            else if (is_p("(") == 1) { p.a = src_mark(parse_function_rest(cast(*u8, 0), is_gen, is_async), prop_start); }
+            else if (is_p("(") == 1) {
+                let is *N as outer_home = cur_home;
+                cur_home = o;
+                p.a = src_mark(parse_function_rest(cast(*u8, 0), is_gen, is_async), prop_start);
+                cur_home = outer_home;
+            }
             else if (was_id == 1) {
                 let is *N as v = nn(E_ID);
                 v.s = p.s;
@@ -735,7 +772,10 @@ fn primary() as *N {
         if (eat_kw("null") == 1) { return nn(E_NULL); }
         if (eat_kw("true") == 1) { return nn(E_TRUE); }
         if (eat_kw("false") == 1) { return nn(E_FALSE); }
-        if (eat_kw("super") == 1) { return nn(E_SUPER); }
+        if (eat_kw("super") == 1) {
+            if (cast(i64, cur_home) != 0) { cur_home.home = 1; }
+            return nn(E_SUPER);
+        }
         if (is_kw("import") == 1) {
             next();
             if (eat(".") == 1) { next(); return id_node("__import_meta"); }
@@ -1021,8 +1061,10 @@ fn stmt() as *N {
     if (tk == T_ID) {
         if (is_kw("var") == 1 || is_kw("const") == 1 || (is_kw("let") == 1 && (peek_p("=") == 0 && peek_p(";") == 0 && peek_p(".") == 0))) {
             let is i64 as kind = cast(i64, is_kw("var") == 0);
+            let is i64 as is_const = is_kw("const");
             next();
             let is *N as v = parse_var(kind);
+            v.st = is_const;
             semi();
             return v;
         }
@@ -1244,7 +1286,7 @@ fn var_new(name as *u8, sc as *Scope, in_loop as i64) as *Var {
     let is *Var as v = cast(*Var, ja(sizeof(Var)));
     let is *Func as f = sc.func;
     v.name = name; v.func = f; v.sc = sc; v.owner = cast(*Scope, 0); v.in_loop = in_loop; v.captured = 0; v.slot = 0; v.cname = cast(*u8, 0);
-    v.prop = 0;
+    v.prop = 0; v.konst = 0;
     v.next = sc.vars; sc.vars = v;
     v.nextf = f.vars; f.vars = v;
     v.hash = name_hash(name);
@@ -1314,7 +1356,11 @@ fn block_decls(first as *N, sc as *Scope, lp as i64) as void {
     while (is_null(st) == 0) {
         if (st.k == S_VAR && st.flag == 1) {
             let is *N as d with mut = st.list;
-            while (is_null(d) == 0) { pat_names(d.b, sc, lp); d = d.next; }
+            while (is_null(d) == 0) {
+                pat_names(d.b, sc, lp);
+                if (st.st == 1 && d.b.k == E_ID) { lookup_here(sc, d.b.s).konst = 1; }
+                d = d.next;
+            }
         } else if (st.k == S_FN) { declare(sc, st.s, lp); }
         else if (st.k == S_CLASS) { declare(sc, st.s, lp); }
         st = st.next;
@@ -1366,6 +1412,13 @@ fn analyze(n as *N, sc as *Scope, f as *Func, lp as i64) as void {
     if (k == E_FN) { analyze_fn(n, sc, f); return; }
     if (k == S_FN) { analyze_fn(n.a, sc, f); return; }
     if (k == S_CLASS) { analyze(n.a, sc, f, lp); return; }
+    if (k == E_OBJ && n.home == 1) {
+        let is *Scope as hs = scope_new(sc, f);
+        n.scope = hs;
+        declare(hs, "%parent", lp);
+        walk_kids(n, fn_ptr(analyze), hs, f, lp);
+        return;
+    }
     if (k == E_CLASS) {
         class_depth = class_depth + 1;
         // The class's own name and parent, for its methods, in a scope of their own.
@@ -1609,6 +1662,23 @@ let is i64 as STR_BUCKETS with imut = 8192;
 let is [8192]i64 as str_bucket with mut;
 struct StrEnt { s as *u8; n as i64; idx as i64; next as *StrEnt; unit as i64; }
 let is i64 as cur_unit with mut = 0;
+// Bytes as they go inside a string of the generated text.
+fn put_escaped(s as *u8, n as i64) as void {
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        let is i64 as c = cast(i64, s[i]);
+        if (c == 34) { e0("\\\""); }
+        else if (c == 92) { e0("\\\\"); }
+        else if (c >= 32 && c < 127) { buf_put(cur, cast(*u8, cast(i64, s) + i), 1); }
+        else {
+            let is [4]u8 as h2;
+            h2[0] = cast(u8, 92); h2[1] = cast(u8, 120);
+            h2[2] = cast(u8, hexch(c >> 4)); h2[3] = cast(u8, hexch(c & 15));
+            buf_put(cur, cast(*u8, &h2), 4);
+        }
+        i = i + 1;
+    }
+}
 fn strv_n(s as *u8, n as i64) as *u8 {
     let is i64 as h with mut = 5381;
     let is i64 as i with mut = 0;
@@ -1631,20 +1701,7 @@ fn strv_n(s as *u8, n as i64) as *u8 {
     let is *Buf as saved = cur;
     cur = &out_strs;
     e1("%:", itos(n));
-    i = 0;
-    while (i < n) {
-        let is i64 as c = cast(i64, s[i]);
-        if (c == 34) { e0("\\\""); }
-        else if (c == 92) { e0("\\\\"); }
-        else if (c >= 32 && c < 127) { buf_put(cur, cast(*u8, cast(i64, s) + i), 1); }
-        else {
-            let is [4]u8 as h2;
-            h2[0] = cast(u8, 92); h2[1] = cast(u8, 120);
-            h2[2] = cast(u8, hexch(c >> 4)); h2[3] = cast(u8, hexch(c & 15));
-            buf_put(cur, cast(*u8, &h2), 4);
-        }
-        i = i + 1;
-    }
+    put_escaped(s, n);
     cur = saved;
     return fmt("strs[%]", itos(k), "", "", "");
 }
@@ -1738,7 +1795,7 @@ fn array_of(first as *N) as *u8 {
     let is *N as x with mut = first;
     while (is_null(x) == 0) {
         if (x.k == E_SPREAD) { e2("rt_arr_spread(%, %);\n", r, gx(x.a)); }
-        else if (x.k == E_HOLE) { e1("arr_push(%, UNDEF);\n", r); }
+        else if (x.k == E_HOLE) { e1("arr_push(%, UNDEF);\n", r); e1("cast(*Arr, %).code = ARR_HOLES;\n", r); }
         else { let is *u8 as v = gx(x); e2("arr_push(%, %);\n", r, v); }
         x = x.next;
     }
@@ -1778,6 +1835,7 @@ fn mem_set(n as *N, o as *u8, k as *u8, v as *u8) as void {
     if (n.k == E_IDX) { e3("rt_seti(%, %, %);\n", o, k, v); return; }
     e4("rt_set(%, %, %, %);\n", o, strv(n.s), v, ic());
 }
+fn const_error() as void { e0("rt_error(\"TypeError\", \"Assignment to constant variable.\");\n"); }
 fn name_set(name as *u8, x as *u8) as void {
     let is *Var as v = lookup(g_scope, name);
     if (cast(i64, v) != 0) { e2("% = %;\n", var_ref(v), x); }
@@ -1850,7 +1908,7 @@ fn gen_class(n as *N) as *u8 {
         m = m.next;
     }
     let is *u8 as f with mut = "";
-    if (is_null(ctor) == 0) { class_fields_var = fv; class_parent = n.a; f = sp(make_fn(ctor)); class_fields_var = cast(*Var, 0); }
+    if (is_null(ctor) == 0) { ctor.srcs = n.srcs; ctor.srce = n.srce; class_fields_var = fv; class_parent = n.a; f = sp(make_fn(ctor)); class_fields_var = cast(*Var, 0); }
     else {
         // No constructor: the parent's, with the same arguments, and then the fields.
         f = sp(fmt("rt_default_ctor(%, %)", var_ref(pv), var_ref(fv), "", ""));
@@ -1865,7 +1923,10 @@ fn gen_class(n as *N) as *u8 {
             let is *u8 as key with mut = "";
             if (is_null(m.b) == 0) { key = gx(m.b); } else { key = strv(m.s); }
             if (cast(i64, m.s) != 0) { m.a.op = m.s; }
+            let is i64 as was_static = in_static;
+            in_static = m.st;
             let is *u8 as mf = sp(make_fn(m.a));
+            in_static = was_static;
             if (seq(m.op, "get") == 1) { e3("rt_def_accessor(%, %, %, UNDEF, 0);\n", holder, key, mf); }
             else if (seq(m.op, "set") == 1) { e3("rt_def_accessor(%, %, UNDEF, %, 0);\n", holder, key, mf); }
             else { e3("rt_def_hidden(%, %, %);\n", holder, key, mf); }
@@ -1880,6 +1941,8 @@ fn gen_class(n as *N) as *u8 {
     return f;
 }
 let is *Var as class_fields_var with mut = cast(*Var, 0);
+// A static method is writing: super is the parent itself.
+let is i64 as in_static with mut = 0;
 let is *N as class_parent with mut = cast(*N, 0);
 // A very big script is mostly code that never runs. Its functions go into pieces, compiled when
 // one of them is first called; what is left in the script itself only makes function objects.
@@ -1894,7 +1957,7 @@ let is Buf as main_strs with mut;
 let is i64 as main_nic with mut = 0;
 let is i64 as main_nstr with mut = 0;
 let is i64 as CHUNK_SRC with imut = 131072;
-let is i64 as LAZY_MIN_SRC with imut = 120;
+let is i64 as LAZY_MIN_SRC with imut = 0;
 let is i64 as LAZY_MAX_SRC with imut = 262144;
 fn chunk_for(size as i64) as *Piece {
     if (nchunks > 0) {
@@ -1922,6 +1985,7 @@ fn params_len(n as *N) as i64 {
     while (is_null(pw) == 0 && pw.k != E_SPREAD && pw.k != E_ASSIGN) { plen = plen + 1; pw = pw.next; }
     return plen;
 }
+fn src_span(n as *N) as i64 { return cast(i64, keep_src == 1 && n.srce > 0 && n.srcs >= src_from); }
 fn make_lazy(n as *N) as *u8 {
     let is i64 as id = nlazy;
     let is *Piece as c = chunk_for(n.srce - n.srcs);
@@ -1932,7 +1996,9 @@ fn make_lazy(n as *N) as *u8 {
     if (cast(i64, shown) != 0) { nv = strv(shown); }
     let is *Buf as held = cur;
     cur = &out_names;
-    e3("rt_lz_name(lz_base + %, %, %);\n", itos(id), nv, itos(params_len(n)));
+    e3("rt_lz_name(lz_base + %, %, %, ", itos(id), nv, itos(params_len(n)));
+    if (src_span(n) == 1) { e2("js_src(), %, %);\n", itos(n.srcs - src_from), itos(n.srce - src_from)); }
+    else { e0("cast(*u8, 0), 0, 0);\n"); }
     cur = held;
     // The piece's own text and tables, while this function and all inside it are written.
     main_funcs = out_funcs; main_names = out_names; main_gc = out_gc_roots; main_strs = out_strs;
@@ -1975,7 +2041,14 @@ fn parent_of(sc as *Scope) as *u8 {
 // super is not distinguished here, and would look on the prototype.
 fn super_base() as *u8 {
     let is *u8 as p = parent_of(g_scope);
+    if (in_static == 1) { return sp(fmt("rt_super_static(%)", p, "", "", "")); }
     return sp(fmt("rt_super_base(%)", p, "", "", ""));
+}
+fn super_get(n as *N, kk as *u8) as *u8 {
+    let is *u8 as b = super_base();
+    let is *u8 as key with mut = kk;
+    if (kk[0] == 0) { key = strv(n.s); }
+    return sp(fmt("rt_super_get(%, %, %)", b, key, this_expr(), ""));
 }
 fn gen_call(n as *N) as *u8 {
     let is *N as c = n.a;
@@ -2004,8 +2077,7 @@ fn gen_call(n as *N) as *u8 {
     }
     if (c.k == E_MEM && c.a.k == E_SUPER) {
         th = this_expr();
-        let is *u8 as b = super_base();
-        f = mem_get(c, b, "");
+        f = super_get(c, "");
     } else if (c.k == E_MEM || c.k == E_IDX) {
         th = gx(c.a);
         if (c.opt == 1) { e1("if (rt_nullish(%) == 1) { break; }\n", th); }
@@ -2057,9 +2129,12 @@ fn gx(n as *N) as *u8 {
     }
     if (k == E_BIN) {
         if (is_cmp(n.op) == 1) { return sp(fmt("box_b(cast(i32, %))", cnd(n), "", "", "")); }
-        let is *u8 as a = gx(n.a);
+        let is *u8 as a with mut = "";
+        if (n.a.k == E_ID && n.a.s[0] == 35) { a = strv(n.a.s); } else { a = gx(n.a); }
         let is *u8 as b = gx(n.b);
-        if (seq(n.op, "in") == 1) { return sp(fmt("rt_in(%, %)", a, b, "", "")); }
+        if (seq(n.op, "in") == 1) {
+            return sp(fmt("rt_in(%, %)", a, b, "", ""));
+        }
         if (seq(n.op, "instanceof") == 1) { return sp(fmt("rt_instanceof(%, %)", a, b, "", "")); }
         return sp(fmt("%(%, %)", binfn(n.op), a, b, ""));
     }
@@ -2110,10 +2185,11 @@ fn gx(n as *N) as *u8 {
         let is *N as t = n.a;
         if (t.k == E_ID) {
             let is *Var as v = lookup(g_scope, t.s);
+            if (cast(i64, v) != 0 && v.konst == 1) { const_error(); return "UNDEF"; }
             let is *u8 as cv with mut = "";
             if (cast(i64, v) != 0) { cv = var_ref(v); } else { cv = fmt("rt_global(%)", strv(t.s), "", "", ""); }
-            let is *u8 as old = sp(fmt("rt_pos(%)", cv, "", "", ""));
-            let is *u8 as nv = sp(fmt("rt_add(%, %)", old, one, "", ""));
+            let is *u8 as old = sp(fmt("rt_numeric(%)", cv, "", "", ""));
+            let is *u8 as nv = sp(fmt("rt_inc(%, %)", old, one, "", ""));
             name_set(t.s, nv);
             if (n.flag == 1) { return nv; }
             return old;
@@ -2121,8 +2197,8 @@ fn gx(n as *N) as *u8 {
         let is *u8 as o = gx(t.a);
         let is *u8 as kk with mut = "";
         if (t.k == E_IDX) { kk = gx(t.b); }
-        let is *u8 as old = sp(fmt("rt_pos(%)", mem_get(t, o, kk), "", "", ""));
-        let is *u8 as nv = sp(fmt("rt_add(%, %)", old, one, "", ""));
+        let is *u8 as old = sp(fmt("rt_numeric(%)", mem_get(t, o, kk), "", "", ""));
+        let is *u8 as nv = sp(fmt("rt_inc(%, %)", old, one, "", ""));
         mem_set(t, o, kk, nv);
         if (n.flag == 1) { return nv; }
         return old;
@@ -2139,6 +2215,7 @@ fn gx(n as *N) as *u8 {
         }
         if (t.k == E_ID) {
             let is *Var as v = lookup(g_scope, t.s);
+            if (cast(i64, v) != 0 && v.konst == 1) { gx(n.b); const_error(); return "UNDEF"; }
             if (plain == 1) { let is *u8 as x = gx(n.b); name_set(t.s, x); return x; }
             let is *u8 as cv with mut = "";
             if (cast(i64, v) != 0) { cv = sp(var_ref(v)); } else { cv = sp(fmt("rt_global(%)", strv(t.s), "", "", "")); }
@@ -2181,13 +2258,13 @@ fn gx(n as *N) as *u8 {
         return x;
     }
     if (k == E_MEM) {
-        if (n.a.k == E_SUPER) { let is *u8 as b = super_base(); return mem_get(n, b, ""); }
+        if (n.a.k == E_SUPER) { return super_get(n, ""); }
         let is *u8 as o = gx(n.a);
         if (n.opt == 1) { e1("if (rt_nullish(%) == 1) { break; }\n", o); }
         return mem_get(n, o, "");
     }
     if (k == E_IDX) {
-        if (n.a.k == E_SUPER) { let is *u8 as b = super_base(); let is *u8 as kk = gx(n.b); return mem_get(n, b, kk); }
+        if (n.a.k == E_SUPER) { let is *u8 as kk = gx(n.b); return super_get(n, kk); }
         let is *u8 as o = gx(n.a);
         if (n.opt == 1) { e1("if (rt_nullish(%) == 1) { break; }\n", o); }
         let is *u8 as kk = gx(n.b);
@@ -2210,8 +2287,16 @@ fn gx(n as *N) as *u8 {
     }
     if (k == E_ARR) { return array_of(n.list); }
     if (k == E_OBJ) {
+        let is *Scope as obj_outer = g_scope;
+        let is i64 as obj_static = in_static;
         let is *u8 as r = tmp();
+        if (n.home == 1) {
+            g_scope = n.scope;
+            open_env(n.scope);
+            in_static = 0;
+        }
         e1("let is i64 as % = obj_new();\n", r);
+        if (n.home == 1) { e2("% = rt_home(%);\n", var_ref(lookup_here(n.scope, "%parent")), r); }
         let is *N as x with mut = n.list;
         while (is_null(x) == 0) {
             if (seq(x.op, "spread") == 1) { e2("rt_obj_spread(%, %);\n", r, gx(x.a)); }
@@ -2236,9 +2321,12 @@ fn gx(n as *N) as *u8 {
             }
             x = x.next;
         }
+        g_scope = obj_outer;
+        in_static = obj_static;
         return r;
     }
     if (k == E_FN) { return sp(make_fn(n)); }
+    if (k == E_BIG) { return sp(fmt("rt_big_lit(%)", strv(n.s), "", "", "")); }
     if (k == E_CLASS) { return gen_class(n); }
     if (k == E_SEQ) {
         let is *u8 as r with mut = "UNDEF";
@@ -2381,8 +2469,19 @@ fn gen_try(n as *N) as void {
         e1("ex.throw(%);\n}\n", co);
     }
 }
+// In the script of a very big one, the compiler is spared a hundred thousand names in one scope.
 fn gs(n as *N) as void {
+    if (lazy_on == 1 && cur_unit == 0) {
+        e0("{\n");
+        gs_plain(n);
+        e0("}\n");
+        return;
+    }
+    gs_plain(n);
+}
+fn gs_plain(n as *N) as void {
     if (failed == 1) { return; }
+    if (trace_calls == 1 && keep_src == 1 && n.pos >= src_from) { e1("rt_at = %; rt_at_src = js_src();\n", itos(n.pos - src_from)); }
     let is i64 as k = n.k;
     if (k == S_EXPR) {
         let is *u8 as x = gx(n.a);
@@ -2595,6 +2694,7 @@ fn compile_func(n as *N) as *u8 {
         if (seq(v.cname, "slot") == 0) { e1("let is i64 as % with mut = UNDEF;\n", v.cname); }
         v = v.nextf;
     }
+    if (trace_calls == 1 && src_span(n) == 1) { e1("rt_at = %; rt_at_src = js_src();\n", itos(n.srcs - src_from)); }
     if (cast(i64, f.this_var) != 0) { e1("% = this_v;\n", var_ref(f.this_var)); }
     if (cast(i64, f.self_var) != 0) { e1("% = self_v;\n", var_ref(f.self_var)); }
     if (cast(i64, f.args_var) != 0) { e1("% = rt_arguments(argc, p0, p1, p2, p3);\n", var_ref(f.args_var)); }
@@ -2634,11 +2734,16 @@ fn compile_func(n as *N) as *u8 {
     // Its name when it has one, or the one the place it was written gives it.
     let is *u8 as shown = shown_name(n);
     let is i64 as plen = params_len(n);
-    if (cast(i64, shown) != 0 || plen > 0) {
+    if (cast(i64, shown) != 0 || plen > 0 || src_span(n) == 1) {
         let is *u8 as nv with mut = "0";
         if (cast(i64, shown) != 0) { nv = strv(shown); }
         cur = &out_names;
-        e3("rt_nm(fn_ptr(%), %, %);\n", f.cname, nv, itos(plen));
+        if (src_span(n) == 1) {
+            e3("rt_nm_src(fn_ptr(%), %, %, ", f.cname, nv, itos(plen));
+            e2("js_src(), %, %);\n", itos(n.srcs - src_from), itos(n.srce - src_from));
+        } else {
+            e3("rt_nm(fn_ptr(%), %, %);\n", f.cname, nv, itos(plen));
+        }
         cur = outer;
     }
     loop_base = slb; try_base = stb;
@@ -2681,6 +2786,7 @@ fn is_private(name as *u8) as i64 { return cast(i64, name[0] == 95 && name[1] ==
 // A script for eval: its value is left in rt_ev_value, and it throws what it throws.
 fn translate_eval(source as *u8, n as i64, out_n as *i64) as *u8 {
     eval_mode = 1;
+    src_from = 0;
     lazy_on = lazy_wanted;
     let is *u8 as r = translate(source, n, out_n);
     eval_mode = 0;
@@ -2698,13 +2804,14 @@ fn chunk_text(k as i64, out_n as *i64) as *u8 {
     let is i64 as ns with mut = c.nstr;
     if (ns == 0) { ns = 1; }
     e2("let is [%]i64 as ics with mut;\nlet is [%]i64 as strs with mut;\n", itos(ni), itos(ns));
-    e0("let is i64 as lz_base with mut = 0;\nlet is *i64 as lzg with mut = cast(*i64, 0);\n");
+    e0("let is i64 as lz_base with mut = 0;\nlet is *i64 as lzg with mut = cast(*i64, 0);\nlet is *u8 as lz_src with mut = cast(*u8, 0);\n");
+    e0("fn js_src() as *u8 {\nif (cast(i64, lz_src) == 0) { lz_src = rt_lz_cur_src; }\nreturn lz_src;\n}\n");
     buf_put(cur, c.funcs.p, c.funcs.n);
     e0("fn js_top() as void {\nlz_base = rt_lz_cur;\nlzg = rt_lz_cur_vars;\n");
     buf_put(cur, c.regs.p, c.regs.n);
     e0("}\n");
     e2("fn js_gc_roots() as void {\ngc_range(cast(i64, &ics), % * 8);\ngc_range(cast(i64, &strs), % * 8);\n", itos(ni), itos(ns));
-    e0("}\nfn js_names() as void {\nlz_base = rt_lz_cur;\n");
+    e0("}\nfn js_names() as void {\n");
     buf_put(cur, c.names.p, c.names.n);
     e0("}\n");
     e1("fn js_strs() as void {\nrt_strs_init(cast(*i64, &strs), %, \"", itos(c.nstr));
@@ -2787,11 +2894,18 @@ fn translate(source as *u8, n as i64, out_n as *i64) as *u8 {
     let is i64 as ns with mut = nstr;
     if (ns == 0) { ns = 1; }
     e2("let is [%]i64 as ics with mut;\nlet is [%]i64 as strs with mut;\n", itos(ni), itos(ns));
+    if (keep_src == 1 && src_len > src_from) {
+        e0("fn js_src() as *u8 { return \"");
+        put_escaped(cast(*u8, cast(i64, src) + src_from), src_len - src_from);
+        e0("\"; }\n");
+    } else {
+        e0("fn js_src() as *u8 { return cast(*u8, 0); }\n");
+    }
     if (lazy_on == 1) {
         e0("let is i64 as lz_base with mut = 0;\nlet is *i64 as lzg with mut = cast(*i64, 0);\n");
         e0("fn js_lz_init() as void {\nif (lz_base != 0) { return; }\n");
         e1("lzg = rt_lz_vars(%);\n", itos(nvar + 1));
-        e2("lz_base = rt_lz_unit(%, %);\n", itos(nlazy), itos(nchunks));
+        e2("lz_base = rt_lz_unit(%, %);\nrt_lz_src(js_src());\n", itos(nlazy), itos(nchunks));
         let is i64 as bk with mut = 0;
         while (bk < nchunks) {
             e2("rt_lz_bound(%, %);\n", itos(bk), itos(pieces[bk].first));

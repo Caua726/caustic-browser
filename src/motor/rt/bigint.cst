@@ -1,0 +1,708 @@
+// BigInt: a sign and limbs of 30 bits, lowest first, with nothing above the top limb but zero.
+// Zero has no limbs and no sign.
+let is i64 as K_BIG with imut = 13;
+let is i64 as BN_BITS with imut = 30;
+let is i64 as BN_BASE with imut = 1073741824;
+let is i64 as BN_MASK with imut = 1073741823;
+// Past this many limbs a result is refused rather than attempted.
+let is i64 as BN_MAX with imut = 16777216;
+let is i64 as P_BIGINT with mut = 10;
+struct BigV { kind as i64; shape as i64; neg as i64; n as i64; d as *i64; }
+
+fn is_big(v as i64) as i32 {
+    if (is_ptr(v) == 1 && kind_of(v) == K_BIG) { return 1; }
+    return 0;
+}
+fn bn_new(n as i64) as *BigV {
+    if (n > BN_MAX) { rt_error("RangeError", "Maximum BigInt size exceeded"); }
+    let is *BigV as b = cast(*BigV, alloc(sizeof(BigV)));
+    b.kind = K_BIG; b.shape = 1; b.neg = 0; b.n = n;
+    b.d = cast(*i64, 0);
+    let is i64 as room with mut = n;
+    if (room == 0) { room = 1; }
+    let is *i64 as d = cast(*i64, alloc(room * 8));
+    let is i64 as i with mut = 0;
+    while (i < room) { d[i] = 0; i = i + 1; }
+    b.d = d;
+    return b;
+}
+fn bn_fix(b as *BigV) as i64 {
+    while (b.n > 0 && b.d[b.n - 1] == 0) { b.n = b.n - 1; }
+    if (b.n == 0) { b.neg = 0; }
+    return cast(i64, b);
+}
+fn bn_from_i64(x as i64) as i64 {
+    let is *BigV as b = bn_new(3);
+    // The bits as unsigned, so the lowest i64 of all needs no case of its own.
+    let is i64 as u with mut = x;
+    if (x < 0) { b.neg = 1; u = 0 - x; }
+    b.d[0] = u & BN_MASK;
+    b.d[1] = (u >> BN_BITS) & BN_MASK;
+    b.d[2] = (u >> 60) & 15;
+    return bn_fix(b);
+}
+fn bn_from_u64(x as i64) as i64 {
+    let is *BigV as b = bn_new(3);
+    b.d[0] = x & BN_MASK;
+    b.d[1] = (x >> BN_BITS) & BN_MASK;
+    b.d[2] = (x >> 60) & 15;
+    return bn_fix(b);
+}
+// A double that is a whole number, exactly.
+fn bn_from_f64(x as f64) as i64 {
+    let is f64 as v with mut = x;
+    let is i64 as neg with mut = 0;
+    if (v < 0.0) { v = 0.0 - v; neg = 1; }
+    let is *BigV as b = bn_new(36);
+    let is i64 as i with mut = 0;
+    while (v >= 1.0 && i < 36) {
+        let is f64 as r = math.fmod(v, 1073741824.0);
+        b.d[i] = cast(i64, r);
+        v = (v - r) / 1073741824.0;
+        i = i + 1;
+    }
+    b.neg = neg;
+    return bn_fix(b);
+}
+fn bn_bits(b as *BigV) as i64 {
+    if (b.n == 0) { return 0; }
+    let is i64 as t with mut = b.d[b.n - 1];
+    let is i64 as c with mut = 0;
+    while (t > 0) { c = c + 1; t = t >> 1; }
+    return (b.n - 1) * BN_BITS + c;
+}
+// The bit at a position of the magnitude.
+fn bn_bit(b as *BigV, at as i64) as i64 {
+    let is i64 as l = at / BN_BITS;
+    if (l >= b.n) { return 0; }
+    return (b.d[l] >> (at % BN_BITS)) & 1;
+}
+// The nearest double, ties to even.
+fn bn_to_f64(b as *BigV) as f64 {
+    let is i64 as bits = bn_bits(b);
+    if (bits == 0) { return 0.0; }
+    if (bits > 1024) {
+        if (b.neg == 1) { return 0.0 - 1.0 / 0.0; }
+        return 1.0 / 0.0;
+    }
+    let is f64 as r with mut = 0.0;
+    if (bits <= 53) {
+        let is i64 as i with mut = b.n - 1;
+        while (i >= 0) { r = r * 1073741824.0 + cast(f64, b.d[i]); i = i - 1; }
+    } else {
+        let is i64 as m with mut = 0;
+        let is i64 as i with mut = 0;
+        while (i < 53) { m = (m << 1) | bn_bit(b, bits - 1 - i); i = i + 1; }
+        let is i64 as guard = bn_bit(b, bits - 54);
+        let is i64 as sticky with mut = 0;
+        i = bits - 55;
+        while (i >= 0 && sticky == 0) { sticky = bn_bit(b, i); i = i - 1; }
+        if (guard == 1 && (sticky == 1 || (m & 1) == 1)) { m = m + 1; }
+        r = cast(f64, m);
+        i = bits - 53;
+        while (i > 0) { r = r * 2.0; i = i - 1; }
+    }
+    if (b.neg == 1) { return 0.0 - r; }
+    return r;
+}
+fn bn_cmp_mag(a as *BigV, b as *BigV) as i64 {
+    if (a.n != b.n) { if (a.n < b.n) { return -1; } return 1; }
+    let is i64 as i with mut = a.n - 1;
+    while (i >= 0) {
+        if (a.d[i] != b.d[i]) { if (a.d[i] < b.d[i]) { return -1; } return 1; }
+        i = i - 1;
+    }
+    return 0;
+}
+fn bn_order(a as *BigV, b as *BigV) as i64 {
+    if (a.neg != b.neg) { if (a.neg == 1) { return -1; } return 1; }
+    let is i64 as c = bn_cmp_mag(a, b);
+    if (a.neg == 1) { return 0 - c; }
+    return c;
+}
+fn bn_add_mag(a as *BigV, b as *BigV, neg as i64) as i64 {
+    let is i64 as n with mut = a.n;
+    if (b.n > n) { n = b.n; }
+    let is *BigV as r = bn_new(n + 1);
+    let is i64 as carry with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i <= n) {
+        let is i64 as s with mut = carry;
+        if (i < a.n) { s = s + a.d[i]; }
+        if (i < b.n) { s = s + b.d[i]; }
+        r.d[i] = s & BN_MASK;
+        carry = s >> BN_BITS;
+        i = i + 1;
+    }
+    r.neg = neg;
+    return bn_fix(r);
+}
+// a's magnitude is not the smaller.
+fn bn_sub_mag(a as *BigV, b as *BigV, neg as i64) as i64 {
+    let is *BigV as r = bn_new(a.n);
+    let is i64 as borrow with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < a.n) {
+        let is i64 as s with mut = a.d[i] - borrow;
+        if (i < b.n) { s = s - b.d[i]; }
+        if (s < 0) { s = s + BN_BASE; borrow = 1; } else { borrow = 0; }
+        r.d[i] = s;
+        i = i + 1;
+    }
+    r.neg = neg;
+    return bn_fix(r);
+}
+fn bn_add(a as *BigV, b as *BigV) as i64 {
+    if (a.neg == b.neg) { return bn_add_mag(a, b, a.neg); }
+    let is i64 as c = bn_cmp_mag(a, b);
+    if (c == 0) { return cast(i64, bn_new(0)); }
+    if (c > 0) { return bn_sub_mag(a, b, a.neg); }
+    return bn_sub_mag(b, a, b.neg);
+}
+fn bn_sub(a as *BigV, b as *BigV) as i64 {
+    if (a.neg != b.neg) { return bn_add_mag(a, b, a.neg); }
+    let is i64 as c = bn_cmp_mag(a, b);
+    if (c == 0) { return cast(i64, bn_new(0)); }
+    if (c > 0) { return bn_sub_mag(a, b, a.neg); }
+    return bn_sub_mag(b, a, 1 - a.neg);
+}
+fn bn_mul(a as *BigV, b as *BigV) as i64 {
+    if (a.n == 0 || b.n == 0) { return cast(i64, bn_new(0)); }
+    let is *BigV as r = bn_new(a.n + b.n);
+    let is i64 as i with mut = 0;
+    while (i < a.n) {
+        let is i64 as carry with mut = 0;
+        let is i64 as ai = a.d[i];
+        let is i64 as j with mut = 0;
+        while (j < b.n) {
+            let is i64 as s = r.d[i + j] + ai * b.d[j] + carry;
+            r.d[i + j] = s & BN_MASK;
+            carry = s >> BN_BITS;
+            j = j + 1;
+        }
+        let is i64 as k with mut = i + b.n;
+        while (carry != 0) {
+            let is i64 as s = r.d[k] + carry;
+            r.d[k] = s & BN_MASK;
+            carry = s >> BN_BITS;
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    if (a.neg != b.neg) { r.neg = 1; }
+    return bn_fix(r);
+}
+fn bn_copy(a as *BigV) as *BigV {
+    let is *BigV as r = bn_new(a.n);
+    let is i64 as i with mut = 0;
+    while (i < a.n) { r.d[i] = a.d[i]; i = i + 1; }
+    r.neg = a.neg;
+    return r;
+}
+fn bn_shl_mag(a as *BigV, s as i64) as *BigV {
+    let is i64 as ls = s / BN_BITS;
+    let is i64 as bs = s % BN_BITS;
+    let is *BigV as r = bn_new(a.n + ls + 1);
+    let is i64 as i with mut = 0;
+    while (i < a.n) {
+        let is i64 as v = a.d[i] << bs;
+        r.d[i + ls] = r.d[i + ls] | (v & BN_MASK);
+        r.d[i + ls + 1] = v >> BN_BITS;
+        i = i + 1;
+    }
+    r.neg = a.neg;
+    bn_fix(r);
+    return r;
+}
+fn bn_shr_mag(a as *BigV, s as i64) as *BigV {
+    let is i64 as ls = s / BN_BITS;
+    let is i64 as bs = s % BN_BITS;
+    if (ls >= a.n) { return bn_new(0); }
+    let is *BigV as r = bn_new(a.n - ls);
+    let is i64 as i with mut = ls;
+    while (i < a.n) {
+        let is i64 as v with mut = a.d[i] >> bs;
+        if (i + 1 < a.n) { v = v | ((a.d[i + 1] << (BN_BITS - bs)) & BN_MASK); }
+        r.d[i - ls] = v;
+        i = i + 1;
+    }
+    r.neg = a.neg;
+    bn_fix(r);
+    return r;
+}
+// Division of the magnitudes, Knuth's algorithm D. Quotient and remainder through out.
+fn bn_divmod(a as *BigV, b as *BigV, q_out as *i64, r_out as *i64) as void {
+    if (bn_cmp_mag(a, b) < 0) {
+        *q_out = cast(i64, bn_new(0));
+        let is *BigV as rr = bn_copy(a);
+        rr.neg = 0;
+        *r_out = cast(i64, rr);
+        return;
+    }
+    if (b.n == 1) {
+        let is *BigV as q = bn_new(a.n);
+        let is i64 as rem with mut = 0;
+        let is i64 as dv = b.d[0];
+        let is i64 as i with mut = a.n - 1;
+        while (i >= 0) {
+            let is i64 as cur = (rem << BN_BITS) | a.d[i];
+            q.d[i] = cur / dv;
+            rem = cur % dv;
+            i = i - 1;
+        }
+        *q_out = bn_fix(q);
+        *r_out = bn_from_i64(rem);
+        return;
+    }
+    let is i64 as s with mut = 0;
+    let is i64 as top with mut = b.d[b.n - 1];
+    while (top < BN_BASE / 2) { top = top << 1; s = s + 1; }
+    let is *BigV as v = bn_shl_mag(b, s);
+    let is i64 as n = v.n;
+    let is *BigV as un = bn_shl_mag(a, s);
+    let is i64 as m = a.n - n + 1;
+    let is *i64 as u = cast(*i64, alloc((a.n + 2) * 8));
+    let is i64 as i with mut = 0;
+    while (i < a.n + 2) {
+        if (i < un.n) { u[i] = un.d[i]; } else { u[i] = 0; }
+        i = i + 1;
+    }
+    let is *BigV as q = bn_new(m);
+    let is i64 as j with mut = m - 1;
+    while (j >= 0) {
+        let is i64 as num = (u[j + n] << BN_BITS) | u[j + n - 1];
+        let is i64 as qh with mut = num / v.d[n - 1];
+        let is i64 as rh with mut = num % v.d[n - 1];
+        while (qh >= BN_BASE || qh * v.d[n - 2] > ((rh << BN_BITS) | u[j + n - 2])) {
+            qh = qh - 1;
+            rh = rh + v.d[n - 1];
+            if (rh >= BN_BASE) { break; }
+        }
+        let is i64 as borrow with mut = 0;
+        let is i64 as carry with mut = 0;
+        let is i64 as k with mut = 0;
+        while (k < n) {
+            let is i64 as p = qh * v.d[k] + carry;
+            carry = p >> BN_BITS;
+            let is i64 as t = u[j + k] - (p & BN_MASK) - borrow;
+            if (t < 0) { u[j + k] = t + BN_BASE; borrow = 1; } else { u[j + k] = t; borrow = 0; }
+            k = k + 1;
+        }
+        let is i64 as t2 = u[j + n] - carry - borrow;
+        if (t2 < 0) {
+            // One too many: give it back.
+            u[j + n] = t2 + BN_BASE;
+            qh = qh - 1;
+            let is i64 as c2 with mut = 0;
+            k = 0;
+            while (k < n) {
+                let is i64 as sum = u[j + k] + v.d[k] + c2;
+                u[j + k] = sum & BN_MASK;
+                c2 = sum >> BN_BITS;
+                k = k + 1;
+            }
+            u[j + n] = (u[j + n] + c2) & BN_MASK;
+        } else {
+            u[j + n] = t2;
+        }
+        q.d[j] = qh;
+        j = j - 1;
+    }
+    let is *BigV as rest = bn_new(n);
+    i = 0;
+    while (i < n) { rest.d[i] = u[i]; i = i + 1; }
+    bn_fix(rest);
+    *q_out = bn_fix(q);
+    *r_out = cast(i64, bn_shr_mag(rest, s));
+}
+fn bn_div(a as *BigV, b as *BigV) as i64 {
+    if (b.n == 0) { return rt_error("RangeError", "Division by zero"); }
+    let is i64 as q with mut = 0;
+    let is i64 as r with mut = 0;
+    bn_divmod(a, b, &q, &r);
+    if (a.neg != b.neg) { cast(*BigV, q).neg = 1; }
+    return bn_fix(cast(*BigV, q));
+}
+fn bn_mod(a as *BigV, b as *BigV) as i64 {
+    if (b.n == 0) { return rt_error("RangeError", "Division by zero"); }
+    let is i64 as q with mut = 0;
+    let is i64 as r with mut = 0;
+    bn_divmod(a, b, &q, &r);
+    cast(*BigV, r).neg = a.neg;
+    return bn_fix(cast(*BigV, r));
+}
+fn bn_small(b as *BigV) as i64 {
+    // As an i64, or past anything a size could be.
+    if (b.n > 2) { if (b.neg == 1) { return 0 - BN_MAX * 1024; } return BN_MAX * 1024; }
+    let is i64 as v with mut = 0;
+    if (b.n > 0) { v = b.d[0]; }
+    if (b.n > 1) { v = v + (b.d[1] << BN_BITS); }
+    if (b.neg == 1) { return 0 - v; }
+    return v;
+}
+fn bn_pow(a as *BigV, b as *BigV) as i64 {
+    if (b.neg == 1) { return rt_error("RangeError", "Exponent must be non-negative"); }
+    if (b.n == 0) { return bn_from_i64(1); }
+    if (a.n == 0) { return cast(i64, a); }
+    if (a.n == 1 && a.d[0] == 1) {
+        if (a.neg == 0 || (b.d[0] & 1) == 0) { return bn_from_i64(1); }
+        return bn_from_i64(-1);
+    }
+    let is i64 as e with mut = bn_small(b);
+    if (e >= BN_MAX * 30) { return rt_error("RangeError", "Maximum BigInt size exceeded"); }
+    let is i64 as r with mut = bn_from_i64(1);
+    let is i64 as base with mut = cast(i64, a);
+    while (e > 0) {
+        if ((e & 1) == 1) { r = bn_mul(cast(*BigV, r), cast(*BigV, base)); }
+        e = e >> 1;
+        if (e > 0) { base = bn_mul(cast(*BigV, base), cast(*BigV, base)); }
+    }
+    return r;
+}
+// Left for a positive count, right (toward negative infinity) for a negative one.
+fn bn_shift(a as *BigV, s as i64) as i64 {
+    if (a.n == 0 || s == 0) { return cast(i64, a); }
+    if (s > 0) {
+        if (s >= BN_MAX * 30) { return rt_error("RangeError", "Maximum BigInt size exceeded"); }
+        return bn_fix(bn_shl_mag(a, s));
+    }
+    let is i64 as c = 0 - s;
+    if (a.neg == 0) { return bn_fix(bn_shr_mag(a, c)); }
+    // -(((|a| - 1) >> c) + 1)
+    let is *BigV as one = cast(*BigV, bn_from_i64(1));
+    let is *BigV as m = bn_copy(a);
+    m.neg = 0;
+    let is *BigV as less = cast(*BigV, bn_sub(m, one));
+    let is *BigV as sh = bn_shr_mag(less, c);
+    let is *BigV as back = cast(*BigV, bn_add(sh, one));
+    back.neg = 1;
+    return bn_fix(back);
+}
+// As two's complement in len limbs, and back. len leaves room for the sign.
+fn bn_tc(a as *BigV, len as i64) as *i64 {
+    let is *i64 as t = cast(*i64, alloc(len * 8));
+    let is i64 as i with mut = 0;
+    while (i < len) {
+        if (i < a.n) { t[i] = a.d[i]; } else { t[i] = 0; }
+        i = i + 1;
+    }
+    if (a.neg == 1) {
+        let is i64 as carry with mut = 1;
+        i = 0;
+        while (i < len) {
+            let is i64 as v = (t[i] ^ BN_MASK) + carry;
+            t[i] = v & BN_MASK;
+            carry = v >> BN_BITS;
+            i = i + 1;
+        }
+    }
+    return t;
+}
+fn bn_from_tc(t as *i64, len as i64) as i64 {
+    let is *BigV as r = bn_new(len);
+    let is i64 as neg = (t[len - 1] >> (BN_BITS - 1)) & 1;
+    let is i64 as carry with mut = 1;
+    let is i64 as i with mut = 0;
+    while (i < len) {
+        if (neg == 1) {
+            let is i64 as v = (t[i] ^ BN_MASK) + carry;
+            r.d[i] = v & BN_MASK;
+            carry = v >> BN_BITS;
+        } else {
+            r.d[i] = t[i];
+        }
+        i = i + 1;
+    }
+    r.neg = neg;
+    return bn_fix(r);
+}
+fn bn_bitop(op as i64, a as *BigV, b as *BigV) as i64 {
+    let is i64 as len with mut = a.n;
+    if (b.n > len) { len = b.n; }
+    len = len + 1;
+    let is *i64 as x = bn_tc(a, len);
+    let is *i64 as y = bn_tc(b, len);
+    let is *i64 as r = cast(*i64, alloc(len * 8));
+    let is i64 as i with mut = 0;
+    while (i < len) {
+        if (op == 6) { r[i] = x[i] & y[i]; }
+        else if (op == 7) { r[i] = x[i] | y[i]; }
+        else { r[i] = x[i] ^ y[i]; }
+        i = i + 1;
+    }
+    return bn_from_tc(r, len);
+}
+// 0 + 1 - 2 * 3 / 4 % 5 ** 6 & 7 | 8 ^ 9 << 10 >> 11 >>>
+fn bn_bin(op as i64, x as i64, y as i64) as i64 {
+    if (is_big(x) == 0 || is_big(y) == 0) {
+        return rt_error("TypeError", "Cannot mix BigInt and other types, use explicit conversions");
+    }
+    let is *BigV as a = cast(*BigV, x);
+    let is *BigV as b = cast(*BigV, y);
+    if (op == 0) { return bn_add(a, b); }
+    if (op == 1) { return bn_sub(a, b); }
+    if (op == 2) { return bn_mul(a, b); }
+    if (op == 3) { return bn_div(a, b); }
+    if (op == 4) { return bn_mod(a, b); }
+    if (op == 5) { return bn_pow(a, b); }
+    if (op <= 8) { return bn_bitop(op, a, b); }
+    if (op == 9) { return bn_shift(a, bn_small(b)); }
+    if (op == 10) { return bn_shift(a, 0 - bn_small(b)); }
+    return rt_error("TypeError", "BigInts have no unsigned right shift, use >> instead");
+}
+fn bn_digit(c as i64) as i64 {
+    if (c >= 48 && c <= 57) { return c - 48; }
+    if (c >= 97 && c <= 122) { return c - 87; }
+    if (c >= 65 && c <= 90) { return c - 55; }
+    return 99;
+}
+// Digits in a radix, or 0 when they are not all digits of it.
+fn bn_parse(s as *u8, n as i64, radix as i64) as i64 {
+    let is i64 as bits with mut = 1;
+    while ((1 << bits) < radix) { bits = bits + 1; }
+    let is *BigV as r = bn_new(n * bits / BN_BITS + 2);
+    let is i64 as used with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        let is i64 as v = bn_digit(cast(i64, s[i]));
+        if (v >= radix) { return 0; }
+        let is i64 as carry with mut = v;
+        let is i64 as k with mut = 0;
+        while (k < used || carry != 0) {
+            let is i64 as t = r.d[k] * radix + carry;
+            r.d[k] = t & BN_MASK;
+            carry = t >> BN_BITS;
+            k = k + 1;
+        }
+        if (k > used) { used = k; }
+        i = i + 1;
+    }
+    r.n = used;
+    return bn_fix(r);
+}
+// What a string says, as BigInt() reads it: 0 when it does not say a number.
+fn bn_from_str(st as *Str) as i64 {
+    let is *u8 as s = cast(*u8, st.bytes);
+    let is i64 as i with mut = 0;
+    let is i64 as n with mut = st.len;
+    while (i < n && is_space(cast(i64, s[i])) == 1) { i = i + 1; }
+    while (n > i && is_space(cast(i64, s[n - 1])) == 1) { n = n - 1; }
+    if (i == n) { return cast(i64, bn_new(0)); }
+    let is i64 as radix with mut = 10;
+    let is i64 as neg with mut = 0;
+    if (n - i > 2 && s[i] == 48) {
+        let is i64 as x = cast(i64, s[i + 1]) | 32;
+        if (x == 120) { radix = 16; } else if (x == 111) { radix = 8; } else if (x == 98) { radix = 2; }
+        if (radix != 10) { i = i + 2; }
+    }
+    if (radix == 10 && (s[i] == 45 || s[i] == 43)) {
+        if (s[i] == 45) { neg = 1; }
+        i = i + 1;
+        if (i == n) { return 0; }
+    }
+    let is i64 as r = bn_parse(cast(*u8, cast(i64, s) + i), n - i, radix);
+    if (r == 0) { return 0; }
+    if (neg == 1) { cast(*BigV, r).neg = 1; }
+    return bn_fix(cast(*BigV, r));
+}
+// A literal, as the translator left its digits.
+fn rt_big_lit(sv as i64) as i64 {
+    let is i64 as r = bn_from_str(cast(*Str, sv));
+    if (r == 0) { return rt_error("SyntaxError", "Invalid BigInt syntax"); }
+    return r;
+}
+fn bn_to_str(b as *BigV, radix as i64) as i64 {
+    if (b.n == 0) { return lit("0"); }
+    // The biggest power of the radix that fits a limb, a run of digits at a time.
+    let is i64 as chunk with mut = radix;
+    let is i64 as per with mut = 1;
+    while (chunk * radix < BN_BASE) { chunk = chunk * radix; per = per + 1; }
+    let is i64 as room = b.n * BN_BITS + 2;
+    let is i64 as buf = byte_alloc(room);
+    let is i64 as at with mut = room;
+    let is *i64 as w = cast(*i64, alloc(b.n * 8));
+    let is i64 as i with mut = 0;
+    while (i < b.n) { w[i] = b.d[i]; i = i + 1; }
+    let is i64 as used with mut = b.n;
+    while (used > 0) {
+        let is i64 as rem with mut = 0;
+        i = used - 1;
+        while (i >= 0) {
+            let is i64 as cur = (rem << BN_BITS) | w[i];
+            w[i] = cur / chunk;
+            rem = cur % chunk;
+            i = i - 1;
+        }
+        while (used > 0 && w[used - 1] == 0) { used = used - 1; }
+        let is i64 as k with mut = 0;
+        while (k < per && (used > 0 || rem > 0)) {
+            let is i64 as dg = rem % radix;
+            rem = rem / radix;
+            at = at - 1;
+            if (dg < 10) { *cast(*u8, buf + at) = cast(u8, 48 + dg); }
+            else { *cast(*u8, buf + at) = cast(u8, 87 + dg); }
+            k = k + 1;
+        }
+    }
+    if (b.neg == 1) { at = at - 1; *cast(*u8, buf + at) = cast(u8, 45); }
+    return str_new(buf + at, room - at);
+}
+// a compared with a number: -1, 0, 1, or 2 when the number is NaN.
+fn bn_cmp_f(a as *BigV, f as f64) as i64 {
+    if (f != f) { return 2; }
+    if (f > 1.7976931348623157e308) { return -1; }
+    if (f < -1.7976931348623157e308) { return 1; }
+    let is f64 as whole = math.floor(f);
+    let is i64 as c = bn_order(a, cast(*BigV, bn_from_f64(whole)));
+    if (c != 0) { return c; }
+    if (whole < f) { return -1; }
+    return 0;
+}
+// A BigInt against any primitive: -1, 0, 1, or 2 when they cannot be ordered.
+fn bn_vs(a as *BigV, y as i64) as i64 {
+    if (is_big(y) == 1) { return bn_order(a, cast(*BigV, y)); }
+    if (is_ptr(y) == 1 && kind_of(y) == K_STR) {
+        let is i64 as p = bn_from_str(cast(*Str, y));
+        if (p == 0) { return 2; }
+        return bn_order(a, cast(*BigV, p));
+    }
+    if (is_ptr(y) == 1) { return 2; }
+    return bn_cmp_f(a, to_num_f(y));
+}
+// a < b with either one a BigInt: 1, 0, or 2 for undefined.
+fn bn_lt(a as i64, b as i64) as i64 {
+    if (is_big(a) == 1) {
+        let is i64 as c = bn_vs(cast(*BigV, a), b);
+        if (c == 2) { return 2; }
+        return cast(i64, c < 0);
+    }
+    let is i64 as c = bn_vs(cast(*BigV, b), a);
+    if (c == 2) { return 2; }
+    return cast(i64, c > 0);
+}
+fn bn_eq(a as i64, b as i64) as i32 {
+    let is i64 as c with mut = 2;
+    if (is_big(a) == 1) { c = bn_vs(cast(*BigV, a), b); }
+    else { c = bn_vs(cast(*BigV, b), a); }
+    if (c == 0) { return 1; }
+    return 0;
+}
+// The numeric value of something, a BigInt staying one: for x++ and the like.
+fn rt_numeric(v as i64) as i64 {
+    if ((v & NUM_TAG) != 0) { return v; }
+    let is i64 as p = to_prim(v, 0);
+    if (is_big(p) == 1) { return p; }
+    return box_num(to_num_f(p));
+}
+fn rt_inc(old as i64, one as i64) as i64 {
+    if (is_big(old) == 1) {
+        if (int_of(one) > 0) { return bn_add(cast(*BigV, old), cast(*BigV, bn_from_i64(1))); }
+        return bn_sub(cast(*BigV, old), cast(*BigV, bn_from_i64(1)));
+    }
+    return rt_add(old, one);
+}
+fn bn_this(t as i64) as i64 {
+    if (is_big(t) == 1) { return t; }
+    if (is_obj(t) == 1) {
+        let is i64 as held = get_slow(t, lit("__bigint"), NOIC());
+        if (is_big(held) == 1) { return held; }
+    }
+    return rt_error("TypeError", "BigInt.prototype.valueOf requires that 'this' be a BigInt");
+}
+fn n_big_tostring(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    let is i64 as v = bn_this(t);
+    let is i64 as radix with mut = 10;
+    if (a != UNDEF) { radix = to_i32(a); }
+    if (radix < 2 || radix > 36) { return rt_error("RangeError", "toString() radix must be between 2 and 36"); }
+    return bn_to_str(cast(*BigV, v), radix);
+}
+fn n_big_valueof(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { return bn_this(t); }
+fn n_big_locale(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    let is *Str as s = cast(*Str, bn_to_str(cast(*BigV, bn_this(t)), 10));
+    let is i64 as digits with mut = s.len;
+    let is i64 as first with mut = 0;
+    if (cast(*BigV, bn_this(t)).neg == 1) { digits = digits - 1; first = 1; }
+    let is i64 as out = byte_alloc(s.len + digits / 3 + 1);
+    let is i64 as at with mut = 0;
+    if (first == 1) { *cast(*u8, out) = cast(u8, 45); at = 1; }
+    let is i64 as i with mut = 0;
+    while (i < digits) {
+        if (i > 0 && (digits - i) % 3 == 0) { *cast(*u8, out + at) = cast(u8, 44); at = at + 1; }
+        *cast(*u8, out + at) = s.bytes[first + i];
+        at = at + 1;
+        i = i + 1;
+    }
+    return str_new(out, at);
+}
+// What BigInt.asIntN and typed arrays take: anything but a number.
+fn to_big(v as i64) as i64 {
+    let is i64 as p = to_prim(v, 0);
+    if (is_big(p) == 1) { return p; }
+    if (p == TRUEV) { return bn_from_i64(1); }
+    if (p == FALSEV) { return bn_from_i64(0); }
+    if (is_ptr(p) == 1 && kind_of(p) == K_STR) {
+        let is i64 as r = bn_from_str(cast(*Str, p));
+        if (r == 0) { return rt_error_key("SyntaxError", "Cannot convert to a BigInt: ", p); }
+        return r;
+    }
+    return rt_error("TypeError", "Cannot convert a value to a BigInt");
+}
+fn n_bigint(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    if (is_ptr(t) == 1 && t == rt_nt_this && rt_nt == rt_callee) { return rt_error("TypeError", "BigInt is not a constructor"); }
+    let is i64 as p = to_prim(a, 0);
+    if ((p & NUM_TAG) != 0) {
+        let is f64 as f = to_num_f(p);
+        if (f != f || f > 1.7976931348623157e308 || f < -1.7976931348623157e308 || math.floor(f) != f) {
+            return rt_error_key("RangeError", "A number cannot be converted to a BigInt because it is not an integer: ", to_str(p));
+        }
+        return bn_from_f64(f);
+    }
+    return to_big(p);
+}
+fn bn_low_bits(v as *BigV, bits as i64) as i64 {
+    // v mod 2^bits, never negative: two's complement cut to size.
+    let is i64 as mask = bn_sub(cast(*BigV, bn_shift(cast(*BigV, bn_from_i64(1)), bits)), cast(*BigV, bn_from_i64(1)));
+    return bn_bitop(6, v, cast(*BigV, mask));
+}
+fn bn_index(v as i64) as i64 {
+    let is f64 as f = to_num_f(v);
+    if (f != f) { return 0; }
+    if (f < 0.0 || f > 9007199254740991.0) { rt_error("RangeError", "Invalid value: not (convertible to) a safe integer"); }
+    return cast(i64, f);
+}
+fn n_big_asuint(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    let is i64 as bits = bn_index(a);
+    let is i64 as v = to_big(b);
+    if (bits == 0) { return bn_from_i64(0); }
+    return bn_low_bits(cast(*BigV, v), bits);
+}
+fn n_big_asint(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    let is i64 as bits = bn_index(a);
+    let is i64 as v = to_big(b);
+    if (bits == 0) { return bn_from_i64(0); }
+    let is i64 as low = bn_low_bits(cast(*BigV, v), bits);
+    if (bn_bit(cast(*BigV, low), bits - 1) == 1) {
+        return bn_sub(cast(*BigV, low), cast(*BigV, bn_shift(cast(*BigV, bn_from_i64(1)), bits)));
+    }
+    return low;
+}
+// Bits for a typed array or a DataView, low 64.
+fn bn_to_u64(v as i64) as i64 {
+    let is *BigV as low = cast(*BigV, bn_low_bits(cast(*BigV, to_big(v)), 64));
+    let is i64 as r with mut = 0;
+    if (low.n > 0) { r = low.d[0]; }
+    if (low.n > 1) { r = r | (low.d[1] << BN_BITS); }
+    if (low.n > 2) { r = r | (low.d[2] << 60); }
+    return r;
+}
+fn bn_init() as void {
+    P_BIGINT = obj_new();
+    def_n(P_BIGINT, "toString", fn_ptr(n_big_tostring));
+    def_n(P_BIGINT, "valueOf", fn_ptr(n_big_valueof));
+    def_n(P_BIGINT, "toLocaleString", fn_ptr(n_big_locale));
+    let is i64 as c = fn_with_proto(fn_ptr(n_bigint), P_BIGINT);
+    def_n(c, "asUintN", fn_ptr(n_big_asuint));
+    def_n(c, "asIntN", fn_ptr(n_big_asint));
+    def_prop(P_BIGINT, "constructor", c);
+    def_prop(G_global, "BigInt", c);
+}

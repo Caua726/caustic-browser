@@ -369,7 +369,7 @@ fn arr_push(av as i64, v as i64) as void {
     a.len = a.len + 1;
 }
 fn has_shape(k as i64) as i32 {
-    if (k == K_OBJ || k == K_FN || k == K_ARR || k == K_HOST || k == K_STYLE || k == K_REGEX || k == K_PROXY || k == K_TYPED) { return 1; }
+    if (k == K_OBJ || k == K_FN || k == K_ARR || k == K_ABUF || k == K_HOST || k == K_STYLE || k == K_REGEX || k == K_PROXY || k == K_TYPED) { return 1; }
     return 0;
 }
 fn is_obj(v as i64) as i32 {
@@ -422,6 +422,7 @@ fn shape_rebuild(o as *Obj, skip as i64, key as i64, flags as i64, fresh_root as
 fn proto_start(v as i64, k as i64) as i64 {
     if (k == K_STR) { return P_STRING; }
     if (k == K_SYM) { return P_SYMBOL; }
+    if (k == K_BIG) { return P_BIGINT; }
     return UNDEF;
 }
 fn str_index_of_key(key as i64) as i64 {
@@ -456,6 +457,8 @@ fn get_slow(ov as i64, key as i64, ic as *i64) as i64 {
             start = P_STRING;
         } else if (k == K_SYM) {
             start = P_SYMBOL;
+        } else if (k == K_BIG) {
+            start = P_BIGINT;
         } else {
             if (k == K_PROXY) { return proxy_get(ov, key); }
             if (k == K_ARR || k == K_TYPED) {
@@ -507,6 +510,7 @@ fn get_slow(ov as i64, key as i64, ic as *i64) as i64 {
         pv = h.proto;
         depth = depth + 1;
     }
+    if (ov == G_global) { return named_on_window(key); }
     return UNDEF;
 }
 fn rt_get(ov as i64, key as i64, ic as *i64) as i64 {
@@ -541,6 +545,7 @@ fn set_slow(ov as i64, key as i64, v as i64, ic as *i64) as void {
         if (key == S_length) {
             let is *Arr as a = cast(*Arr, ov);
             let is i64 as nl = cast(i64, to_num_f(v));
+            if (a.len < nl) { a.code = ARR_HOLES; }
             while (a.len < nl) { arr_push(ov, UNDEF); }
             a.len = nl;
             return;
@@ -611,7 +616,10 @@ fn geti_slow(ov as i64, k as i64) as i64 {
             let is i64 as kd = kind_of(ov);
             if (kd == K_ARR || kd == K_TYPED) {
                 let is *Arr as a = cast(*Arr, ov);
-                if (i < a.len) { return a.data[i]; }
+                if (i < a.len) {
+                    if (kd == K_TYPED) { return ta_get(a, i); }
+                    return a.data[i];
+                }
                 return UNDEF;
             }
             if (kd == K_STR) {
@@ -643,7 +651,7 @@ fn seti_slow(ov as i64, k as i64, v as i64) as void {
         let is *Arr as ta = cast(*Arr, ov);
         if (cast(f64, i0) == d0 && i0 >= 0) {
             // Past the end, a typed array just does not take it.
-            if (i0 < ta.len) { ta.data[i0] = typed_coerce(cast(i64, ta.env), v); }
+            ta_set(ta, i0, v);
             return;
         }
     }
@@ -652,6 +660,7 @@ fn seti_slow(ov as i64, k as i64, v as i64) as void {
         let is i64 as i = cast(i64, d);
         if (cast(f64, i) == d && i >= 0) {
             let is *Arr as a = cast(*Arr, ov);
+            if (a.len < i) { a.code = ARR_HOLES; }
             while (a.len <= i) { arr_push(ov, UNDEF); }
             a.data[i] = v;
             return;
@@ -689,7 +698,11 @@ fn own_has(ov as i64, key as i64) as i32 {
     if (k == K_ARR || k == K_TYPED) {
         if (key == S_length) { return 1; }
         let is i64 as ai = str_index_of_key(key);
-        if (ai >= 0) { if (ai < cast(*Arr, ov).len) { return 1; } return 0; }
+        if (ai >= 0) {
+            if (ai >= cast(*Arr, ov).len) { return 0; }
+            if (k == K_ARR && cast(i64, cast(*Arr, ov).code) != 0 && cast(*Arr, ov).data[ai] == UNDEF) { return 0; }
+            return 1;
+        }
     }
     if (k == K_FN && key == S_prototype) { get_slow(ov, S_prototype, NOIC()); }
     if (shape_find(cast(*Obj, ov).shape, key) >= 0) { return 1; }
@@ -715,7 +728,10 @@ fn rt_delete(ov as i64, kv as i64) as i64 {
     if (o.frozen == 1) { return FALSEV; }
     if (kind_of(ov) == K_ARR) {
         let is i64 as ai = str_index_of_key(key);
-        if (ai >= 0) { if (ai < cast(*Arr, ov).len) { cast(*Arr, ov).data[ai] = UNDEF; } return TRUEV; }
+        if (ai >= 0) {
+            if (ai < cast(*Arr, ov).len) { cast(*Arr, ov).data[ai] = UNDEF; cast(*Arr, ov).code = ARR_HOLES; }
+            return TRUEV;
+        }
     }
     if (shape_find(o.shape, key) >= 0) {
         if ((shape_flags(o.shape, key) & P_NOCONF) != 0) { return FALSEV; }
@@ -752,7 +768,10 @@ fn own_keys(ov as i64, only_enum as i64, syms as i64) as i64 {
     if (k == K_PROXY) { return proxy_keys(ov, only_enum, syms); }
     if (k == K_ARR || k == K_TYPED) {
         let is i64 as i with mut = 0;
-        while (i < cast(*Arr, ov).len) { arr_push(r, intern(int_str(i))); i = i + 1; }
+        while (i < cast(*Arr, ov).len) {
+            if (!(k == K_ARR && cast(i64, cast(*Arr, ov).code) != 0 && cast(*Arr, ov).data[i] == UNDEF)) { arr_push(r, intern(int_str(i))); }
+            i = i + 1;
+        }
     }
     let is *Obj as o = cast(*Obj, ov);
     let is i64 as n = o.shape.count;
@@ -888,7 +907,9 @@ fn rt_def_accessor(o as i64, kv as i64, g as i64, s as i64, enumerable as i64) a
 // ── Calls ──
 let is i64 as rt_argc with mut = 0;
 let is i64 as rt_callee with mut = 0;
-let is [4096]i64 as rt_x with mut;
+let is [4096]i64 as rt_x0 with mut;
+let is *i64 as rt_x with mut = cast(*i64, 0);
+let is i64 as rt_x_cap with mut = 4096;
 let is i64 as rt_jump with mut = 0;
 let is i64 as rt_jump_cont with mut = 0;
 let is i64 as stack_limit with mut = 0;
@@ -932,7 +953,11 @@ fn arr_at(a as *Arr, i as i64) as i64 { if (i < a.len) { return a.data[i]; } ret
 fn spread_args(av as i64) as void {
     let is *Arr as a = cast(*Arr, av);
     let is i64 as i with mut = 4;
-    if (a.len > 4100) { rt_error("RangeError", "too many arguments"); }
+    if (a.len - 4 > rt_x_cap) {
+        if (a.len > 16777216) { rt_error("RangeError", "Maximum call stack size exceeded"); }
+        rt_x_cap = a.len * 2;
+        rt_x = cast(*i64, os_map(rt_x_cap * 8));
+    }
     while (i < a.len) { rt_x[i - 4] = a.data[i]; i = i + 1; }
     rt_argc = a.len;
 }
@@ -1049,8 +1074,44 @@ fn rt_class_proto(f as i64, parent as i64) as i64 {
     rt_set_proto(f, parent);
     return p;
 }
+// An object literal's methods: what super means is the object's prototype as it is right then.
+fn rt_home(o as i64) as i64 {
+    let is i64 as h = obj_new();
+    rt_set_proto(h, NULLV);
+    obj_add(cast(*Obj, h), lit("%home"), o);
+    return h;
+}
+// Reading through super: found further up, but it is still this that a getter sees.
+fn rt_super_get(base as i64, key as i64, this_v as i64) as i64 {
+    let is i64 as pv with mut = base;
+    let is i64 as k = key_of(key);
+    while (is_ptr(pv) == 1) {
+        let is *Obj as h = cast(*Obj, pv);
+        let is i64 as hi = shape_find(h.shape, k);
+        if (hi >= 0) {
+            let is *Acc as ac = acc_of(h.slots[hi]);
+            if (cast(i64, ac) != 0) {
+                if (ac.getter == UNDEF) { return UNDEF; }
+                return rt_fcall(ac.getter, this_v, 0, UNDEF, UNDEF, UNDEF, UNDEF);
+            }
+            return h.slots[hi];
+        }
+        pv = h.proto;
+    }
+    return UNDEF;
+}
+fn rt_super_static(parent as i64) as i64 {
+    if (parent == UNDEF || parent == NULLV) { return P_FN; }
+    let is *Obj as o = cast(*Obj, parent);
+    let is i64 as hi = shape_find(o.shape, lit("%home"));
+    if (hi >= 0) { return cast(*Obj, o.slots[hi]).proto; }
+    return parent;
+}
 fn rt_super_base(parent as i64) as i64 {
     if (parent == UNDEF || parent == NULLV) { return P_OBJECT; }
+    let is *Obj as ho = cast(*Obj, parent);
+    let is i64 as hi = shape_find(ho.shape, lit("%home"));
+    if (hi >= 0) { return cast(*Obj, ho.slots[hi]).proto; }
     return get_slow(parent, S_prototype, NOIC());
 }
 
@@ -1089,6 +1150,7 @@ fn to_str(v as i64) as i64 {
     let is i64 as k = kind_of(v);
     if (k == K_STR) { return v; }
     if (k == K_SYM) { return rt_error("TypeError", "Cannot convert a Symbol to a string"); }
+    if (k == K_BIG) { return bn_to_str(cast(*BigV, v), 10); }
     return to_str(to_prim(v, 1));
 }
 fn is_space(c as i64) as i32 { if (c == 32 || (c >= 9 && c <= 13)) { return 1; } return 0; }
@@ -1156,6 +1218,7 @@ fn to_num_f(v as i64) as f64 {
     let is i64 as k = kind_of(v);
     if (k == K_STR) { return parse_num(cast(*Str, v), 1); }
     if (k == K_SYM) { rt_error("TypeError", "Cannot convert a Symbol to a number"); return 0.0; }
+    if (k == K_BIG) { rt_error("TypeError", "Cannot convert a BigInt value to a number"); return 0.0; }
     return to_num_f(to_prim(v, 0));
 }
 fn to_i32(v as i64) as i64 {
@@ -1180,13 +1243,16 @@ fn rt_truthy(v as i64) as i32 {
         return 1;
     }
     if (kind_of(v) == K_STR) { if (cast(*Str, v).len > 0) { return 1; } return 0; }
+    if (kind_of(v) == K_BIG) { if (cast(*BigV, v).n > 0) { return 1; } return 0; }
     return 1;
 }
 fn add_slow(a as i64, b as i64) as i64 {
     if ((a & NUM_TAG) != 0 && (b & NUM_TAG) != 0) { return box_d(to_num_f(a) + to_num_f(b)); }
     let is i64 as x = to_prim(a, 2);
     let is i64 as y = to_prim(b, 2);
+    if (is_big(x) == 1 && is_big(y) == 1) { return bn_add(cast(*BigV, x), cast(*BigV, y)); }
     if ((is_ptr(x) == 1 && kind_of(x) == K_STR) || (is_ptr(y) == 1 && kind_of(y) == K_STR)) { return str_concat(to_str(x), to_str(y)); }
+    if (is_big(x) == 1 || is_big(y) == 1) { return bn_bin(0, x, y); }
     return box_d(to_num_f(x) + to_num_f(y));
 }
 fn rt_add(a as i64, b as i64) as i64 {
@@ -1197,7 +1263,14 @@ fn rt_add(a as i64, b as i64) as i64 {
     }
     return add_slow(a, b);
 }
-fn sub_slow(a as i64, b as i64) as i64 { return box_d(to_num_f(a) - to_num_f(b)); }
+// Both to primitives, and whether that made a BigInt of either.
+fn sub_slow(a as i64, b as i64) as i64 {
+    if ((a & b & NUM_TAG) != 0) { return box_d(to_num_f(a) - to_num_f(b)); }
+    let is i64 as x = to_prim(a, 0);
+    let is i64 as y = to_prim(b, 0);
+    if (is_big(x) == 1 || is_big(y) == 1) { return bn_bin(1, x, y); }
+    return box_d(to_num_f(x) - to_num_f(y));
+}
 fn rt_sub(a as i64, b as i64) as i64 {
     if (((a & b) >> 49) == -1) {
         let is i64 as r = int_of(a) - int_of(b);
@@ -1206,7 +1279,13 @@ fn rt_sub(a as i64, b as i64) as i64 {
     }
     return sub_slow(a, b);
 }
-fn mul_slow(a as i64, b as i64) as i64 { return box_d(to_num_f(a) * to_num_f(b)); }
+fn mul_slow(a as i64, b as i64) as i64 {
+    if ((a & b & NUM_TAG) != 0) { return box_d(to_num_f(a) * to_num_f(b)); }
+    let is i64 as x = to_prim(a, 0);
+    let is i64 as y = to_prim(b, 0);
+    if (is_big(x) == 1 || is_big(y) == 1) { return bn_bin(2, x, y); }
+    return box_d(to_num_f(x) * to_num_f(y));
+}
 fn rt_mul(a as i64, b as i64) as i64 {
     if (((a & b) >> 49) == -1) {
         let is i64 as x = int_of(a);
@@ -1217,33 +1296,87 @@ fn rt_mul(a as i64, b as i64) as i64 {
     }
     return mul_slow(a, b);
 }
-fn rt_div(a as i64, b as i64) as i64 { return box_num(to_num_f(a) / to_num_f(b)); }
+fn rt_div(a as i64, b as i64) as i64 {
+    if ((a & b & NUM_TAG) != 0) { return box_num(to_num_f(a) / to_num_f(b)); }
+    let is i64 as x = to_prim(a, 0);
+    let is i64 as y = to_prim(b, 0);
+    if (is_big(x) == 1 || is_big(y) == 1) { return bn_bin(3, x, y); }
+    return box_num(to_num_f(x) / to_num_f(y));
+}
 fn rt_mod(a as i64, b as i64) as i64 {
     if (((a & b) >> 49) == -1) {
         let is i64 as x = int_of(a);
         let is i64 as y = int_of(b);
         if (x >= 0 && y > 0) { return box_i(x % y); }
     }
-    let is f64 as fb = to_num_f(b);
-    let is f64 as fa = to_num_f(a);
+    let is i64 as xp = to_prim(a, 0);
+    let is i64 as yp = to_prim(b, 0);
+    if (is_big(xp) == 1 || is_big(yp) == 1) { return bn_bin(4, xp, yp); }
+    let is f64 as fb = to_num_f(yp);
+    let is f64 as fa = to_num_f(xp);
     if (fb == 0.0 || fa != fa || fb != fb || fa > 1.7976931348623157e308 || fa < -1.7976931348623157e308) { return box_d(math.nan()); }
     if (fb > 1.7976931348623157e308 || fb < -1.7976931348623157e308) { return box_d(fa); }
     return box_num(math.fmod(fa, fb));
 }
-fn rt_pow(a as i64, b as i64) as i64 { return box_num(pow_f(to_num_f(a), to_num_f(b))); }
+fn rt_pow(a as i64, b as i64) as i64 {
+    let is i64 as x = to_prim(a, 0);
+    let is i64 as y = to_prim(b, 0);
+    if (is_big(x) == 1 || is_big(y) == 1) { return bn_bin(5, x, y); }
+    return box_num(pow_f(to_num_f(x), to_num_f(y)));
+}
 fn pow_f(x as f64, y as f64) as f64 { return math.pow(x, y); }
 fn rt_neg(a as i64) as i64 {
     if ((a >> 49) == -1 && int_of(a) != 0) { return box_num(0.0 - cast(f64, int_of(a))); }
-    return box_d(-1.0 * to_num_f(a));
+    let is i64 as p = to_prim(a, 0);
+    if (is_big(p) == 1) {
+        let is *BigV as m = bn_copy(cast(*BigV, p));
+        m.neg = 1 - m.neg;
+        return bn_fix(m);
+    }
+    return box_d(-1.0 * to_num_f(p));
 }
 fn rt_pos(a as i64) as i64 { if ((a & NUM_TAG) != 0) { return a; } return box_num(to_num_f(a)); }
-fn rt_band(a as i64, b as i64) as i64 { return box_i(to_i32(a) & to_i32(b)); }
-fn rt_bor(a as i64, b as i64) as i64 { return box_i(to_i32(a) | to_i32(b)); }
-fn rt_bxor(a as i64, b as i64) as i64 { return box_i(to_i32(a) ^ to_i32(b)); }
-fn rt_bnot(a as i64) as i64 { return box_i(to_i32(a) ^ -1); }
-fn rt_shl(a as i64, b as i64) as i64 { return box_i(cast(i64, cast(i32, (to_i32(a) & 4294967295) << (to_i32(b) & 31)))); }
-fn rt_shr(a as i64, b as i64) as i64 { return box_i(to_i32(a) >> (to_i32(b) & 31)); }
+// The bit operators, for operands that were not both numbers already.
+fn bit_slow(op as i64, a as i64, b as i64) as i64 {
+    let is i64 as x = to_prim(a, 0);
+    let is i64 as y = to_prim(b, 0);
+    if (is_big(x) == 1 || is_big(y) == 1) { return bn_bin(op, x, y); }
+    if (op == 6) { return box_i(to_i32(x) & to_i32(y)); }
+    if (op == 7) { return box_i(to_i32(x) | to_i32(y)); }
+    if (op == 8) { return box_i(to_i32(x) ^ to_i32(y)); }
+    if (op == 9) { return rt_shl(box_i(to_i32(x)), box_i(to_i32(y))); }
+    if (op == 10) { return rt_shr(box_i(to_i32(x)), box_i(to_i32(y))); }
+    return rt_ushr(box_i(to_i32(x)), box_i(to_i32(y)));
+}
+fn rt_band(a as i64, b as i64) as i64 {
+    if ((a & b & NUM_TAG) == 0) { return bit_slow(6, a, b); }
+    return box_i(to_i32(a) & to_i32(b));
+}
+fn rt_bor(a as i64, b as i64) as i64 {
+    if ((a & b & NUM_TAG) == 0) { return bit_slow(7, a, b); }
+    return box_i(to_i32(a) | to_i32(b));
+}
+fn rt_bxor(a as i64, b as i64) as i64 {
+    if ((a & b & NUM_TAG) == 0) { return bit_slow(8, a, b); }
+    return box_i(to_i32(a) ^ to_i32(b));
+}
+fn rt_bnot(a as i64) as i64 {
+    if ((a & NUM_TAG) == 0) {
+        let is i64 as p = to_prim(a, 0);
+        if (is_big(p) == 1) { return bn_sub(cast(*BigV, rt_neg(p)), cast(*BigV, bn_from_i64(1))); }
+        return box_i(to_i32(p) ^ -1);
+    }
+    return box_i(to_i32(a) ^ -1);
+}
+fn rt_shl(a as i64, b as i64) as i64 {
+    if ((a & b & NUM_TAG) == 0) { return bit_slow(9, a, b); }
+    return box_i(cast(i64, cast(i32, (to_i32(a) & 4294967295) << (to_i32(b) & 31)))); }
+fn rt_shr(a as i64, b as i64) as i64 {
+    if ((a & b & NUM_TAG) == 0) { return bit_slow(10, a, b); }
+    return box_i(to_i32(a) >> (to_i32(b) & 31));
+}
 fn rt_ushr(a as i64, b as i64) as i64 {
+    if ((a & b & NUM_TAG) == 0) { return bit_slow(11, a, b); }
     let is i64 as r = (to_i32(a) & 4294967295) >> (to_i32(b) & 31);
     if (r <= 2147483647) { return box_i(r); }
     return box_d(cast(f64, r));
@@ -1255,6 +1388,7 @@ fn rt_seq(a as i64, b as i64) as i32 {
     if (is_ptr(a) == 1 && is_ptr(b) == 1 && kind_of(a) == K_STR && kind_of(b) == K_STR) {
         return bytes_eq(cast(*Str, a), cast(*Str, b));
     }
+    if (is_big(a) == 1 && is_big(b) == 1) { if (bn_order(cast(*BigV, a), cast(*BigV, b)) == 0) { return 1; } return 0; }
     return 0;
 }
 fn rt_leq(a as i64, b as i64) as i32 {
@@ -1263,6 +1397,7 @@ fn rt_leq(a as i64, b as i64) as i32 {
     if (is_obj(a) == 1 && is_obj(b) == 1) { if (a == b) { return 1; } return 0; }
     if (is_obj(a) == 1) { return rt_leq(to_prim(a, 2), b); }
     if (is_obj(b) == 1) { return rt_leq(a, to_prim(b, 2)); }
+    if (is_big(a) == 1 || is_big(b) == 1) { return bn_eq(a, b); }
     if (is_ptr(a) == 1 && is_ptr(b) == 1) { return rt_seq(a, b); }
     if ((a & NUM_TAG) != 0 && (b & NUM_TAG) != 0) { return rt_seq(a, b); }
     if (is_ptr(a) == 1 && kind_of(a) == K_SYM) { return 0; }
@@ -1289,12 +1424,14 @@ fn lt_slow(a0 as i64, b0 as i64) as i32 {
     let is i64 as a = to_prim(a0, 0);
     let is i64 as b = to_prim(b0, 0);
     if (both_str(a, b) == 1) { if (str_cmp(a, b) < 0) { return 1; } return 0; }
+    if (is_big(a) == 1 || is_big(b) == 1) { if (bn_lt(a, b) == 1) { return 1; } return 0; }
     if (to_num_f(a) < to_num_f(b)) { return 1; } return 0;
 }
 fn le_slow(a0 as i64, b0 as i64) as i32 {
     let is i64 as a = to_prim(a0, 0);
     let is i64 as b = to_prim(b0, 0);
     if (both_str(a, b) == 1) { if (str_cmp(a, b) <= 0) { return 1; } return 0; }
+    if (is_big(a) == 1 || is_big(b) == 1) { if (bn_lt(b, a) == 0) { return 1; } return 0; }
     if (to_num_f(a) <= to_num_f(b)) { return 1; } return 0;
 }
 fn rt_lt(a as i64, b as i64) as i32 {
@@ -1315,6 +1452,7 @@ fn rt_typeof(v as i64) as i64 {
     let is i64 as k = kind_of(v);
     if (k == K_STR) { return lit("string"); }
     if (k == K_SYM) { return lit("symbol"); }
+    if (k == K_BIG) { return lit("bigint"); }
     if (k == K_FN) { return lit("function"); }
     if (k == K_PROXY && kind_of(cast(*Obj, v).env[0]) == K_FN) { return lit("function"); }
     return lit("object");
@@ -1322,7 +1460,26 @@ fn rt_typeof(v as i64) as i64 {
 
 // ── Errors ──
 let is i64 as G_global with mut = 10;
+// With CAUSTIC_JS_TRACE, the statement that was running when the runtime raised an error.
+let is i64 as rt_at with mut = 0;
+let is *u8 as rt_at_src with mut = cast(*u8, 0);
+fn rt_where(msg as *u8) as void {
+    if (cast(i64, rt_at_src) == 0) { return; }
+    syscall(1, 2, "js error: ", 10);
+    syscall(1, 2, msg, cstrlen(msg));
+    syscall(1, 2, "\n    near: ", 12);
+    let is i64 as back with mut = 100;
+    if (rt_at < back) { back = rt_at; }
+    let is i64 as start = cast(i64, rt_at_src) + rt_at - back;
+    let is i64 as n with mut = 0;
+    while (n < back + 200 && cast(i64, *cast(*u8, start + n)) != 0) { n = n + 1; }
+    syscall(1, 2, start, back);
+    syscall(1, 2, " <<<HERE>>> ", 12);
+    syscall(1, 2, start + back, n - back);
+    syscall(1, 2, "\n", 1);
+}
 fn rt_error(kind_name as *u8, msg as *u8) as i64 {
+    rt_where(msg);
     let is i64 as ctor = rt_global_or_undef(lit(kind_name));
     let is i64 as text = str_new(cast(i64, msg), cstrlen(msg));
     if (ctor != UNDEF) {
@@ -1333,6 +1490,7 @@ fn rt_error(kind_name as *u8, msg as *u8) as i64 {
     return 0;
 }
 fn rt_error_key(kind_name as *u8, msg as *u8, key as i64) as i64 {
+    rt_where(msg);
     let is i64 as ctor = rt_global_or_undef(lit(kind_name));
     let is i64 as text with mut = str_new(cast(i64, msg), cstrlen(msg));
     if (kind_of(key) == K_STR) { text = str_concat(text, key); }
@@ -1341,6 +1499,15 @@ fn rt_error_key(kind_name as *u8, msg as *u8, key as i64) as i64 {
         ex.throw(rt_new(ctor, text, UNDEF, UNDEF, UNDEF));
     }
     ex.throw(text);
+    return 0;
+}
+// A bare name also finds what window has from further up its chain.
+fn global_inherits(key as i64) as i64 {
+    let is i64 as p with mut = cast(*Obj, G_global).proto;
+    while (is_ptr(p) == 1 && is_obj(p) == 1) {
+        if (shape_find(cast(*Obj, p).shape, key) >= 0) { return 1; }
+        p = cast(*Obj, p).proto;
+    }
     return 0;
 }
 fn rt_global_or_undef(key as i64) as i64 {
@@ -1352,11 +1519,15 @@ fn rt_global_or_undef(key as i64) as i64 {
         if (cast(i64, ac) != 0) { return get_slow(G_global, key, NOIC()); }
         return g.slots[i];
     }
-    return UNDEF;
+    if (global_inherits(key) == 1) { return get_slow(G_global, key, NOIC()); }
+    return named_on_window(key);
 }
 fn rt_global(key as i64) as i64 {
     let is *Obj as g = cast(*Obj, G_global);
-    if (shape_find(g.shape, key) >= 0) { return get_slow(G_global, key, NOIC()); }
+    if (shape_find(g.shape, key) >= 0 || global_inherits(key) == 1) { return get_slow(G_global, key, NOIC()); }
+    let is i64 as named = named_on_window(key);
+    if (named != UNDEF) { return named; }
+    rt_where("a name not defined");
     let is i64 as text = str_concat(key, lit(" is not defined"));
     let is i64 as ctor = rt_global_or_undef(lit("ReferenceError"));
     if (ctor != UNDEF) { rt_argc = 1; ex.throw(rt_new(ctor, text, UNDEF, UNDEF, UNDEF)); }
@@ -1416,7 +1587,7 @@ fn rt_iter(v as i64) as i64 {
     c.kind = K_CURSOR; c.shape = 1; c.subject = v; c.idx = 0; c.mode = 0; c.next_fn = 0;
     if (is_ptr(v) == 1) {
         let is i64 as k = kind_of(v);
-        if (k == K_ARR || k == K_TYPED) {
+        if (k == K_ARR) {
             // The plain case, unless someone replaced how arrays iterate.
             return cast(i64, c);
         }
@@ -1490,6 +1661,7 @@ struct Co {
     state as i64;       // 0 fresh, 1 suspended, 2 running, 3 done
     sent as i64;
     sent_mode as i64;   // 0 next, 1 throw, 2 return
+    ret_v as i64;       // what return() said, through any finally
     out as i64;         // what it handed back
     threw as i64;
     head as i64;
@@ -1511,7 +1683,7 @@ fn co_entry() as void {
     if (code != 0) {
         // Past the top of the body: the asker gets it.
         c = co_cur;
-        if (code == CO_RETURN) { c.out = c.sent; c.threw = 0; }
+        if (code == CO_RETURN) { c.out = c.ret_v; c.threw = 0; }
         else { c.out = code; c.threw = 1; }
     } else {
         ex.enter(&f);
@@ -1555,6 +1727,7 @@ fn co_resume(c as *Co, v as i64, mode as i64) as i64 {
     }
     c.sent = v;
     c.sent_mode = mode;
+    if (mode == 2) { c.ret_v = v; }
     c.state = 2;
     let is *Co as prev = co_cur;
     c.prev_co = prev;
