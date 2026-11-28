@@ -9,7 +9,7 @@ struct N {
 }
 struct Var { name as *u8; func as *Func; sc as *Scope; owner as *Scope; in_loop as i64; captured as i64; slot as i64; cname as *u8; next as *Var; nextf as *Var; prop as i64; }
 struct Scope { parent as *Scope; func as *Func; vars as *Var; has_env as i64; nslots as i64; ename as *u8; }
-struct Func { parent as *Func; node as *N; root as *Scope; arrow as i64; has_try as i64; needs_argc as i64; this_var as *Var; args_var as *Var; self_var as *Var; vars as *Var; nextall as *Func; cname as *u8; uses_this as i64; strict as i64; }
+struct Func { derived as i64; parent as *Func; node as *N; root as *Scope; arrow as i64; has_try as i64; needs_argc as i64; this_var as *Var; args_var as *Var; self_var as *Var; vars as *Var; nextall as *Func; cname as *u8; uses_this as i64; strict as i64; }
 struct Buf { p as *u8; n as i64; cap as i64; }
 struct Chunk { next as *Chunk; size as i64; }
 
@@ -1205,7 +1205,7 @@ let is i64 as trace_calls with mut = 0;
 fn func_new(parent as *Func, node as *N, arrow as i64) as *Func {
     let is *Func as f = cast(*Func, ja(sizeof(Func)));
     f.parent = parent; f.node = node; f.arrow = arrow; f.has_try = 0; f.needs_argc = 0; f.root = cast(*Scope, 0);
-    f.this_var = cast(*Var, 0); f.args_var = cast(*Var, 0); f.self_var = cast(*Var, 0); f.vars = cast(*Var, 0); f.cname = cast(*u8, 0);
+    f.derived = 0; f.this_var = cast(*Var, 0); f.args_var = cast(*Var, 0); f.self_var = cast(*Var, 0); f.vars = cast(*Var, 0); f.cname = cast(*u8, 0);
     f.uses_this = 0;
     f.strict = 0;
     if (cast(i64, parent) != 0) { f.strict = parent.strict; }
@@ -1871,9 +1871,18 @@ fn gen_call(n as *N) as *u8 {
     if (c.k == E_SUPER) {
         // A parent constructor runs on this same object, then the fields.
         let is *u8 as p = parent_of(g_scope);
+        let is *u8 as t0 = this_expr();
+        let is *u8 as made with mut = "";
+        if (has_spread(n.list) == 1) { made = sp(fmt("rt_apply(%, %, %)", p, t0, array_of(n.list), "")); }
+        else { let is *u8 as args = call_args(n.list); made = sp(fmt("rt_call(%, %%)", p, t0, args, "")); }
+        // A parent that made an object of its own has made this one's.
+        let is *Func as owner with mut = g_func;
+        while (owner.arrow == 1) { owner = owner.parent; }
+        e1("if (is_obj(%) == 1) {\n", made);
+        if (owner == g_func) { e1("this_v = %;\n", made); }
+        if (cast(i64, owner.this_var) != 0) { e2("% = %;\n", var_ref(owner.this_var), made); }
+        e0("}\n");
         let is *u8 as t = this_expr();
-        if (has_spread(n.list) == 1) { e3("rt_apply(%, %, %);\n", p, t, array_of(n.list)); }
-        else { let is *u8 as args = call_args(n.list); e3("rt_call(%, %%);\n", p, t, args); }
         let is *Var as fv = lookup(g_scope, "%fields");
         if (cast(i64, fv) != 0) { e2("rt_run_fields(%, %);\n", var_ref(fv), t); }
         return t;
@@ -2283,6 +2292,7 @@ fn gs(n as *N) as void {
     if (k == S_RET) {
         let is *u8 as x with mut = "UNDEF";
         if (is_null(n.a) == 0) { x = sp(gx(n.a)); }
+        else if (g_func.derived == 1) { x = this_expr(); }
         unwind_tries(try_base);
         e1("return %;\n", x);
         return;
@@ -2447,7 +2457,10 @@ fn compile_func(n as *N) as *u8 {
     try_base = ntry;
     cur = &body; g_func = f; g_scope = n.scope; pending_label = cast(*u8, 0);
     // Outside strict code a call without a receiver has the global object for this.
-    if (f.uses_this == 1 && f.strict == 0 && f.arrow == 0) {
+    f.derived = cast(i64, is_ctor == 1 && is_null(class_parent) == 0);
+    if (f.derived == 1) {
+        e1("fn %(env as *i64, this_in as i64, p0 as i64, p1 as i64, p2 as i64, p3 as i64) as i64 {\nlet is i64 as this_v with mut = this_in;\n", fname);
+    } else if (f.uses_this == 1 && f.strict == 0 && f.arrow == 0) {
         e1("fn %(env as *i64, this_in as i64, p0 as i64, p1 as i64, p2 as i64, p3 as i64) as i64 {\nlet is i64 as this_v with mut = this_in;\nif (this_v == UNDEF || this_v == NULLV) { this_v = G_global; }\n", fname);
     } else {
         e1("fn %(env as *i64, this_v as i64, p0 as i64, p1 as i64, p2 as i64, p3 as i64) as i64 {\n", fname);
@@ -2490,7 +2503,12 @@ fn compile_func(n as *N) as *u8 {
     hoist_fns(n.a.list);
     let is *N as st with mut = n.a.list;
     while (is_null(st) == 0) { gs(st); st = st.next; }
-    e0("return UNDEF;\n}\n");
+    if (f.derived == 1) {
+        if (cast(i64, f.this_var) != 0) { e1("return %;\n}\n", var_ref(f.this_var)); }
+        else { e0("return this_v;\n}\n"); }
+    } else {
+        e0("return UNDEF;\n}\n");
+    }
     if (n.is_gen == 1 || n.is_async == 1) {
         // The body runs on a stack of its own, from a wrapper that only collects its arguments.
         e4("fn %(env as *i64, this_v as i64, p0 as i64, p1 as i64, p2 as i64, p3 as i64) as i64 {\nreturn rt_coroutine(fn_ptr(%), env, this_v, p0, p1, p2, p3, %);\n}\n", f.cname, fname, itos(n.is_async * (1 + n.is_gen)), "");

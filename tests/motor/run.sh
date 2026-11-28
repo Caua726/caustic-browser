@@ -60,6 +60,18 @@ m=re.search(r'<pre id="out">(.*?)</pre>',open(sys.argv[1],errors='replace').read
 print(html.unescape(m.group(1)).strip() if m else 'NO RESULT')
 P
 if diff -q $O/frame.txt tests/motor/frame/expected.txt >/dev/null; then echo "frame: same as Chromium"; else echo "frame: DIFFERS"; diff $O/frame.txt tests/motor/frame/expected.txt | head -10 | cut -c1-160; fails=$((fails+1)); fi
+# Custom elements, what observes the tree, templates and the classes around them, against Chromium.
+Xvfb :88 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 & XP=$!
+build/motor/srv tests/motor/ce 5190 & SP=$!
+sleep 0.5
+env -u WAYLAND_DISPLAY DISPLAY=:88 timeout 60 build/browser --run http://127.0.0.1:5190/ > $O/ce.html 2>/dev/null
+kill $SP $XP 2>/dev/null
+uv run --no-project python - "$O/ce.html" > $O/ce.txt <<'P'
+import re,html,sys
+m=re.search(r'<pre id="out">(.*?)</pre>',open(sys.argv[1],errors='replace').read(),re.S)
+print(html.unescape(m.group(1)).strip() if m else 'NO RESULT')
+P
+if diff -q $O/ce.txt tests/motor/ce/expected.txt >/dev/null; then echo "ce: same as Chromium"; else echo "ce: differs"; fails=$((fails+1)); fi
 # Transitions written in style="", through restyles that free what the style said.
 Xvfb :88 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 & XP=$!
 build/motor/srv tests/motor/anim 5191 & SP=$!

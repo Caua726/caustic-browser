@@ -947,10 +947,32 @@ fn rt_new(f as i64, a0 as i64, a1 as i64, a2 as i64, a3 as i64) as i64 {
     let is i64 as n = rt_argc;
     let is i64 as pr = get_slow(f, S_prototype, NOIC());
     let is i64 as t = obj_with(pr, root_for(pr));
+    let is i64 as was_nt = rt_nt;
+    let is i64 as was_this = rt_nt_this;
     rt_nt = f;
     rt_nt_this = t;
     rt_argc = n;
     let is i64 as r = rt_call(f, t, a0, a1, a2, a3);
+    rt_nt = was_nt;
+    rt_nt_this = was_this;
+    if (is_obj(r) == 1) { return r; }
+    return t;
+}
+// new F(...args) with a different new.target: its prototype, and what new.target says.
+fn rt_construct(f as i64, av as i64, nt as i64) as i64 {
+    if (is_ptr(f) == 0 || kind_of(f) != K_FN) { return rt_error("TypeError", "not a constructor"); }
+    let is i64 as pr with mut = get_slow(nt, S_prototype, NOIC());
+    if (is_obj(pr) == 0) { pr = P_OBJECT; }
+    let is i64 as t = obj_with(pr, root_for(pr));
+    let is *Arr as a = cast(*Arr, av);
+    let is i64 as was_nt = rt_nt;
+    let is i64 as was_this = rt_nt_this;
+    rt_nt = nt;
+    rt_nt_this = t;
+    spread_args(av);
+    let is i64 as r = rt_call(f, t, arr_at(a, 0), arr_at(a, 1), arr_at(a, 2), arr_at(a, 3));
+    rt_nt = was_nt;
+    rt_nt_this = was_this;
     if (is_obj(r) == 1) { return r; }
     return t;
 }
@@ -1004,9 +1026,14 @@ fn rt_strs_init(out as *i64, n as i64, blob as *u8) as void {
 fn n_default_ctor(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     let is i64 as n = rt_argc;
     let is i64 as args = rt_rest(0, n, a, b, c, d);
-    if (e[0] != UNDEF) { rt_apply(e[0], t, args); }
-    rt_run_fields(e[1], t);
-    return UNDEF;
+    // What the parent made is what this class makes, if it made anything of its own.
+    let is i64 as made with mut = t;
+    if (e[0] != UNDEF) {
+        let is i64 as r = rt_apply(e[0], t, args);
+        if (is_obj(r) == 1) { made = r; }
+    }
+    rt_run_fields(e[1], made);
+    return made;
 }
 fn rt_default_ctor(parent as i64, fields as i64) as i64 {
     let is *i64 as env = cast(*i64, alloc(16));

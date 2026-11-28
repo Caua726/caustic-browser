@@ -150,7 +150,9 @@ fn h_set_html(node as i64, s as i64, sl as i64) as i64 {
     d.mode = saved_mode;
     let is *dom.Node as x with mut = _next(frag, frag);
     while (x != null && !(x.kind == dom.ELEMENT && x.tag == tg.BODY)) { x = _next(frag, x); }
-    let is *dom.Node as target = cast(*dom.Node, node);
+    let is *dom.Node as target with mut = cast(*dom.Node, node);
+    // What is written into a <template> goes where a template holds things.
+    if (target.kind == dom.ELEMENT && target.tag == tg.TEMPLATE) { target = cast(*dom.Node, h_content(node)); }
     _clear(target);
     if (x != null) { dom.move_children(x, target); }
     dirty = 1;
@@ -311,6 +313,12 @@ fn h_link(node as i64, which as i64) as i64 {
     if (which == 2) { return cast(i64, n.next); }
     return cast(i64, n.prev);
 }
+// A <template>'s contents, made if a script made the template.
+fn h_content(node as i64) as i64 {
+    let is *dom.Node as n = cast(*dom.Node, node);
+    if (n.content == null) { n.content = dom.fragment(cur_doc, n); }
+    return cast(i64, n.content);
+}
 fn h_kind(node as i64) as i64 {
     let is i64 as k = cast(*dom.Node, node).kind;
     if (k == dom.ELEMENT) { return 1; }
@@ -330,6 +338,14 @@ fn _clone(n as *dom.Node, deep as i64) as *dom.Node {
     if (deep == 1) {
         let is *dom.Node as x with mut = n.first;
         while (x != null) { dom.append(c, _clone(x, 1)); x = x.next; }
+        if (n.kind == dom.ELEMENT && n.content != null) {
+            let is *dom.Node as held = dom.fragment(cur_doc, c);
+            let is *dom.Node as y with mut = n.content.first;
+            while (y != null) { dom.append(held, _clone(y, 1)); y = y.next; }
+            c.content = held;
+        }
+    } else if (n.kind == dom.ELEMENT) {
+        c.content = cast(*dom.Node, 0);
     }
     return c;
 }
@@ -427,6 +443,7 @@ fn h_get_html(node as i64, out as i64) as i64 {
     let is i64 as raw with mut = 0;
     if (n.kind == dom.ELEMENT) { raw = _raw_text(n); }
     let is *dom.Node as x with mut = n.first;
+    if (n.kind == dom.ELEMENT && n.tag == tg.TEMPLATE && n.content != null) { x = n.content.first; }
     while (x != null) { _ser(x, raw); x = x.next; }
     *cast(*i64, out) = cast(i64, ser_b);
     return ser_n;
@@ -631,6 +648,7 @@ fn _table() as void {
     table[36] = cast(i64, fn_ptr(h_attr));
     table[37] = cast(i64, fn_ptr(h_submit));
     table[38] = cast(i64, fn_ptr(h_by_id));
+    table[41] = cast(i64, fn_ptr(h_content));
     table[39] = cast(i64, fn_ptr(h_img));
     table[40] = cast(i64, fn_ptr(h_area));
     table_ready = 1;
@@ -708,7 +726,43 @@ fn _us(label as *u8, v as i64) as void {
 
 // The compiler, in this process: a clean copy of its image for each use, the files it needs
 // from what is packed into this program, and all its memory given back after.
+// Most a compile may take. A script too big for this loses that script, not the browser.
+let is i64 as COMPILE_ROOM with imut = 8589934592;
+// The address space this process holds, from the first number in /proc/self/statm.
+fn _reserved() as i64 {
+    let is [64]u8 as b;
+    let is i64 as fd = syscall(2, "/proc/self/statm", 0, 0);
+    if (fd < 0) { return 0; }
+    let is i64 as n = syscall(0, fd, cast(i64, &b), 63);
+    syscall(3, fd);
+    let is i64 as pages with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < n && b[i] >= 48 && b[i] <= 57) { pages = pages * 10 + cast(i64, b[i]) - 48; i = i + 1; }
+    return pages * 4096;
+}
+// A compile runs in a process of its own: what it takes goes back when it is done, and if it
+// runs out of room or falls over, only the script it was for is lost.
 fn _compile(bundle as *u8, text as *u8, n as i64, opt as *u8, out as *u8, link_to as *u8) as i32 {
+    let is i64 as pid = syscall(57);
+    if (pid < 0) { return _compile_here(bundle, text, n, opt, out, link_to); }
+    if (pid == 0) {
+        // On top of what this process has already reserved, which is a lot and mostly untouched.
+        let is [2]i64 as room;
+        room[0] = _reserved() + COMPILE_ROOM;
+        room[1] = room[0];
+        syscall(160, 9, cast(i64, &room));
+        syscall(231, cast(i64, _compile_here(bundle, text, n, opt, out, link_to)));
+    }
+    let is i32 as status with mut = 0;
+    let is i64 as got with mut = syscall(61, pid, cast(i64, &status), 0, 0);
+    while (got == 0 - 4) { got = syscall(61, pid, cast(i64, &status), 0, 0); }
+    if (got < 0) { return 1; }
+    // Ended by itself, with what it ended with.
+    if ((status & 127) == 0) { return cast(i32, (status >> 8) & 255); }
+    io.write_str(2, "js: the compiler fell over\n");
+    return 1;
+}
+fn _compile_here(bundle as *u8, text as *u8, n as i64, opt as *u8, out as *u8, link_to as *u8) as i32 {
     let is i64 as csl_n with mut = 0;
     let is *u8 as bytes = pack.find(bundle, "caustic.csl", &csl_n);
     if (cast(i64, bytes) == 0) { io.write_str(2, "js: no compiler in the pack\n"); return 1; }

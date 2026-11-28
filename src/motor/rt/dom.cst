@@ -39,6 +39,7 @@ let is i64 as H_SUBMIT with imut = 37;
 let is i64 as H_BY_ID with imut = 38;
 let is i64 as H_IMG with imut = 39;
 let is i64 as H_AREA with imut = 40;
+let is i64 as H_CONTENT with imut = 41;
 let is i64 as H_COMPUTED with imut = 24;
 fn hc(i as i64) as *u8 { return cast(*u8, host_t[i]); }
 
@@ -118,6 +119,41 @@ fn wrap(node as i64) as i64 {
     wrap_n = wrap_n + 1;
     return v;
 }
+// What scripts have asked to hear about changes to the tree: a function run before each with
+// what is about to happen, and one run after with what the first returned. Until a page asks
+// for custom elements or a MutationObserver, nothing here runs at all.
+let is i64 as mut_watch with mut = 0;
+let is i64 as mut_pre with mut = 10;
+let is i64 as mut_post with mut = 10;
+fn watch_before(k as i64, t as i64, a as i64, b as i64) as i64 {
+    return rt_fcall(mut_pre, UNDEF, 4, box_i(k), t, a, b);
+}
+fn watch_after(k as i64, s as i64) as void {
+    rt_fcall(mut_post, UNDEF, 2, box_i(k), s, UNDEF, UNDEF);
+}
+fn n_dom_watch(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    rt_seti(G_global, lit("__domPre"), a);
+    rt_seti(G_global, lit("__domPost"), b);
+    mut_pre = a;
+    mut_post = b;
+    mut_watch = 1;
+    return UNDEF;
+}
+fn n_tpl_content(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    return wrap(call(hc(H_CONTENT), node_of(a)));
+}
+fn watched_set_attr(node as i64, np as i64, nn as i64, vp as i64, vn as i64) as void {
+    if (mut_watch == 0) { call(hc(H_SET_ATTR), node, np, nn, vp, vn); return; }
+    let is i64 as s = watch_before(6, wrap(node), str_new(np, nn), UNDEF);
+    call(hc(H_SET_ATTR), node, np, nn, vp, vn);
+    watch_after(6, s);
+}
+fn watched_del_attr(node as i64, np as i64, nn as i64) as void {
+    if (mut_watch == 0) { call(hc(H_DEL_ATTR), node, np, nn); return; }
+    let is i64 as s = watch_before(6, wrap(node), str_new(np, nn), UNDEF);
+    call(hc(H_DEL_ATTR), node, np, nn);
+    watch_after(6, s);
+}
 fn attr_value(node as i64, name as *u8, none as i64) as i64 {
     let is i64 as out with mut = 0;
     let is i64 as n = call(hc(H_GET_ATTR), node, cast(i64, name), cstrlen(name), cast(i64, &out));
@@ -126,7 +162,7 @@ fn attr_value(node as i64, name as *u8, none as i64) as i64 {
 }
 fn attr_set(node as i64, name as *u8, v as i64) as void {
     let is *Str as s = str_of(v);
-    call(hc(H_SET_ATTR), node, cast(i64, name), cstrlen(name), cast(i64, s.bytes), s.len);
+    watched_set_attr(node, cast(i64, name), cstrlen(name), cast(i64, s.bytes), s.len);
 }
 fn query_one(root as i64, sel as *u8) as i64 {
     return wrap(call(hc(H_QUERY), root, cast(i64, sel), cstrlen(sel)));
@@ -283,6 +319,13 @@ let is i64 as K_width with mut = 0;
 let is i64 as K_height with mut = 0;
 fn host_get(ov as i64, key as i64) as i64 {
     let is i64 as node = node_of(ov);
+    // A class of the page's, or a script's change to the prototypes, comes before what the
+    // element does by itself.
+    let is i64 as pc with mut = ov;
+    while (is_ptr(pc) == 1 && is_obj(pc) == 1) {
+        if (shape_find(cast(*Obj, pc).shape, key) >= 0) { return 0; }
+        pc = cast(*Obj, pc).proto;
+    }
     if (node == doc_node && key == S_title) { return host_str(H_URL, 1); }
     if (key == S_value) {
         let is i64 as av with mut = 0;
@@ -399,6 +442,13 @@ fn host_get(ov as i64, key as i64) as i64 {
 }
 fn host_set(ov as i64, key as i64, v as i64) as i32 {
     let is i64 as node = node_of(ov);
+    // A class of the page's, or a script's change to the prototypes, comes before what the
+    // element does by itself.
+    let is i64 as pw with mut = cast(*Obj, ov).proto;
+    while (is_ptr(pw) == 1 && is_obj(pw) == 1) {
+        if (shape_find(cast(*Obj, pw).shape, key) >= 0) { return 0; }
+        pw = cast(*Obj, pw).proto;
+    }
     if (node == doc_node && key == nk[35]) {
         let is *Str as cv = str_of(v);
         call(hc(H_COOKIE), 1, cast(i64, cv.bytes), cv.len);
@@ -415,8 +465,8 @@ fn host_set(ov as i64, key as i64, v as i64) as i32 {
             let is *u8 as at0 = an_attr[i];
             if (cast(i64, at0[0]) == 42) {
                 let is *u8 as nm = cast(*u8, cast(i64, at0) + 1);
-                if (rt_truthy(v) == 1) { call(hc(H_SET_ATTR), node, cast(i64, nm), cstrlen(nm), cast(i64, nm), 0); }
-                else { call(hc(H_DEL_ATTR), node, cast(i64, nm), cstrlen(nm)); }
+                if (rt_truthy(v) == 1) { watched_set_attr(node, cast(i64, nm), cstrlen(nm), cast(i64, nm), 0); }
+                else { watched_del_attr(node, cast(i64, nm), cstrlen(nm)); }
                 return 1;
             }
             if (cast(i64, at0[0]) == 45 || cast(i64, at0[0]) == 61) { attr_set(node, cast(*u8, cast(i64, at0) + 1), v); return 1; }
@@ -427,17 +477,37 @@ fn host_set(ov as i64, key as i64, v as i64) as i32 {
     }
     if (key == nk[1]) {
         let is *Str as s = str_of(v);
+        if (mut_watch == 1) {
+            let is i64 as ns = watch_before(3, wrap(node), UNDEF, UNDEF);
+            call(hc(H_SET_HTML), node, cast(i64, s.bytes), s.len);
+            watch_after(3, ns);
+            return 1;
+        }
         call(hc(H_SET_HTML), node, cast(i64, s.bytes), s.len);
         return 1;
     }
     if (key == nk[0]) {
         let is *Str as s with mut = cast(*Str, lit(""));
         if (v != NULLV && v != UNDEF) { s = str_of(v); }
+        if (mut_watch == 1) {
+            let is i64 as tk with mut = 4;
+            if (call(hc(H_KIND), node) != 1) { tk = 5; }
+            let is i64 as ns = watch_before(tk, wrap(node), UNDEF, UNDEF);
+            call(hc(H_SET_TEXT), node, cast(i64, s.bytes), s.len);
+            watch_after(tk, ns);
+            return 1;
+        }
         call(hc(H_SET_TEXT), node, cast(i64, s.bytes), s.len);
         return 1;
     }
     if (key == nk[22] || key == nk[23]) {
         let is *Str as s = str_of(v);
+        if (mut_watch == 1) {
+            let is i64 as ns = watch_before(5, wrap(node), UNDEF, UNDEF);
+            call(hc(H_SET_DATA), node, cast(i64, s.bytes), s.len);
+            watch_after(5, ns);
+            return 1;
+        }
         call(hc(H_SET_DATA), node, cast(i64, s.bytes), s.len);
         return 1;
     }
@@ -594,26 +664,60 @@ fn n_create_comment(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64)
 }
 fn n_create_fragment(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { return wrap(call(hc(H_FRAGMENT))); }
 fn n_append(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    if (mut_watch == 1) {
+        let is i64 as ns = watch_before(0, t, a, NULLV);
+        call(hc(H_APPEND), node_of(t), node_of(a));
+        watch_after(0, ns);
+        return a;
+    }
     call(hc(H_APPEND), node_of(t), node_of(a));
     return a;
 }
 fn n_insert_before(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     let is i64 as ref with mut = 0;
     if (b != NULLV && b != UNDEF) { ref = node_of(b); }
+    if (mut_watch == 1) {
+        let is i64 as ns = watch_before(0, t, a, b);
+        call(hc(H_INSERT), node_of(t), node_of(a), ref);
+        watch_after(0, ns);
+        return a;
+    }
     call(hc(H_INSERT), node_of(t), node_of(a), ref);
     return a;
 }
 fn n_remove_child(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     if (call(hc(H_PARENT), node_of(a)) != node_of(t)) { return rt_error("Error", "NotFoundError: not a child of this node"); }
+    if (mut_watch == 1) {
+        let is i64 as ns = watch_before(1, t, a, UNDEF);
+        call(hc(H_REMOVE), node_of(a));
+        watch_after(1, ns);
+        return a;
+    }
     call(hc(H_REMOVE), node_of(a));
     return a;
 }
 fn n_replace_child(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    if (mut_watch == 1) {
+        let is i64 as ns = watch_before(2, t, a, b);
+        call(hc(H_INSERT), node_of(t), node_of(a), node_of(b));
+        call(hc(H_REMOVE), node_of(b));
+        watch_after(2, ns);
+        return b;
+    }
     call(hc(H_INSERT), node_of(t), node_of(a), node_of(b));
     call(hc(H_REMOVE), node_of(b));
     return b;
 }
-fn n_remove(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { call(hc(H_REMOVE), node_of(t)); return UNDEF; }
+fn n_remove(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    if (mut_watch == 1) {
+        let is i64 as ns = watch_before(1, UNDEF, t, UNDEF);
+        call(hc(H_REMOVE), node_of(t));
+        watch_after(1, ns);
+        return UNDEF;
+    }
+    call(hc(H_REMOVE), node_of(t));
+    return UNDEF;
+}
 fn n_contains(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     if (a == NULLV || a == UNDEF) { return FALSEV; }
     let is i64 as root = node_of(t);
@@ -637,13 +741,13 @@ fn n_has_attr(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i6
 fn n_set_attr(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     let is *Str as s = str_of(a);
     let is *Str as v = str_of(b);
-    call(hc(H_SET_ATTR), node_of(t), cast(i64, s.bytes), s.len, cast(i64, v.bytes), v.len);
+    watched_set_attr(node_of(t), cast(i64, s.bytes), s.len, cast(i64, v.bytes), v.len);
     return UNDEF;
 }
 fn n_set_attr_ns(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { return n_set_attr(e, t, b, c, UNDEF, UNDEF); }
 fn n_del_attr(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     let is *Str as s = str_of(a);
-    call(hc(H_DEL_ATTR), node_of(t), cast(i64, s.bytes), s.len);
+    watched_del_attr(node_of(t), cast(i64, s.bytes), s.len);
     return UNDEF;
 }
 fn n_del_attr_ns(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { return n_del_attr(e, t, b, UNDEF, UNDEF, UNDEF); }
@@ -1010,6 +1114,7 @@ fn dom_init() as void {
     let is i64 as g = G_global;
     // The names scripts test with instanceof and read prototypes from.
     def_prop(g, "Node", fn_with_proto(fn_ptr(n_noop), P_NODE));
+    def_n(g, "__domWatch", fn_ptr(n_dom_watch)); def_n(g, "__tplContent", fn_ptr(n_tpl_content));
     let is i64 as c_el = fn_with_proto(fn_ptr(n_noop), P_ELEMENT);
     def_prop(g, "Element", c_el); def_prop(g, "HTMLElement", c_el); def_prop(g, "SVGElement", c_el);
     def_prop(g, "Document", fn_with_proto(fn_ptr(n_noop), P_DOCUMENT));
