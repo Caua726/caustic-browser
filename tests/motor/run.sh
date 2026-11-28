@@ -74,6 +74,18 @@ P
 if diff -q $O/ce.txt tests/motor/ce/expected.txt >/dev/null; then echo "ce: same as Chromium"; else echo "ce: differs"; fails=$((fails+1)); fi
 # Transitions written in style="", through restyles that free what the style said.
 Xvfb :88 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 & XP=$!
+# Then a script big enough to be compiled a piece at a time, against Chromium.
+uv run --no-project python tests/motor/lazy/gen.py $O/lazy
+build/motor/srv $O/lazy 5189 & SP=$!
+sleep 0.3
+env -u WAYLAND_DISPLAY DISPLAY=:88 timeout 60 build/browser --run http://127.0.0.1:5189/ > $O/lazy.html 2>/dev/null
+kill $SP 2>/dev/null
+uv run --no-project python - "$O/lazy.html" > $O/lazy.txt <<'P'
+import re,sys
+m=re.search(r'<pre id="out">(.*?)</pre>',open(sys.argv[1],errors='replace').read(),re.S)
+print((m.group(1) if m else 'NO OUT').replace('&amp;','&').replace('&lt;','<').replace('&gt;','>'),end='')
+P
+if diff -q $O/lazy.txt tests/motor/lazy/expected.txt >/dev/null; then echo "lazy: same as Chromium"; else echo "lazy: differs"; fails=$((fails+1)); fi
 build/motor/srv tests/motor/anim 5191 & SP=$!
 sleep 0.5
 # In a window, because frames are what touch a transition. Still alive when time is up.

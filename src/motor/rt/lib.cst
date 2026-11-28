@@ -878,6 +878,7 @@ fn nm_find(t as i64) as i64 {
         while (ei < ev_n) { call(cast(*u8, ev_names[ei])); ei = ei + 1; }
     }
     let is i64 as k = cast(i64, cast(*Obj, t).code);
+    if (k == cast(i64, fn_ptr(rt_lazy_entry))) { return lz_names_tab + cast(*Obj, t).env[0] * 24; }
     let is i64 as i with mut = ((k >> 4) * 2654435761) & (NM_SZ - 1);
     while (1 == 1) {
         let is i64 as x = *cast(*i64, nm_tab + i * 24);
@@ -888,11 +889,20 @@ fn nm_find(t as i64) as i64 {
     return 0;
 }
 fn n_fn_name(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    if (is_ptr(t) == 1 && kind_of(t) == K_FN && cast(i64, cast(*Obj, t).code) == cast(i64, fn_ptr(n_bound))) {
+        return str_concat(lit("bound "), n_fn_name(e, cast(*Obj, t).env[0], UNDEF, UNDEF, UNDEF, UNDEF));
+    }
     let is i64 as r = nm_find(t);
     if (r == 0 || *cast(*i64, r + 8) == 0) { return lit(""); }
     return *cast(*i64, r + 8);
 }
 fn n_fn_length(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    if (is_ptr(t) == 1 && kind_of(t) == K_FN && cast(i64, cast(*Obj, t).code) == cast(i64, fn_ptr(n_bound))) {
+        let is i64 as whole = to_i32(n_fn_length(e, cast(*Obj, t).env[0], UNDEF, UNDEF, UNDEF, UNDEF));
+        let is i64 as left = whole - cast(*Arr, cast(*Obj, t).env[2]).len;
+        if (left < 0) { return box_i(0); }
+        return box_i(left);
+    }
     let is i64 as r = nm_find(t);
     if (r == 0) { return box_i(0); }
     return box_i(*cast(*i64, r + 16));
@@ -1047,17 +1057,120 @@ fn n_utf8_text(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i
     while (i < n) { bf[i] = cast(u8, to_i32(rt_geti(a, box_i(i)))); i = i + 1; }
     return str_raw(cast(i64, bf), n);
 }
+// A very big script comes in pieces, compiled the first time something in one is called. A
+// function not yet there is this entry and a pair: which it is, and the closure it will have.
+let is i64 as LZ_MAX with imut = 2097152;
+struct LzUnit { base as i64; n as i64; hash as i64; vars as *i64; bounds as *i64; nb as i64; }
+let is [256]LzUnit as lz_units with mut;
+let is i64 as lz_nunits with mut = 0;
+let is i64 as lz_next with mut = 1;
+let is *i64 as lz_tab with mut = cast(*i64, 0);
+let is i64 as lz_names_tab with mut = 0;
+let is i64 as rt_lz_hash with mut = 0;
+let is i64 as rt_lz_cur with mut = 0;
+let is *i64 as rt_lz_cur_vars with mut = cast(*i64, 0);
+let is *i64 as lz_pending_vars with mut = cast(*i64, 0);
+fn lz_ready() as void {
+    if (cast(i64, lz_tab) == 0) {
+        lz_tab = cast(*i64, os_map(LZ_MAX * 8));
+        lz_names_tab = os_map(LZ_MAX * 24);
+    }
+}
+fn rt_lz_vars(n as i64) as *i64 {
+    let is *i64 as v = cast(*i64, os_map(n * 8));
+    let is i64 as i with mut = 0;
+    while (i < n) { v[i] = UNDEF; i = i + 1; }
+    lz_pending_vars = v;
+    return v;
+}
+fn rt_lz_unit(n as i64, chunks as i64) as i64 {
+    lz_ready();
+    if (lz_nunits >= 256 || lz_next + n >= LZ_MAX) { rt_error("EvalError", "too many scripts in pieces"); }
+    let is *LzUnit as u = &lz_units[lz_nunits];
+    lz_nunits = lz_nunits + 1;
+    u.base = lz_next;
+    u.n = n;
+    u.hash = rt_lz_hash;
+    u.vars = lz_pending_vars;
+    u.nb = chunks;
+    u.bounds = cast(*i64, os_map((chunks + 1) * 16));
+    lz_next = lz_next + n;
+    return u.base;
+}
+fn rt_lz_bound(k as i64, first as i64) as void { lz_units[lz_nunits - 1].bounds[k] = first; }
+fn rt_lz_name(id as i64, name as i64, plen as i64) as void {
+    *cast(*i64, lz_names_tab + id * 24 + 8) = name;
+    *cast(*i64, lz_names_tab + id * 24 + 16) = plen;
+}
+fn rt_lz_set(id as i64, code as *u8) as void { lz_tab[id] = cast(i64, code); }
+fn lz_load(id as i64) as void {
+    let is i64 as ui with mut = 0;
+    while (ui < lz_nunits) {
+        let is *LzUnit as u = &lz_units[ui];
+        if (id >= u.base && id < u.base + u.n) {
+            let is i64 as rel = id - u.base;
+            let is i64 as k with mut = u.nb - 1;
+            while (k > 0 && u.bounds[k] > rel) { k = k - 1; }
+            let is [10]i64 as info;
+            info[0] = u.hash; info[1] = k; info[2] = cast(i64, fn_ptr(eval_text));
+            info[3] = 0; info[4] = 0; info[5] = 0; info[6] = 0; info[7] = 0; info[8] = 1; info[9] = 0;
+            if (call(hc(H_EVAL), cast(i64, &info)) == 0) { rt_error("EvalError", "a piece of a script could not be compiled"); return; }
+            rt_lz_cur = u.base;
+            rt_lz_cur_vars = u.vars;
+            if (info[7] == 1) {
+                if (ev_n >= EV_MAX) { rt_error("EvalError", "too many evaluated scripts"); return; }
+                ev_roots[ev_n] = info[4];
+                ev_names[ev_n] = info[5];
+                ev_n = ev_n + 1;
+                call(cast(*u8, info[3]));
+                if (nm_tab != 0) { call(cast(*u8, info[5])); }
+            }
+            call(cast(*u8, info[6]));
+            return;
+        }
+        ui = ui + 1;
+    }
+    rt_error("EvalError", "a function of no script");
+}
+fn rt_lazy_entry(env as *i64, this_v as i64, p0 as i64, p1 as i64, p2 as i64, p3 as i64) as i64 {
+    let is i64 as id = env[0];
+    let is i64 as real = env[1];
+    let is i64 as code with mut = lz_tab[id];
+    let is i64 as callee = rt_callee;
+    if (code == 0) {
+        let is i64 as argc = rt_argc;
+        lz_load(id);
+        rt_argc = argc;
+        rt_callee = callee;
+        code = lz_tab[id];
+        if (code == 0) { return rt_error("EvalError", "a function missing from its piece"); }
+    }
+    // From now on it is simply itself.
+    if (is_ptr(callee) == 1 && kind_of(callee) == K_FN && cast(*Obj, callee).env == env) {
+        cast(*Obj, callee).code = cast(*u8, code);
+        cast(*Obj, callee).env = cast(*i64, real);
+    }
+    return call(cast(*u8, code), real, this_v, p0, p1, p2, p3);
+}
+fn rt_fn_lazy(id as i64, env as *i64) as i64 {
+    if (lz_tab[id] != 0) { return fn_new(cast(*u8, lz_tab[id]), env); }
+    let is *i64 as pair = cast(*i64, alloc(16));
+    pair[0] = id;
+    pair[1] = cast(i64, env);
+    return fn_new(fn_ptr(rt_lazy_entry), pair);
+}
 // eval and new Function: text is translated and compiled by the browser, linked to this runtime,
 // and run here. It sees the global scope only, as an indirect eval does, wherever it is called.
 fn eval_text(text as *Str) as i64 {
     let is [10]i64 as info;
     info[0] = cast(i64, text.bytes); info[1] = text.len; info[2] = cast(i64, fn_ptr(eval_text));
-    info[3] = 0; info[4] = 0; info[5] = 0; info[6] = 0; info[7] = 0;
+    info[3] = 0; info[4] = 0; info[5] = 0; info[6] = 0; info[7] = 0; info[8] = 0; info[9] = 0;
     if (call(hc(H_EVAL), cast(i64, &info)) == 0) {
         if (info[3] != 0) { return rt_error("SyntaxError", cast(*u8, info[3])); }
         return rt_error("EvalError", "the compiler refused the text");
     }
     let is *u8 as top = cast(*u8, info[6]);
+    rt_lz_hash = info[9];
     if (info[7] == 1) {
         if (ev_n >= EV_MAX) { return rt_error("EvalError", "too many evaluated scripts"); }
         ev_roots[ev_n] = info[4];
