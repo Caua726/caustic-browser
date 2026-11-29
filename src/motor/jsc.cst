@@ -9,7 +9,7 @@ struct N {
 }
 struct Var { konst as i64; name as *u8; func as *Func; sc as *Scope; owner as *Scope; in_loop as i64; captured as i64; slot as i64; cname as *u8; next as *Var; nextf as *Var; prop as i64; hnext as *Var; hash as i64; }
 struct Scope { parent as *Scope; func as *Func; vars as *Var; has_env as i64; nslots as i64; ename as *u8; }
-struct Func { derived as i64; parent as *Func; node as *N; root as *Scope; arrow as i64; has_try as i64; needs_argc as i64; this_var as *Var; args_var as *Var; self_var as *Var; vars as *Var; nextall as *Func; cname as *u8; uses_this as i64; strict as i64; }
+struct Func { uses_nt as i64; derived as i64; parent as *Func; node as *N; root as *Scope; arrow as i64; has_try as i64; needs_argc as i64; this_var as *Var; args_var as *Var; self_var as *Var; vars as *Var; nextall as *Func; cname as *u8; uses_this as i64; strict as i64; }
 struct Buf { p as *u8; n as i64; cap as i64; }
 struct Chunk { next as *Chunk; size as i64; }
 
@@ -336,6 +336,7 @@ let is i64 as S_CASE with imut = 18;
 let is i64 as S_TRY with imut = 19;
 let is i64 as S_LABEL with imut = 20;
 let is i64 as S_FORIN with imut = 21;
+let is i64 as S_WITH with imut = 95;
 let is i64 as E_NUM with imut = 30;
 let is i64 as E_STR with imut = 31;
 let is i64 as E_ID with imut = 32;
@@ -1113,6 +1114,14 @@ fn stmt() as *N {
             if (eat_kw("else") == 1) { n.c = stmt(); }
             return n;
         }
+        if (eat_kw("with") == 1) {
+            let is *N as n = nn(S_WITH);
+            expect("(");
+            n.a = expr();
+            expect(")");
+            n.b = stmt();
+            return n;
+        }
         if (eat_kw("while") == 1) {
             let is *N as n = nn(S_WHILE);
             expect("(");
@@ -1260,7 +1269,7 @@ let is i64 as trace_calls with mut = 0;
 fn func_new(parent as *Func, node as *N, arrow as i64) as *Func {
     let is *Func as f = cast(*Func, ja(sizeof(Func)));
     f.parent = parent; f.node = node; f.arrow = arrow; f.has_try = 0; f.needs_argc = 0; f.root = cast(*Scope, 0);
-    f.derived = 0; f.this_var = cast(*Var, 0); f.args_var = cast(*Var, 0); f.self_var = cast(*Var, 0); f.vars = cast(*Var, 0); f.cname = cast(*u8, 0);
+    f.uses_nt = 0; f.derived = 0; f.this_var = cast(*Var, 0); f.args_var = cast(*Var, 0); f.self_var = cast(*Var, 0); f.vars = cast(*Var, 0); f.cname = cast(*u8, 0);
     f.uses_this = 0;
     f.strict = 0;
     if (cast(i64, parent) != 0) { f.strict = parent.strict; }
@@ -1407,8 +1416,19 @@ fn mark_use(sc as *Scope, f as *Func, name as *u8) as void {
     let is *Var as v = lookup(sc, name);
     if (cast(i64, v) != 0 && v.func != f) { v.captured = 1; }
 }
+let is i64 as with_count with mut = 0;
 fn analyze(n as *N, sc as *Scope, f as *Func, lp as i64) as void {
     let is i64 as k = n.k;
+    if (k == E_CALL && n.a.k == E_ID && seq(n.a.s, "__newTarget") == 1) { f.uses_nt = 1; }
+    if (k == S_WITH) {
+        // The object, in a variable of its own that functions inside can reach.
+        with_count = with_count + 1;
+        n.s = fmt("%with%", itos(with_count), "", "", "");
+        declare(sc, n.s, lp).captured = 1;
+        analyze(n.a, sc, f, lp);
+        analyze(n.b, sc, f, lp);
+        return;
+    }
     if (k == E_FN) { analyze_fn(n, sc, f); return; }
     if (k == S_FN) { analyze_fn(n.a, sc, f); return; }
     if (k == S_CLASS) { analyze(n.a, sc, f, lp); return; }
@@ -1835,9 +1855,69 @@ fn mem_set(n as *N, o as *u8, k as *u8, v as *u8) as void {
     if (n.k == E_IDX) { e3("rt_seti(%, %, %);\n", o, k, v); return; }
     e4("rt_set(%, %, %, %);\n", o, strv(n.s), v, ic());
 }
+// Inside with: a name is looked for on the objects first, innermost first, unless it was declared
+// inside the with itself. The nesting is written out at each use.
+let is [64]*Var as with_vars with mut;
+let is [64]*Scope as with_scopes with mut;
+let is i64 as with_n with mut = 0;
+fn with_covers(i as i64, v as *Var) as i64 {
+    if (cast(i64, v) == 0) { return 1; }
+    let is *Scope as s with mut = with_scopes[i];
+    while (cast(i64, s) != 0) {
+        if (s == v.sc) { return 1; }
+        s = s.parent;
+    }
+    return 0;
+}
+fn with_open(name as *u8, v as *Var, r as *u8, th as *u8) as i64 {
+    let is i64 as opened with mut = 0;
+    let is i64 as i with mut = with_n - 1;
+    while (i >= 0) {
+        if (with_covers(i, v) == 1) {
+            let is *u8 as obj = sp(var_ref(with_vars[i]));
+            e2("if (rt_with_has(%, %) == 1) {\n", obj, strv(name));
+            e3("% = rt_geti(%, %);\n", r, obj, strv(name));
+            if (th[0] != 0) { e2("% = %;\n", th, obj); }
+            e0("} else {\n");
+            opened = opened + 1;
+        }
+        i = i - 1;
+    }
+    return opened;
+}
+// The value of a name, inside with. A name not defined anywhere is an error unless typeof asks.
+fn with_value(name as *u8, th as *u8, soft as i64) as *u8 {
+    let is *Var as v = lookup(g_scope, name);
+    let is *u8 as r = tmp();
+    e1("let is i64 as % with mut = UNDEF;\n", r);
+    let is i64 as opened with mut = with_open(name, v, r, th);
+    if (cast(i64, v) != 0) { e2("% = %;\n", r, var_ref(v)); }
+    else if (soft == 1) { e2("% = rt_global_or_undef(%);\n", r, strv(name)); }
+    else { e2("% = rt_global(%);\n", r, strv(name)); }
+    while (opened > 0) { e0("}\n"); opened = opened - 1; }
+    return r;
+}
 fn const_error() as void { e0("rt_error(\"TypeError\", \"Assignment to constant variable.\");\n"); }
 fn name_set(name as *u8, x as *u8) as void {
     let is *Var as v = lookup(g_scope, name);
+    if (with_n > 0) {
+        let is i64 as opened with mut = 0;
+        let is i64 as i with mut = with_n - 1;
+        while (i >= 0) {
+            if (with_covers(i, v) == 1) {
+                let is *u8 as obj = sp(var_ref(with_vars[i]));
+                e2("if (rt_with_has(%, %) == 1) {\n", obj, strv(name));
+                e3("rt_seti(%, %, %);\n", obj, strv(name), x);
+                e0("} else {\n");
+                opened = opened + 1;
+            }
+            i = i - 1;
+        }
+        if (cast(i64, v) != 0) { e2("% = %;\n", var_ref(v), x); }
+        else { e2("rt_global_set(%, %);\n", strv(name), x); }
+        while (opened > 0) { e0("}\n"); opened = opened - 1; }
+        return;
+    }
     if (cast(i64, v) != 0) { e2("% = %;\n", var_ref(v), x); }
     else { e2("rt_global_set(%, %);\n", strv(name), x); }
 }
@@ -2052,6 +2132,13 @@ fn super_get(n as *N, kk as *u8) as *u8 {
 }
 fn gen_call(n as *N) as *u8 {
     let is *N as c = n.a;
+    // new.target: only for the function that was actually constructed, not one it calls with
+    // the same this.
+    if (c.k == E_ID && seq(c.s, "__newTarget") == 1) {
+        let is *u8 as me with mut = "0";
+        if (g_func.arrow == 0 && cast(i64, g_func.parent) != 0) { me = "nt_self"; }
+        return sp(fmt("rt_new_target(%, %)", this_expr(), me, "", ""));
+    }
     if (c.k == E_FN) { c.iife = 1; }
     if (c.k == E_MEM && c.a.k == E_FN && cast(i64, c.s) != 0 && (seq(c.s, "call") == 1 || seq(c.s, "apply") == 1)) { c.a.iife = 1; }
     let is *u8 as f with mut = "";
@@ -2061,8 +2148,18 @@ fn gen_call(n as *N) as *u8 {
         let is *u8 as p = parent_of(g_scope);
         let is *u8 as t0 = this_expr();
         let is *u8 as made with mut = "";
-        if (has_spread(n.list) == 1) { made = sp(fmt("rt_apply(%, %, %)", p, t0, array_of(n.list), "")); }
-        else { let is *u8 as args = call_args(n.list); made = sp(fmt("rt_call(%, %%)", p, t0, args, "")); }
+        // The parent is now the one being constructed, for its new.target.
+        let is *u8 as was_f = sp("rt_nt_f");
+        if (has_spread(n.list) == 1) {
+            let is *u8 as sargs = array_of(n.list);
+            e1("rt_nt_f = %;\n", p);
+            made = sp(fmt("rt_apply(%, %, %)", p, t0, sargs, ""));
+        } else {
+            let is *u8 as args = call_args(n.list);
+            e1("rt_nt_f = %;\n", p);
+            made = sp(fmt("rt_call(%, %%)", p, t0, args, ""));
+        }
+        e1("rt_nt_f = %;\n", was_f);
         // A parent that made an object of its own has made this one's.
         let is *Func as owner with mut = g_func;
         while (owner.arrow == 1) { owner = owner.parent; }
@@ -2078,6 +2175,10 @@ fn gen_call(n as *N) as *u8 {
     if (c.k == E_MEM && c.a.k == E_SUPER) {
         th = this_expr();
         f = super_get(c, "");
+    } else if (c.k == E_ID && with_n > 0) {
+        th = tmp();
+        e1("let is i64 as % with mut = UNDEF;\n", th);
+        f = with_value(c.s, th, 0);
     } else if (c.k == E_MEM || c.k == E_IDX) {
         th = gx(c.a);
         if (c.opt == 1) { e1("if (rt_nullish(%) == 1) { break; }\n", th); }
@@ -2107,6 +2208,7 @@ fn gx(n as *N) as *u8 {
     if (k == E_FALSE) { return "FALSEV"; }
     if (k == E_HOLE) { return "UNDEF"; }
     if (k == E_ID) {
+        if (with_n > 0) { return with_value(n.s, "", 0); }
         if (seq(n.s, "undefined") == 1) { return "UNDEF"; }
         let is *Var as v = lookup(g_scope, n.s);
         if (cast(i64, v) != 0) { return sp(var_ref(v)); }
@@ -2168,6 +2270,9 @@ fn gx(n as *N) as *u8 {
             gx(t);
             return "TRUEV";
         }
+        if (seq(o, "typeof") == 1 && n.a.k == E_ID && with_n > 0) {
+            return sp(fmt("rt_typeof(%)", with_value(n.a.s, "", 1), "", "", ""));
+        }
         if (seq(o, "typeof") == 1 && n.a.k == E_ID && cast(i64, lookup(g_scope, n.a.s)) == 0) {
             if (seq(n.a.s, "undefined") == 1) { return strv("undefined"); }
             return sp(fmt("rt_typeof(rt_global_or_undef(%))", strv(n.a.s), "", "", ""));
@@ -2187,7 +2292,8 @@ fn gx(n as *N) as *u8 {
             let is *Var as v = lookup(g_scope, t.s);
             if (cast(i64, v) != 0 && v.konst == 1) { const_error(); return "UNDEF"; }
             let is *u8 as cv with mut = "";
-            if (cast(i64, v) != 0) { cv = var_ref(v); } else { cv = fmt("rt_global(%)", strv(t.s), "", "", ""); }
+            if (with_n > 0) { cv = with_value(t.s, "", 0); }
+            else if (cast(i64, v) != 0) { cv = var_ref(v); } else { cv = fmt("rt_global(%)", strv(t.s), "", "", ""); }
             let is *u8 as old = sp(fmt("rt_numeric(%)", cv, "", "", ""));
             let is *u8 as nv = sp(fmt("rt_inc(%, %)", old, one, "", ""));
             name_set(t.s, nv);
@@ -2218,7 +2324,8 @@ fn gx(n as *N) as *u8 {
             if (cast(i64, v) != 0 && v.konst == 1) { gx(n.b); const_error(); return "UNDEF"; }
             if (plain == 1) { let is *u8 as x = gx(n.b); name_set(t.s, x); return x; }
             let is *u8 as cv with mut = "";
-            if (cast(i64, v) != 0) { cv = sp(var_ref(v)); } else { cv = sp(fmt("rt_global(%)", strv(t.s), "", "", "")); }
+            if (with_n > 0) { cv = with_value(t.s, "", 0); }
+            else if (cast(i64, v) != 0) { cv = sp(var_ref(v)); } else { cv = sp(fmt("rt_global(%)", strv(t.s), "", "", "")); }
             if (lg == 1) {
                 let is *u8 as r = tmp();
                 e2("let is i64 as % with mut = %;\n", r, cv);
@@ -2481,6 +2588,18 @@ fn gs(n as *N) as void {
 }
 fn gs_plain(n as *N) as void {
     if (failed == 1) { return; }
+    if (n.k == S_WITH) {
+        let is *u8 as held = gx(n.a);
+        let is *Var as wv = lookup(g_scope, n.s);
+        e2("% = rt_with_obj(%);\n", var_ref(wv), held);
+        if (with_n >= 64) { fail("with nested too deep", NONE()); return; }
+        with_vars[with_n] = wv;
+        with_scopes[with_n] = g_scope;
+        with_n = with_n + 1;
+        gs(n.b);
+        with_n = with_n - 1;
+        return;
+    }
     if (trace_calls == 1 && keep_src == 1 && n.pos >= src_from) { e1("rt_at = %; rt_at_src = js_src();\n", itos(n.pos - src_from)); }
     let is i64 as k = n.k;
     if (k == S_EXPR) {
@@ -2680,6 +2799,7 @@ fn compile_func(n as *N) as *u8 {
         e1("fn %(env as *i64, this_v as i64, p0 as i64, p1 as i64, p2 as i64, p3 as i64) as i64 {\n", fname);
     }
     if (f.needs_argc == 1) { e0("let is i64 as argc = rt_argc;\n"); }
+    if (f.uses_nt == 1 && f.arrow == 0) { e0("let is i64 as nt_self = rt_callee;\n"); }
     if (cast(i64, f.self_var) != 0) { e0("let is i64 as self_v = rt_callee;\n"); }
     let is i64 as np with mut = 0;
     let is *N as p with mut = n.list;
@@ -2768,7 +2888,7 @@ fn reset() as void {
     out_gc_roots.p = cast(*u8, 0); out_gc_roots.n = 0; out_gc_roots.cap = 0;
     out_globals.p = cast(*u8, 0); out_globals.n = 0; out_globals.cap = 0;
     out_strs.p = cast(*u8, 0); out_strs.n = 0; out_strs.cap = 0;
-    nchunks = 0; nlazy = 0; cur_unit = 0;
+    nchunks = 0; nlazy = 0; cur_unit = 0; with_n = 0; with_count = 0;
     result.p = cast(*u8, 0); result.n = 0; result.cap = 0;
     err_msg[0] = cast(u8, 0);
 }
