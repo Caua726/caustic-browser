@@ -42,6 +42,7 @@ let is i64 as H_AREA with imut = 40;
 let is i64 as H_CONTENT with imut = 41;
 let is i64 as H_MATCHES with imut = 42;
 let is i64 as H_MEDIA with imut = 43;
+let is i64 as H_INJECT with imut = 44;
 let is i64 as H_COMPUTED with imut = 24;
 fn hc(i as i64) as *u8 { return cast(*u8, host_t[i]); }
 
@@ -78,8 +79,49 @@ let is i64 as V_location with mut = 10;
 // with * is a boolean attribute; with -, one that is null when absent.
 let is [64]i64 as an_key with mut;
 let is [64]*u8 as an_attr with mut;
+let is [64]*u8 as an_tags with mut;
 let is i64 as an_n with mut = 0;
-fn an(prop as *u8, attr as *u8) as void { an_key[an_n] = lit(prop); an_attr[an_n] = attr; an_n = an_n + 1; }
+fn an(prop as *u8, attr as *u8) as void { an_key[an_n] = lit(prop); an_attr[an_n] = attr; an_tags[an_n] = cast(*u8, 0); an_n = an_n + 1; }
+fn ant(prop as *u8, attr as *u8, tags as *u8) as void { an_key[an_n] = lit(prop); an_attr[an_n] = attr; an_tags[an_n] = tags; an_n = an_n + 1; }
+// Whether this kind of element has that property at all: a div has no href and no value.
+fn an_here(i as i64, node as i64) as i64 {
+    if (call(hc(H_KIND), node) != 1) { return 0; }
+    let is *u8 as tags = an_tags[i];
+    if (cast(i64, tags) == 0) { return 1; }
+    return tag_in(node, tags);
+}
+fn tag_in(node as i64, tags as *u8) as i64 {
+    let is *Str as t = cast(*Str, host_str(H_TAG, node));
+    let is i64 as p with mut = 0;
+    while (cast(i64, tags[p]) != 0) {
+        while (cast(i64, tags[p]) == 32) { p = p + 1; }
+        let is i64 as q with mut = 0;
+        while (cast(i64, tags[p + q]) != 0 && cast(i64, tags[p + q]) != 32) { q = q + 1; }
+        if (q > 0 && q == t.len) {
+            let is i64 as k with mut = 0;
+            while (k < q) {
+                let is i64 as c with mut = cast(i64, t.bytes[k]);
+                if (c >= 65 && c <= 90) { c = c + 32; }
+                if (c != cast(i64, tags[p + k])) { break; }
+                k = k + 1;
+            }
+            if (k == q) { return 1; }
+        }
+        p = p + q;
+    }
+    return 0;
+}
+// And the same for what is built in: which nodes have it. What is only on the document is only there.
+fn nk_here(w as i64, node as i64) as i64 {
+    let is i64 as kd = call(hc(H_KIND), node);
+    if (w == 1 || w == 2 || w == 4 || w == 20 || w == 21 || w == 25 || w == 36 || w == 37) { return cast(i64, kd == 1); }
+    if (w == 5) { if (kd != 1) { return 0; } return tag_in(node, " a area link form "); }
+    if (w == 23) { return cast(i64, kd == 3 || kd == 8 || kd == 4 || kd == 7); }
+    if (w == 13 || w == 14 || w == 18) { return cast(i64, kd == 1 || kd == 9 || kd == 11); }
+    if (w == 15 || w == 16) { return cast(i64, kd == 1 || kd == 3 || kd == 8 || kd == 4 || kd == 7); }
+    if (w >= 26 && w <= 35) { return cast(i64, kd == 9); }
+    return 1;
+}
 let is i64 as NK_MAX with imut = 40;
 let is [40]i64 as nk with mut;
 fn node_of(v as i64) as i64 {
@@ -381,6 +423,7 @@ fn host_get_raw(ov as i64, node as i64, key as i64) as i64 {
     let is i64 as i with mut = 0;
     while (i < an_n) {
         if (an_key[i] == key) {
+            if (an_here(i, node) == 0) { return 0; }
             let is *u8 as at0 = an_attr[i];
             if (cast(i64, at0[0]) == 42) {
                 let is i64 as out with mut = 0;
@@ -403,6 +446,7 @@ fn host_get_raw(ov as i64, node as i64, key as i64) as i64 {
     let is i64 as w with mut = 0;
     while (w < NK_MAX) { if (nk[w] == key) { break; } w = w + 1; }
     if (w == NK_MAX) { return named_item(ov, node, key); }
+    if (nk_here(w, node) == 0) { return 0; }
     if (w == 0) {                                                      // textContent
         if (node == doc_node) { return NULLV; }
         return host_str(H_GET_TEXT, node);
@@ -498,12 +542,18 @@ fn host_set(ov as i64, key as i64, v as i64) as i32 {
     return host_set_raw(ov, node, key, v);
 }
 // What writing does to the document itself, whatever a script has put on the prototypes.
+fn n_mark_all(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    doc_all = a;
+    return a;
+}
 fn n_nav_set(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     if (is_ptr(a) == 0 || kind_of(a) != K_HOST) { return UNDEF; }
     host_set_raw(a, node_of(a), key_of(b), c);
     return UNDEF;
 }
 fn host_set_raw(ov as i64, node as i64, key as i64, v as i64) as i32 {
+    let is i64 as nw with mut = 0;
+    while (nw < NK_MAX) { if (nk[nw] == key) { if (nk_here(nw, node) == 0) { return 0; } break; } nw = nw + 1; }
     if (node == doc_node && key == nk[35]) {
         let is *Str as cv = str_of(v);
         call(hc(H_COOKIE), 1, cast(i64, cv.bytes), cv.len);
@@ -516,6 +566,7 @@ fn host_set_raw(ov as i64, node as i64, key as i64, v as i64) as i32 {
     let is i64 as i with mut = 0;
     while (i < an_n) {
         if (an_key[i] == key) {
+            if (an_here(i, node) == 0) { return 0; }
             let is *u8 as at0 = an_attr[i];
             if (cast(i64, at0[0]) == 42) {
                 let is *u8 as nm = cast(*u8, cast(i64, at0) + 1);
@@ -1017,6 +1068,12 @@ fn n_fetch_raw(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i
     return box_i(fetch_id);
 }
 let is i64 as fetch_id with mut = 0;
+fn n_inject_text(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    let is i64 as out with mut = 0;
+    let is i64 as n = call(hc(H_INJECT), cast(i64, &out));
+    if (n <= 0) { return UNDEF; }
+    return str_new(out, n);
+}
 fn n_media_holds(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     let is *Str as s = str_of(a);
     return box_b(cast(i32, call(hc(H_MEDIA), cast(i64, s.bytes), s.len) == 1));
@@ -1147,13 +1204,42 @@ fn dom_init() as void {
     stays_key[0] = lit("load"); stays_key[1] = lit("error"); stays_key[2] = lit("focus"); stays_key[3] = lit("blur");
     stays_key[4] = lit("mouseenter"); stays_key[5] = lit("mouseleave"); stays_key[6] = lit("readystatechange");
     S_style_cache = lit("__style"); S_cssText = lit("cssText"); S_title = lit("title");
-    an("id", "id"); an("className", "class"); an("rel", "rel"); an("href", "=href"); an("src", "=src"); an("srcdoc", "srcdoc"); an("type", "type");
-    an("media", "media"); an("value", "value"); an("integrity", "integrity"); an("referrerPolicy", "referrerpolicy"); an("crossOrigin", "-crossorigin");
-    an("alt", "alt"); an("title", "title"); an("name", "name"); an("placeholder", "placeholder"); an("htmlFor", "for");
-    an("defaultValue", "value"); an("frameBorder", "frameborder"); an("scrolling", "scrolling"); an("allow", "allow"); an("sandbox", "sandbox"); an("allowFullscreen", "allowfullscreen"); an("lang", "lang"); an("dir", "dir"); an("action", "=action"); an("method", "method"); an("role", "role");
-    an("tabIndex", "tabindex"); an("width", "width"); an("height", "height"); an("download", "download"); an("min", "min"); an("max", "max");
-    an("disabled", "*disabled"); an("checked", "*checked"); an("selected", "*selected"); an("hidden", "*hidden"); an("readOnly", "*readonly");
-    an("required", "*required"); an("multiple", "*multiple"); an("autofocus", "*autofocus"); an("open", "*open"); an("defaultChecked", "*checked");
+    an("id", "id"); an("className", "class"); an("title", "title"); an("lang", "lang"); an("dir", "dir"); an("hidden", "*hidden"); an("autofocus", "*autofocus");
+    ant("rel", "rel", " a area link form ");
+    ant("href", "=href", " a area link base ");
+    ant("src", "=src", " img script iframe frame embed source track input audio video ");
+    ant("srcdoc", "srcdoc", " iframe ");
+    ant("type", "type", " a button embed input link object ol script source style select textarea ul li menu ");
+    ant("media", "media", " link meta source style ");
+    ant("value", "value", " input button select option textarea data li meter param progress output ");
+    ant("integrity", "integrity", " link script ");
+    ant("referrerPolicy", "referrerpolicy", " a area iframe img link script ");
+    ant("crossOrigin", "-crossorigin", " img link script audio video ");
+    ant("alt", "alt", " img area input ");
+    ant("name", "name", " a button embed fieldset form frame iframe img input map meta object output param select slot textarea details ");
+    ant("placeholder", "placeholder", " input textarea ");
+    ant("htmlFor", "for", " label output script ");
+    ant("defaultValue", "value", " input textarea output ");
+    ant("frameBorder", "frameborder", " iframe frame ");
+    ant("scrolling", "scrolling", " iframe frame ");
+    ant("allow", "allow", " iframe ");
+    ant("sandbox", "sandbox", " iframe ");
+    ant("allowFullscreen", "allowfullscreen", " iframe ");
+    ant("action", "=action", " form ");
+    ant("method", "method", " form ");
+    ant("width", "width", " img canvas iframe embed object video input source table td th col colgroup hr pre ");
+    ant("height", "height", " img canvas iframe embed object video input source td th tr thead tbody tfoot ");
+    ant("download", "download", " a area ");
+    ant("min", "min", " input meter ");
+    ant("max", "max", " input meter progress ");
+    ant("disabled", "*disabled", " button fieldset input link optgroup option select style textarea ");
+    ant("checked", "*checked", " input ");
+    ant("defaultChecked", "*checked", " input ");
+    ant("selected", "*selected", " option ");
+    ant("readOnly", "*readonly", " input textarea ");
+    ant("required", "*required", " input select textarea ");
+    ant("multiple", "*multiple", " input select ");
+    ant("open", "*open", " details dialog ");
     let is [40]*u8 as names;
     names[0] = "textContent"; names[1] = "innerHTML"; names[2] = "tagName"; names[3] = "nodeName"; names[4] = "localName"; names[5] = "relList";
     names[6] = "parentNode"; names[7] = "parentElement"; names[8] = "nodeType"; names[9] = "firstChild"; names[10] = "lastChild"; names[11] = "nextSibling";
@@ -1230,6 +1316,8 @@ fn dom_init() as void {
     // The names scripts test with instanceof and read prototypes from.
     def_prop(g, "Node", fn_with_proto(fn_ptr(n_noop), P_NODE));
     def_n(g, "__navGet", fn_ptr(n_nav_get));
+    def_n(g, "__injectText", fn_ptr(n_inject_text));
+    def_n(g, "__markAll", fn_ptr(n_mark_all));
     def_prop(g, "__mediaProto", P_MEDIA);
     def_n(P_ELEMENT, "matches", fn_ptr(n_matches)); def_n(P_ELEMENT, "webkitMatchesSelector", fn_ptr(n_matches));
     def_n(g, "__navSet", fn_ptr(n_nav_set));
