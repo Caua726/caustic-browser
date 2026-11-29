@@ -6,7 +6,7 @@ caustic -q -O1 tools/motor_tojs.cst -o build/motor/tojs 2>/dev/null || exit 1
 caustic -q -O1 tests/motor/srv.cst -o build/motor/srv 2>/dev/null || exit 1
 MAIN='fn main() as i32 { js_main(cast(*i64, 0)); while (1 == 1) { let is i64 as w = js_next_timer(); if (w < 0) { break; } if (w > 0) { let is [2]i64 as ts; ts[0] = w / 1000; ts[1] = (w % 1000) * 1000000; syscall(35, &ts, 0); } js_tick(); } return 0; }'
 fails=0
-for c in a b g features h; do
+for c in a b g features h n y u; do
   build/motor/tojs tests/motor/cases/$c.js > $O/$c.gen || { echo "$c: not translated"; fails=$((fails+1)); continue; }
   { cat build/motor/rt.cst $O/$c.gen; echo "$MAIN"; } > $O/$c.cst
   caustic -q -O1 $O/$c.cst -o $O/$c 2>/dev/null
@@ -72,6 +72,18 @@ m=re.search(r'<pre id="out">(.*?)</pre>',open(sys.argv[1],errors='replace').read
 print(html.unescape(m.group(1)).strip() if m else 'NO RESULT')
 P
 if diff -q $O/ce.txt tests/motor/ce/expected.txt >/dev/null; then echo "ce: same as Chromium"; else echo "ce: differs"; fails=$((fails+1)); fi
+# What a script may ask for and read: two origins, a server that says who may, against Chromium.
+Xvfb :88 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 & XP=$!
+uv run --no-project python tests/motor/net/server.py 5197 5198 tests/motor/net & SP=$!
+sleep 0.7
+env -u WAYLAND_DISPLAY DISPLAY=:88 timeout 60 build/browser --run http://127.0.0.1:5197/ > $O/net.html 2>/dev/null
+kill $SP $XP 2>/dev/null
+uv run --no-project python - "$O/net.html" > $O/net.txt <<'P'
+import re,html,sys
+m=re.search(r'<pre id="out">(.*?)</pre>',open(sys.argv[1],errors='replace').read(),re.S)
+print(html.unescape(m.group(1)).strip() if m else 'NO RESULT')
+P
+if diff -q $O/net.txt tests/motor/net/expected.txt >/dev/null; then echo "net: same as Chromium"; else echo "net: differs"; fails=$((fails+1)); diff $O/net.txt tests/motor/net/expected.txt | cut -c1-200 | head -20; fi
 # Transitions written in style="", through restyles that free what the style said.
 Xvfb :88 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 & XP=$!
 # Then a script big enough to be compiled a piece at a time, against Chromium.

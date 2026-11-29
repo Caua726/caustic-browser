@@ -9,6 +9,7 @@
 
 use "caustic-net/client/fetch.cst" as fetch;
 use "caustic-net/core/conn.cst" as conn;
+use "caustic-net/proto/http1.cst" as http;
 use "caustic-media/text/sfnt/woff.cst" as woff;
 use "caustic-net/proto/cookie.cst" as cookie;
 use "caustic-net/tls/trust.cst" as trust;
@@ -36,6 +37,24 @@ struct Resource {
     fa     as [256]u8; // frame-ancestors from its Content-Security-Policy, lower case
     req_accept as *u8; // what to ask for; set before the call, null for anything
     req_extra  as *u8; // more headers: see fetch.req_extra
+    // A script's request, set before the call: its method, and no cookies either way when it has none.
+    req_method as *u8;
+    req_nojar  as i64;
+    // Who asked, for what happens at each redirect: cookies only where the asker's say goes, and
+    // another set of headers once it is at another origin. Empty when it is not a script's.
+    req_from   as *u8;
+    req_creds  as i64;
+    req_extra_away as *u8;
+    want_head  as i64;
+    // What the answer says about who may read it, and all its headers, one to a line.
+    acao as [256]u8;
+    acac as i64;
+    aceh as [1024]u8;
+    acam as [256]u8;
+    acah as [1024]u8;
+    rhead   as *u8;
+    rhead_n as i64;
+    rhead_cap as i64;
 }
 
 // Who this browser says it is. "Mozilla/5.0" is the word every browser has opened with since the
@@ -101,6 +120,11 @@ fn _init(r as *Resource, u as *u8) as void {
     r.xfo[0] = cast(u8, 0);
     r.fa[0] = cast(u8, 0);
     r.error = cast(*u8, 0);
+    r.acao[0] = cast(u8, 0);
+    r.acac = 0;
+    r.aceh[0] = cast(u8, 0);
+    r.acam[0] = cast(u8, 0);
+    r.acah[0] = cast(u8, 0);
     let is i64 as i with mut = 0;
     while (i < MAX_URL - 1 && u[i] != 0) {
         r.final[i] = u[i];
@@ -119,6 +143,10 @@ fn _room(r as *Resource, n as i64) as i64 {
 }
 
 fn free(r as *Resource) as void {
+    if (r.rhead_cap > 0) { mem.core.munmap(r.rhead, r.rhead_cap); }
+    r.rhead = cast(*u8, 0);
+    r.rhead_n = 0;
+    r.rhead_cap = 0;
     if (r.cap > 0) { mem.core.munmap(r.data, r.cap); }
     r.data = cast(*u8, 0);
     r.len = 0;
@@ -423,6 +451,126 @@ fn _get_http(f as *fetch.Fetch, u as *u8, r as *Resource) as i64 {
 }
 
 // With a body when ctype is not null: a POST, otherwise a GET.
+// Case does not matter in a header's name.
+fn _line_is(line as *u8, name as *u8) as i64 {
+    let is i64 as i with mut = 0;
+    while (name[i] != 0) {
+        if (_lower(line[i]) != cast(i64, name[i])) { return 0; }
+        i = i + 1;
+    }
+    return cast(i64, line[i] == 58);
+}
+fn _origin_n(u as *u8) as i64 {
+    let is i64 as i with mut = 0;
+    while (u[i] != 0 && u[i] != 58) { i = i + 1; }
+    if (u[i] != 58 || u[i + 1] != 47 || u[i + 2] != 47) { return 0; }
+    i = i + 3;
+    while (u[i] != 0 && u[i] != 47 && u[i] != 63 && u[i] != 35) { i = i + 1; }
+    return i;
+}
+fn _same_origin(a as *u8, b as *u8) as i64 {
+    let is i64 as n = _origin_n(a);
+    if (n == 0 || n != _origin_n(b)) { return 0; }
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        if (a[i] != b[i]) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+// A script's request, one hop at a time: fetch_method's loop, but what goes with a request is decided
+// again for wherever it has got to, since a redirect can take it to someone else's server.
+fn _follow(f as *fetch.Fetch, method as *u8, target as *u8, deadline as i64, r as *Resource) as i64 {
+    if (f.inited != 1) { return fetch.FETCH_ERR_ALLOC; }
+    f.nredirect = 0;
+    f.nseen = 0;
+    f.status = 0;
+    f.tls_err = 0;
+    f.conn_err = 0;
+    f.retries = 0;
+    let is [MAX_URL]u8 as cur with mut;
+    if (fetch._copy_str(cast(*u8, &cur), MAX_URL, target) <= 0) { return fetch.FETCH_ERR_URL; }
+    let is [MAX_URL]u8 as next with mut;
+    let is [MAX_URL]u8 as loc with mut;
+    let is [16]u8 as m with mut;
+    fetch._copy_str(cast(*u8, &m), 16, method);
+    let is i64 as same_all with mut = _same_origin(cast(*u8, &cur), r.req_from);
+    while (1 == 1) {
+        f.u = parsed.url_parse(cast(*u8, &cur));
+        if (f.u.ok != 0) { return fetch.FETCH_ERR_URL; }
+        if (parsed.url_scheme_is(&f.u, "http") == 0) {
+            if (parsed.url_scheme_is(&f.u, "https") == 0) { return fetch.FETCH_ERR_SCHEME; }
+        }
+        if (fetch._seen_before(f, cast(*u8, &cur)) == 1) { return fetch.FETCH_ERR_REDIRECTS; }
+        fetch._copy_str(cast(*u8, &f.final_url), MAX_URL, cast(*u8, &cur));
+        let is i64 as here = _same_origin(cast(*u8, &cur), r.req_from);
+        if (here == 0) { same_all = 0; }
+        // Cookies follow the asker's say: all the way, or only while it has not left its own origin.
+        fetch.fetch_set_jar(f, cast(*cookie.Jar, 0));
+        if (r.req_creds == 2 || (r.req_creds == 1 && same_all == 1)) { fetch.fetch_set_jar(f, &_jar); }
+        if (same_all == 0 && cast(i64, r.req_extra_away) != 0) { f.req_extra = r.req_extra_away; }
+        let is i64 as rc with mut = fetch._once(f, &f.u, cast(*u8, &m), deadline, cast(*u8, &loc), MAX_URL);
+        if (rc < 0 && f.reused == 1) {
+            if (fetch._retryable(f, rc) == 1) {
+                if (cast(i64, f.c) != 0) {
+                    conn.conn_free(f.c);
+                    f.c = cast(*conn.Conn, 0);
+                }
+                f.retries = f.retries + 1;
+                f.nopool = 1;
+                rc = fetch._once(f, &f.u, cast(*u8, &m), deadline, cast(*u8, &loc), MAX_URL);
+            }
+        }
+        if (rc < 0) { return rc; }
+        if (rc == 0) { return 0; }
+        if (f.nredirect >= fetch.MAX_REDIRECTS) { return fetch.FETCH_ERR_REDIRECTS; }
+        f.nredirect = f.nredirect + 1;
+        let is parsed.Url as nu = parsed.url_resolve(&f.u, cast(*u8, &loc), cast(*u8, &next), MAX_URL);
+        if (nu.ok != 0) { return fetch.FETCH_ERR_URL; }
+        let is i64 as pol = fetch.redirect_allowed(&f.u, &nu);
+        if (pol != 0) { return pol; }
+        let is [16]u8 as nm with mut;
+        fetch.redirect_method(f.status, cast(*u8, &m), cast(*u8, &nm), 16);
+        fetch._copy_str(cast(*u8, &m), 16, cast(*u8, &nm));
+        if (fetch._streq(cast(*u8, &m), "POST") == 0) { f.req_body = cast(*u8, 0); }
+        fetch._copy_str(cast(*u8, &cur), MAX_URL, cast(*u8, &next));
+    }
+    return fetch.FETCH_ERR_REDIRECTS;
+}
+fn _answer_headers(f as *fetch.Fetch, r as *Resource) as void {
+    fetch.fetch_header(f, "access-control-allow-origin", &r.acao[0], 256);
+    fetch.fetch_header(f, "access-control-expose-headers", &r.aceh[0], 1024);
+    fetch.fetch_header(f, "access-control-allow-methods", &r.acam[0], 256);
+    fetch.fetch_header(f, "access-control-allow-headers", &r.acah[0], 1024);
+    let is [16]u8 as cr with mut;
+    cr[0] = cast(u8, 0);
+    fetch.fetch_header(f, "access-control-allow-credentials", &cr[0], 16);
+    r.acac = cast(i64, cr[0] == 116 && cr[1] == 114 && cr[2] == 117 && cr[3] == 101 && cr[4] == 0);
+    let is i64 as total with mut = 1;
+    let is i64 as i with mut = 0;
+    while (1 == 1) {
+        let is *u8 as l = http.resp_header_at(&f.r, i);
+        if (cast(i64, l) == 0) { break; }
+        total = total + _strlen(l) + 1;
+        i = i + 1;
+    }
+    r.rhead_cap = (total + 4095) & (0 - 4096);
+    r.rhead = mem.core.mmap_anon(r.rhead_cap);
+    let is i64 as w with mut = 0;
+    i = 0;
+    while (1 == 1) {
+        let is *u8 as l = http.resp_header_at(&f.r, i);
+        if (cast(i64, l) == 0) { break; }
+        i = i + 1;
+        // Cookies are never a script's to read this way.
+        if (_line_is(l, "set-cookie") == 1 || _line_is(l, "set-cookie2") == 1) { continue; }
+        let is i64 as k with mut = 0;
+        while (l[k] != 0) { r.rhead[w] = l[k]; w = w + 1; k = k + 1; }
+        r.rhead[w] = cast(u8, 10);
+        w = w + 1;
+    }
+    r.rhead_n = w;
+}
 fn _exchange(f as *fetch.Fetch, u as *u8, ctype as *u8, body as *u8, n0 as i64, origin as *u8, referer as *u8, r as *Resource) as i64 {
     if (_ready != 2 && _starts(u, "https:") == 1) {
         r.error = "Não há certificados confiáveis neste sistema";
@@ -432,11 +580,24 @@ fn _exchange(f as *fetch.Fetch, u as *u8, ctype as *u8, body as *u8, n0 as i64, 
         r.error = "Sem memória";
         return 0 - 1;
     }
-    fetch.fetch_set_jar(f, &_jar);
+    if (r.req_nojar == 0) { fetch.fetch_set_jar(f, &_jar); }
     f.req_accept = r.req_accept;
     f.req_extra = r.req_extra;
     let is i64 as rc with mut = 0;
-    if (cast(i64, ctype) != 0) { rc = fetch.fetch_post(f, u, ctype, body, n0, origin, referer, conn.deadline_in(DEADLINE_MS)); }
+    if (cast(i64, r.req_method) != 0) {
+        if (cast(i64, ctype) != 0) {
+            f.req_body = body;
+            if (cast(i64, body) == 0) { f.req_body = ""; }
+            f.req_body_n = n0;
+            f.req_type = ctype;
+            f.req_origin = cast(*u8, 0);
+            f.req_referer = cast(*u8, 0);
+        }
+        if (cast(i64, r.req_from) != 0) { rc = _follow(f, r.req_method, u, conn.deadline_in(DEADLINE_MS), r); }
+        else { rc = fetch.fetch_method(f, r.req_method, u, conn.deadline_in(DEADLINE_MS)); }
+        f.req_body = cast(*u8, 0);
+    }
+    else if (cast(i64, ctype) != 0) { rc = fetch.fetch_post(f, u, ctype, body, n0, origin, referer, conn.deadline_in(DEADLINE_MS)); }
     else { rc = fetch.fetch_get(f, u, conn.deadline_in(DEADLINE_MS)); }
     if (rc != 0) {
         _note_failure(rc);
@@ -445,6 +606,7 @@ fn _exchange(f as *fetch.Fetch, u as *u8, ctype as *u8, body as *u8, n0 as i64, 
         return 0 - 1;
     }
     r.status = fetch.fetch_status(f);
+    if (r.want_head == 1) { _answer_headers(f, r); }
     let is [256]u8 as head with mut;
     head[0] = cast(u8, 0);
     if (fetch.fetch_header(f, "content-type", &head[0], 256) > 0) { _set_type(r, &head[0]); }
@@ -556,6 +718,18 @@ fn post(f as *u8, u as *u8, ctype as *u8, body as *u8, n as i64, origin as *u8, 
         return _exchange(cast(*fetch.Fetch, f), u, ctype, body, n, origin, referer, r);
     }
     return get(f, u, r);
+}
+
+// A script's request. Headers, method and cookies are as r was told to have them.
+fn request(f as *u8, u as *u8, ctype as *u8, body as *u8, n as i64, r as *Resource) as i64 {
+    _init(r, u);
+    if (_starts(u, "data:") == 1) { return _get_data(u, r); }
+    if (_starts(u, "file:") == 1) { return _get_file(u, r); }
+    if (_starts(u, "http:") == 1 || _starts(u, "https:") == 1) {
+        return _exchange(cast(*fetch.Fetch, f), u, ctype, body, n, cast(*u8, 0), cast(*u8, 0), r);
+    }
+    r.error = "Este tipo de endereço não existe aqui";
+    return 0 - 1;
 }
 
 // The bytes at u, into r. 0, or -1 with r.error saying why. r is free()d either way.

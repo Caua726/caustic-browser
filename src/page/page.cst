@@ -115,6 +115,8 @@ struct Page {
     js_dispatch   as i64;
     js_next       as i64;
     js_tick       as i64;
+    js_vw         as f64;       // the window's size as the page's scripts last heard it
+    js_vh         as f64;
     js_done       as i64;
     scripts_ran   as i64;
     in_scripts    as i64;
@@ -757,6 +759,8 @@ fn _start_document(p as *Page) as void {
     p.js_dispatch = 0;
     p.js_next = 0;
     p.js_tick = 0;
+    p.js_vw = 0.0;
+    p.js_vh = 0.0;
     p.js_done = 0;
     p.scripts_ran = 0;
     p.in_scripts = 0;
@@ -1387,18 +1391,33 @@ fn _js_fetch(user as *u8, info as *i64) as i64 {
     let is *Page as p = cast(*Page, user);
     let is [MAX_URL]u8 as abs with mut;
     if (url.resolve(cast(*u8, &p.base), cast(*u8, info[1]), info[2], cast(*u8, &abs), MAX_URL) < 0) { return 0; }
-    p.fetches_out = p.fetches_out + 1;
-    if (info[3] == 1) {
-        let is [256]u8 as ty with mut;
-        let is i64 as tn with mut = info[7];
-        if (tn > 255) { tn = 255; }
-        let is i64 as i with mut = 0;
-        while (i < tn) { ty[i] = *cast(*u8, info[6] + i); i = i + 1; }
-        ty[tn] = cast(u8, 0);
-        _asking(p, fetcher.D_EMPTY); fetcher.post(cast(*u8, p), p.era, TAG_FETCH, cast(*u8, info[0]), cast(*u8, &abs), cast(*u8, &ty), cast(*u8, info[4]), info[5], cast(*u8, &p.base), cast(*u8, &p.base));
-    } else {
-        _asking(p, fetcher.D_EMPTY); fetcher.get(cast(*u8, p), p.era, TAG_FETCH, cast(*u8, info[0]), cast(*u8, &abs), 0);
+    // A method is a word, upper case as it was made, and three of them no script may send.
+    let is [16]u8 as m with mut;
+    let is i64 as mn = info[9];
+    if (mn <= 0 || mn > 15) { return 0; }
+    let is i64 as i with mut = 0;
+    while (i < mn) {
+        let is u8 as c = *cast(*u8, info[8] + i);
+        if (c <= 32 || c >= 127) { return 0; }
+        m[i] = c;
+        i = i + 1;
     }
+    m[mn] = cast(u8, 0);
+    if (_same_c(cast(*u8, &m), "CONNECT") == 1 || _same_c(cast(*u8, &m), "TRACE") == 1 || _same_c(cast(*u8, &m), "TRACK") == 1) { return 0; }
+    let is [256]u8 as ty with mut;
+    let is i64 as tn with mut = info[7];
+    if (tn > 255) { tn = 255; }
+    i = 0;
+    while (i < tn) {
+        let is u8 as c = *cast(*u8, info[6] + i);
+        if (c == 10 || c == 13) { return 0; }
+        ty[i] = c;
+        i = i + 1;
+    }
+    ty[tn] = cast(u8, 0);
+    p.fetches_out = p.fetches_out + 1;
+    _asking(p, fetcher.D_EMPTY);
+    fetcher.script(cast(*u8, p), p.era, TAG_FETCH, cast(*u8, info[0]), cast(*u8, &abs), cast(*u8, &m), cast(*u8, &ty), info[3], cast(*u8, info[4]), info[5], cast(*u8, info[10]), info[11], info[12], info[13]);
     return 1;
 }
 fn _js_own(p as *Page) as void {
@@ -1526,7 +1545,14 @@ fn _fetch_arrived(p as *Page, j as *fetcher.Job) as void {
     let is *u8 as data with mut = j.r.data;
     let is i64 as n with mut = j.r.len;
     if (j.ok == 0 || cast(i64, data) == 0) { data = ""; n = 0; }
-    jshost.deliver(&p.doc, p.js_done, cast(i64, j.data), st, data, n, cast(*u8, &j.r.ctype));
+    let is [6]i64 as more;
+    more[0] = cast(i64, &j.r.ctype);
+    more[1] = cast(i64, j.r.rhead);
+    more[2] = j.r.rhead_n;
+    more[3] = cast(i64, &j.r.final);
+    more[4] = j.opaque;
+    if (j.ok == 0 || cast(i64, j.r.rhead) == 0) { more[1] = cast(i64, ""); more[2] = 0; }
+    jshost.deliver(&p.doc, p.js_done, cast(i64, j.data), st, data, n, cast(*i64, &more));
     _js_sheets(p);
     if (jshost.dirty != 0) { _load_images(p); _img_fire(p); }
 }
@@ -1561,6 +1587,7 @@ fn js_wait(p as *Page) as i64 {
     let is i64 as w with mut = jshost.next_timer(p.js_next);
     if (_msg_ready(p) == 1) { return 0; }
     if (_win_ready(p) == 1) { return 0; }
+    if (p.js_dispatch != 0 && p.js_vw > 0.0 && (p.vw != p.js_vw || p.vh != p.js_vh)) { return 0; }
     if (p.js_dispatch != 0 && p.win_fired == 0 && p.loaded == 1 && (w < 0 || w > 40)) { w = 40; }
     let is *Frame as fr with mut = p.frames;
     while (fr != null) {
@@ -1579,6 +1606,12 @@ fn js_step(p as *Page) as i64 {
     _js_own(p);
     jshost.dirty = 0;
     _window_load(p);
+    if (p.js_dispatch != 0 && p.vw > 0.0 && (p.vw != p.js_vw || p.vh != p.js_vh)) {
+        let is i64 as told = cast(i64, p.js_vw > 0.0);
+        p.js_vw = p.vw;
+        p.js_vh = p.vh;
+        if (told == 1) { jshost.fire(&p.doc, p.js_dispatch, p.doc.node, "_resize", 7, cast(*i64, 0)); }
+    }
     jshost.tick(&p.doc, p.js_tick);
     _deliver_messages(p);
     _js_sheets(p);

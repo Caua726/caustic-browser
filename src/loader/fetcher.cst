@@ -18,7 +18,7 @@ let is i64 as MAX_TYPE with imut = 128;
 
 type NotifyFn = fn(*u8) as void;
 
-let is i64 as HEAD_MAX with imut = 4608;
+let is i64 as HEAD_MAX with imut = 20480;
 
 struct Job {
     owner as *u8;
@@ -40,6 +40,18 @@ struct Job {
     by_user as i64;
     from    as [MAX_URL]u8;
     head    as [HEAD_MAX]u8;
+    head_away as [HEAD_MAX]u8;
+    // A script's: fetch or XMLHttpRequest. Who may read the answer is decided here.
+    script  as i64;
+    method  as [16]u8;
+    xhead   as *u8;     // name NUL value NUL pairs, its own copy
+    xhead_n as i64;
+    xhead_cap as i64;
+    creds   as i64;     // CRED_*
+    mode    as i64;     // MODE_*
+    has_body as i64;
+    opaque  as i64;     // came, and the script may know nothing of it
+    head_at as i64;
     r  as net.Resource;
     ok as i64;
     next as *Job;
@@ -53,6 +65,12 @@ let is i64 as D_IMAGE with imut = 3;
 let is i64 as D_STYLE with imut = 4;
 let is i64 as D_SCRIPT with imut = 5;
 let is i64 as D_FONT with imut = 6;
+let is i64 as CRED_OMIT with imut = 0;
+let is i64 as CRED_SAME_ORIGIN with imut = 1;
+let is i64 as CRED_INCLUDE with imut = 2;
+let is i64 as MODE_CORS with imut = 0;
+let is i64 as MODE_NO_CORS with imut = 1;
+let is i64 as MODE_SAME_ORIGIN with imut = 2;
 let is i64 as next_dest with mut = 0;
 let is i64 as next_user with mut = 0;
 let is *u8 as next_from with mut = cast(*u8, 0);
@@ -156,7 +174,7 @@ fn _headers(j as *Job) as void {
             j.head[st + n + 1] = cast(u8, 0);
         }
     }
-    if ((d == D_EMPTY || d == D_FONT) && j.posting == 0 && rel != 0 && rel != 3) {
+    if (j.script == 0 && (d == D_EMPTY || d == D_FONT) && j.posting == 0 && rel != 0 && rel != 3) {
         w = _head_name(j, w, "Origin");
         w = _head_put(j, w, from, _origin_len(from));
     }
@@ -168,6 +186,8 @@ fn _headers(j as *Job) as void {
     let is *u8 as mode with mut = "cors";
     if (d == D_DOCUMENT || d == D_IFRAME) { mode = "navigate"; }
     else if (d == D_IMAGE || d == D_STYLE || d == D_SCRIPT) { mode = "no-cors"; }
+    if (j.script == 1 && j.mode == MODE_NO_CORS) { mode = "no-cors"; }
+    if (j.script == 1 && j.mode == MODE_SAME_ORIGIN) { mode = "same-origin"; }
     w = _head_str(j, w, "Sec-Fetch-Mode", mode);
     let is *u8 as dest with mut = "empty";
     if (d == D_DOCUMENT) { dest = "document"; }
@@ -179,7 +199,317 @@ fn _headers(j as *Job) as void {
     w = _head_str(j, w, "Sec-Fetch-Dest", dest);
     if (j.by_user == 1) { w = _head_str(j, w, "Sec-Fetch-User", "?1"); }
     j.head[w] = cast(u8, 0);
+    j.head_at = w;
     j.r.req_extra = cast(*u8, &j.head);
+}
+
+// ── A script's request ──
+fn _low(c as u8) as i64 {
+    if (c >= 65 && c <= 90) { return cast(i64, c) + 32; }
+    return cast(i64, c);
+}
+fn _is_name(s as *u8, name as *u8) as i64 {
+    let is i64 as i with mut = 0;
+    while (name[i] != 0) {
+        if (_low(s[i]) != cast(i64, name[i])) { return 0; }
+        i = i + 1;
+    }
+    return cast(i64, s[i] == 0);
+}
+fn _starts_name(s as *u8, p as *u8) as i64 {
+    let is i64 as i with mut = 0;
+    while (p[i] != 0) {
+        if (_low(s[i]) != cast(i64, p[i])) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+// What a script may never set, whatever it calls: the browser's to say, by the Fetch standard.
+fn _forbidden(n as *u8) as i64 {
+    if (_starts_name(n, "proxy-") == 1 || _starts_name(n, "sec-") == 1) { return 1; }
+    if (_is_name(n, "accept-charset") == 1 || _is_name(n, "accept-encoding") == 1) { return 1; }
+    if (_is_name(n, "access-control-request-headers") == 1 || _is_name(n, "access-control-request-method") == 1) { return 1; }
+    if (_is_name(n, "connection") == 1 || _is_name(n, "content-length") == 1 || _is_name(n, "cookie") == 1) { return 1; }
+    if (_is_name(n, "cookie2") == 1 || _is_name(n, "date") == 1 || _is_name(n, "dnt") == 1 || _is_name(n, "expect") == 1) { return 1; }
+    if (_is_name(n, "host") == 1 || _is_name(n, "keep-alive") == 1 || _is_name(n, "origin") == 1 || _is_name(n, "referer") == 1) { return 1; }
+    if (_is_name(n, "set-cookie") == 1 || _is_name(n, "te") == 1 || _is_name(n, "trailer") == 1) { return 1; }
+    if (_is_name(n, "transfer-encoding") == 1 || _is_name(n, "upgrade") == 1 || _is_name(n, "via") == 1 || _is_name(n, "user-agent") == 1) { return 1; }
+    return 0;
+}
+fn _good_value(v as *u8) as i64 {
+    let is i64 as i with mut = 0;
+    while (v[i] != 0) {
+        if (v[i] == 10 || v[i] == 13) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+fn _good_name(n as *u8) as i64 {
+    let is i64 as i with mut = 0;
+    while (n[i] != 0) {
+        let is u8 as c = n[i];
+        if (c <= 32 || c >= 127 || c == 58) { return 0; }
+        i = i + 1;
+    }
+    return cast(i64, i > 0);
+}
+fn _simple_type(v as *u8) as i64 {
+    if (_starts_name(v, "application/x-www-form-urlencoded") == 1) { return 1; }
+    if (_starts_name(v, "multipart/form-data") == 1) { return 1; }
+    if (_starts_name(v, "text/plain") == 1) { return 1; }
+    return 0;
+}
+fn _simple_header(n as *u8, v as *u8) as i64 {
+    if (_is_name(n, "accept") == 1 || _is_name(n, "accept-language") == 1 || _is_name(n, "content-language") == 1) { return 1; }
+    if (_is_name(n, "content-type") == 1) { return _simple_type(v); }
+    return 0;
+}
+fn _simple_method(m as *u8) as i64 {
+    if (_is_name(m, "get") == 1 || _is_name(m, "head") == 1 || _is_name(m, "post") == 1) { return 1; }
+    return 0;
+}
+// Whether a comma list has the word, whatever its case.
+fn _in_list(list as *u8, w as *u8) as i64 {
+    let is i64 as i with mut = 0;
+    while (list[i] != 0) {
+        while (list[i] == 32 || list[i] == 9 || list[i] == 44) { i = i + 1; }
+        let is i64 as k with mut = 0;
+        while (list[i + k] != 0 && list[i + k] != 44 && list[i + k] != 32 && list[i + k] != 9) { k = k + 1; }
+        if (k > 0) {
+            let is i64 as q with mut = 0;
+            while (q < k && w[q] != 0 && _low(list[i + q]) == _low(w[q])) { q = q + 1; }
+            if (q == k && w[q] == 0) { return 1; }
+        }
+        i = i + k;
+    }
+    return 0;
+}
+fn _same_c(a as *u8, b as *u8) as i64 {
+    let is i64 as i with mut = 0;
+    while (a[i] != 0 && a[i] == b[i]) { i = i + 1; }
+    return cast(i64, a[i] == b[i]);
+}
+// What a page is called in Origin: scheme://host:port, or null for what has no such thing.
+fn _origin_of(j as *Job, out as *u8) as void {
+    let is *u8 as from = cast(*u8, &j.from);
+    let is i64 as n = _origin_len(from);
+    if (n == 0 || _starts_name(from, "http") == 0) {
+        out[0] = cast(u8, 110); out[1] = cast(u8, 117); out[2] = cast(u8, 108); out[3] = cast(u8, 108); out[4] = cast(u8, 0);
+        return;
+    }
+    let is i64 as i with mut = 0;
+    while (i < n) { out[i] = from[i]; i = i + 1; }
+    out[n] = cast(u8, 0);
+}
+fn _may_read(j as *Job, origin as *u8, cookies as i64) as i64 {
+    let is *u8 as a = cast(*u8, &j.r.acao);
+    if (cookies == 1) {
+        if (j.r.acac == 0) { return 0; }
+        return _same_c(a, origin);
+    }
+    if (a[0] == 42 && a[1] == 0) { return 1; }
+    return _same_c(a, origin);
+}
+// Past what a page from elsewhere may see: what the standard calls safe, and what the answer lists.
+fn _keep_headers(r as *net.Resource) as void {
+    let is i64 as rd with mut = 0;
+    let is i64 as w with mut = 0;
+    while (rd < r.rhead_n) {
+        let is i64 as st = rd;
+        while (rd < r.rhead_n && r.rhead[rd] != 10) { rd = rd + 1; }
+        let is i64 as en = rd;
+        rd = rd + 1;
+        let is [128]u8 as name with mut;
+        let is i64 as k with mut = 0;
+        while (st + k < en && r.rhead[st + k] != 58 && k < 127) { name[k] = r.rhead[st + k]; k = k + 1; }
+        name[k] = cast(u8, 0);
+        let is *u8 as nm = cast(*u8, &name);
+        let is i64 as keep = cast(i64, _is_name(nm, "cache-control") == 1 || _is_name(nm, "content-language") == 1 || _is_name(nm, "content-length") == 1 || _is_name(nm, "content-type") == 1 || _is_name(nm, "expires") == 1 || _is_name(nm, "last-modified") == 1 || _is_name(nm, "pragma") == 1 || _in_list(cast(*u8, &r.aceh), nm) == 1 || (r.aceh[0] == 42 && r.aceh[1] == 0));
+        if (keep == 1) {
+            let is i64 as q with mut = st;
+            while (q < en) { r.rhead[w] = r.rhead[q]; w = w + 1; q = q + 1; }
+            r.rhead[w] = cast(u8, 10);
+            w = w + 1;
+        }
+    }
+    r.rhead_n = w;
+}
+// Puts the script's own headers after the browser's. 0 when they do not fit.
+fn _more_headers(j as *Job, origin as *u8, add_origin as i64) as i64 {
+    let is i64 as w with mut = j.head_at;
+    let is i64 as lim = HEAD_MAX - 2;
+    if (add_origin == 1) { w = _head_str(j, w, "Origin", origin); }
+    let is i64 as at with mut = 0;
+    while (at < j.xhead_n) {
+        let is *u8 as n = cast(*u8, cast(i64, j.xhead) + at);
+        let is i64 as nl with mut = 0;
+        while (n[nl] != 0) { nl = nl + 1; }
+        let is *u8 as v = cast(*u8, cast(i64, n) + nl + 1);
+        let is i64 as vl with mut = 0;
+        while (v[vl] != 0) { vl = vl + 1; }
+        at = at + nl + vl + 2;
+        if (_good_name(n) == 0 || _good_value(v) == 0 || _forbidden(n) == 1) { continue; }
+        if (j.has_body == 1 && _is_name(n, "content-type") == 1) { continue; }
+        if (j.mode == MODE_NO_CORS && _simple_header(n, v) == 0) { continue; }
+        if (w + nl + vl + 2 >= lim) { return 0; }
+        w = _head_put(j, w, n, nl);
+        w = _head_put(j, w, v, vl);
+    }
+    j.head[w] = cast(u8, 0);
+    return 1;
+}
+// Whether the request is one a page could always have made by a form or a tag: only then may
+// it go to another origin without asking first.
+fn _is_simple(j as *Job) as i64 {
+    if (_simple_method(cast(*u8, &j.method)) == 0) { return 0; }
+    if (j.has_body == 1 && _simple_type(cast(*u8, &j.ctype)) == 0) { return 0; }
+    let is i64 as at with mut = 0;
+    while (at < j.xhead_n) {
+        let is *u8 as n = cast(*u8, cast(i64, j.xhead) + at);
+        let is i64 as nl with mut = 0;
+        while (n[nl] != 0) { nl = nl + 1; }
+        let is *u8 as v = cast(*u8, cast(i64, n) + nl + 1);
+        let is i64 as vl with mut = 0;
+        while (v[vl] != 0) { vl = vl + 1; }
+        at = at + nl + vl + 2;
+        if (_forbidden(n) == 1) { continue; }
+        if (_simple_header(n, v) == 0) { return 0; }
+    }
+    return 1;
+}
+// The question asked before a request that is not simple: no cookies, no body, no custom headers.
+fn _preflight(f as *u8, j as *Job, origin as *u8, cookies as i64) as i64 {
+    let is i64 as w with mut = 0;
+    w = _head_str(j, w, "Origin", origin);
+    w = _head_str(j, w, "Access-Control-Request-Method", cast(*u8, &j.method));
+    let is [2048]u8 as names with mut;
+    let is i64 as nw with mut = 0;
+    let is i64 as at with mut = 0;
+    while (at < j.xhead_n) {
+        let is *u8 as n = cast(*u8, cast(i64, j.xhead) + at);
+        let is i64 as nl with mut = 0;
+        while (n[nl] != 0) { nl = nl + 1; }
+        let is *u8 as v = cast(*u8, cast(i64, n) + nl + 1);
+        let is i64 as vl with mut = 0;
+        while (v[vl] != 0) { vl = vl + 1; }
+        at = at + nl + vl + 2;
+        if (_forbidden(n) == 1 || _simple_header(n, v) == 1 || _good_name(n) == 0) { continue; }
+        if (nw + nl + 2 >= 2047) { return 0; }
+        if (nw > 0) { names[nw] = cast(u8, 44); nw = nw + 1; }
+        let is i64 as q with mut = 0;
+        while (q < nl) { names[nw] = cast(u8, _low(n[q])); nw = nw + 1; q = q + 1; }
+    }
+    if (j.has_body == 1 && _simple_type(cast(*u8, &j.ctype)) == 0) {
+        let is *u8 as ct = "content-type";
+        if (nw + 14 >= 2047) { return 0; }
+        if (nw > 0) { names[nw] = cast(u8, 44); nw = nw + 1; }
+        let is i64 as q with mut = 0;
+        while (ct[q] != 0) { names[nw] = ct[q]; nw = nw + 1; q = q + 1; }
+    }
+    names[nw] = cast(u8, 0);
+    if (nw > 0) { w = _head_str(j, w, "Access-Control-Request-Headers", cast(*u8, &names)); }
+    w = _head_str(j, w, "Sec-Fetch-Mode", "cors");
+    j.head[w] = cast(u8, 0);
+    j.r.req_extra = cast(*u8, &j.head);
+    j.r.req_method = "OPTIONS";
+    j.r.req_nojar = 1;
+    j.r.want_head = 1;
+    let is i64 as rc = net.request(f, cast(*u8, &j.url), cast(*u8, 0), cast(*u8, 0), 0, &j.r);
+    if (rc != 0) { net.free(&j.r); return 0; }
+    let is i64 as ok with mut = cast(i64, j.r.status >= 200 && j.r.status < 300);
+    if (ok == 1) { ok = _may_read(j, origin, cookies); }
+    if (ok == 1 && _simple_method(cast(*u8, &j.method)) == 0) {
+        let is *u8 as am = cast(*u8, &j.r.acam);
+        if (_in_list(am, cast(*u8, &j.method)) == 0 && !(cookies == 0 && am[0] == 42 && am[1] == 0)) { ok = 0; }
+    }
+    if (ok == 1 && nw > 0) {
+        let is *u8 as ah = cast(*u8, &j.r.acah);
+        if (!(cookies == 0 && ah[0] == 42 && ah[1] == 0)) {
+            let is i64 as i with mut = 0;
+            while (i < nw && ok == 1) {
+                let is [128]u8 as one with mut;
+                let is i64 as k with mut = 0;
+                while (i + k < nw && names[i + k] != 44 && k < 127) { one[k] = names[i + k]; k = k + 1; }
+                one[k] = cast(u8, 0);
+                if (_in_list(ah, cast(*u8, &one)) == 0) { ok = 0; }
+                i = i + k + 1;
+            }
+        }
+    }
+    net.free(&j.r);
+    return ok;
+}
+fn _script_request(f as *u8, j as *Job) as void {
+    let is *u8 as u = cast(*u8, &j.url);
+    let is *u8 as from = cast(*u8, &j.from);
+    let is [MAX_URL]u8 as origin with mut;
+    _origin_of(j, cast(*u8, &origin));
+    let is *u8 as og = cast(*u8, &origin);
+    j.ok = 0;
+    let is i64 as is_data = _starts_name(u, "data:");
+    let is i64 as is_file = _starts_name(u, "file:");
+    // A page from the network has no business with the files on this machine.
+    if (is_file == 1 && _starts_name(from, "file:") == 0) { return; }
+    let is i64 as cross = cast(i64, is_data == 0 && is_file == 0 && _relation(u, from) != 3);
+    if (cross == 1 && j.mode == MODE_SAME_ORIGIN) { return; }
+    if (cross == 1 && j.mode == MODE_NO_CORS && _simple_method(cast(*u8, &j.method)) == 0) { return; }
+    let is i64 as cookies with mut = 0;
+    if (j.creds == CRED_INCLUDE || (j.creds == CRED_SAME_ORIGIN && cross == 0)) { cookies = 1; }
+    if (cross == 1 && j.mode == MODE_CORS && _is_simple(j) == 0) {
+        if (_preflight(f, j, og, cookies) == 0) { return; }
+    }
+    _headers(j);
+    let is i64 as posts = cast(i64, _simple_method(cast(*u8, &j.method)) == 0 || _is_name(cast(*u8, &j.method), "post") == 1);
+    let is i64 as add_origin = cast(i64, is_data == 0 && is_file == 0 && ((cross == 1 && j.mode == MODE_CORS) || posts == 1));
+    if (_more_headers(j, og, add_origin) == 0) { return; }
+    // Past a redirect to another origin it is a request across origins, and says whose it is.
+    j.r.req_extra_away = cast(*u8, 0);
+    if (add_origin == 0 && j.mode == MODE_CORS && cross == 0) {
+        let is i64 as hw with mut = 0;
+        let is *u8 as nm = "Origin";
+        while (nm[hw] != 0) { j.head_away[hw] = nm[hw]; hw = hw + 1; }
+        j.head_away[hw] = cast(u8, 0);
+        hw = hw + 1;
+        let is i64 as oi with mut = 0;
+        while (og[oi] != 0) { j.head_away[hw] = og[oi]; hw = hw + 1; oi = oi + 1; }
+        j.head_away[hw] = cast(u8, 0);
+        hw = hw + 1;
+        let is *u8 as hs = cast(*u8, &j.head);
+        let is i64 as hr with mut = 0;
+        while (hs[hr] != 0 && hw < HEAD_MAX - 2) {
+            while (hs[hr] != 0 && hw < HEAD_MAX - 2) { j.head_away[hw] = hs[hr]; hw = hw + 1; hr = hr + 1; }
+            j.head_away[hw] = cast(u8, 0); hw = hw + 1; hr = hr + 1;
+            while (hs[hr] != 0 && hw < HEAD_MAX - 2) { j.head_away[hw] = hs[hr]; hw = hw + 1; hr = hr + 1; }
+            j.head_away[hw] = cast(u8, 0); hw = hw + 1; hr = hr + 1;
+        }
+        j.head_away[hw] = cast(u8, 0);
+        j.r.req_extra_away = cast(*u8, &j.head_away);
+    }
+    j.r.req_from = from;
+    j.r.req_creds = j.creds;
+    j.r.req_method = cast(*u8, &j.method);
+    j.r.req_nojar = 1 - cookies;
+    j.r.want_head = 1;
+    let is *u8 as ct with mut = cast(*u8, 0);
+    if (j.has_body == 1) { ct = cast(*u8, &j.ctype); }
+    if (net.request(f, u, ct, j.body, j.body_n, &j.r) != 0) { return; }
+    if (is_data == 1 || is_file == 1) { j.ok = 1; return; }
+    let is i64 as crossed = cast(i64, cross == 1 || _relation(cast(*u8, &j.r.final), from) != 3);
+    if (crossed == 1) {
+        if (j.mode == MODE_SAME_ORIGIN) { net.free(&j.r); return; }
+        if (j.mode == MODE_NO_CORS) {
+            // It went, and came back, and that is all the page gets to know.
+            net.free(&j.r);
+            j.opaque = 1;
+            j.ok = 1;
+            return;
+        }
+        // A request that left its origin without being told to take cookies did not take them.
+        if (j.creds != CRED_INCLUDE) { cookies = 0; }
+        if (_may_read(j, og, cookies) == 0) { net.free(&j.r); return; }
+        _keep_headers(&j.r);
+    }
+    j.ok = 1;
 }
 
 let is sync.Mutex as _lock with mut;
@@ -222,8 +552,10 @@ fn _worker(arg as i64) as i64 {
         }
         j.next = cast(*Job, 0);
         let is *u8 as u = cast(*u8, &j.url);
-        _headers(j);
-        if (j.posting == 1) {
+        if (j.script == 1) { _script_request(f, j); }
+        else { _headers(j); }
+        if (j.script == 1) { }
+        else if (j.posting == 1) {
             let is *u8 as referer with mut = cast(*u8, 0);
             if (j.has_ref == 1) { referer = cast(*u8, &j.referer); }
             j.ok = cast(i64, net.post(f, u, cast(*u8, &j.ctype), j.body, j.body_n, cast(*u8, &j.origin), referer, &j.r) == 0);
@@ -304,6 +636,9 @@ fn post(owner as *u8, era as i64, tag as i64, data as *u8, u as *u8, ctype as *u
     j.posting = 1;
     _copy(cast(*u8, &j.ctype), MAX_TYPE, ctype);
     _copy(cast(*u8, &j.origin), MAX_URL, origin);
+    // An origin is scheme, host and port, whatever page it was on.
+    let is i64 as oln = _origin_len(cast(*u8, &j.origin));
+    if (oln > 0) { j.origin[oln] = cast(u8, 0); }
     if (cast(i64, referer) != 0) {
         j.has_ref = 1;
         _copy(cast(*u8, &j.referer), MAX_URL, referer);
@@ -317,7 +652,30 @@ fn post(owner as *u8, era as i64, tag as i64, data as *u8, u as *u8, ctype as *u
 }
 
 // A job that has been taken, and all it holds.
+// What a page's script asked for. Everything is copied: the page may be gone before it comes back.
+fn script(owner as *u8, era as i64, tag as i64, data as *u8, u as *u8, method as *u8, ctype as *u8, has_body as i64, body as *u8, n as i64, xhead as *u8, xn as i64, creds as i64, mode as i64) as void {
+    let is *Job as j = _make(owner, era, tag, data, u);
+    j.script = 1;
+    _copy(cast(*u8, &j.method), 16, method);
+    j.has_body = has_body;
+    _copy(cast(*u8, &j.ctype), MAX_TYPE, ctype);
+    if (n > 0) {
+        j.body = mem.core.mmap_anon(n);
+        mem.core.memcpy(j.body, body, n);
+        j.body_n = n;
+    }
+    if (xn > 0) {
+        j.xhead_cap = (xn + 4096) & (0 - 4096);
+        j.xhead = mem.core.mmap_anon(j.xhead_cap);
+        mem.core.memcpy(j.xhead, xhead, xn);
+        j.xhead_n = xn;
+    }
+    j.creds = creds;
+    j.mode = mode;
+    _give(j, 1);
+}
 fn free(j as *Job) as void {
+    if (j.xhead_cap > 0) { mem.core.munmap(j.xhead, j.xhead_cap); }
     net.free(&j.r);
     if (j.body_n > 0) { mem.core.munmap(j.body, j.body_n); }
     mem.core.munmap(cast(*u8, j), sizeof(Job));

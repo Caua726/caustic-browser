@@ -700,7 +700,7 @@ fn own_has(ov as i64, key as i64) as i32 {
         let is i64 as ai = str_index_of_key(key);
         if (ai >= 0) {
             if (ai >= cast(*Arr, ov).len) { return 0; }
-            if (k == K_ARR && cast(i64, cast(*Arr, ov).code) != 0 && cast(*Arr, ov).data[ai] == UNDEF) { return 0; }
+            if (k == K_ARR && cast(*Arr, ov).code == ARR_HOLES && cast(*Arr, ov).data[ai] == UNDEF) { return 0; }
             return 1;
         }
     }
@@ -769,7 +769,7 @@ fn own_keys(ov as i64, only_enum as i64, syms as i64) as i64 {
     if (k == K_ARR || k == K_TYPED) {
         let is i64 as i with mut = 0;
         while (i < cast(*Arr, ov).len) {
-            if (!(k == K_ARR && cast(i64, cast(*Arr, ov).code) != 0 && cast(*Arr, ov).data[i] == UNDEF)) { arr_push(r, intern(int_str(i))); }
+            if (!(k == K_ARR && cast(*Arr, ov).code == ARR_HOLES && cast(*Arr, ov).data[i] == UNDEF)) { arr_push(r, intern(int_str(i))); }
             i = i + 1;
         }
     }
@@ -1477,10 +1477,28 @@ let is i64 as G_global with mut = 10;
 // With CAUSTIC_JS_TRACE, the statement that was running when the runtime raised an error.
 let is i64 as rt_at with mut = 0;
 let is *u8 as rt_at_src with mut = cast(*u8, 0);
+// The calls under way, for the trace: a frame whose address is not above this one has returned.
+let is [4096]i64 as tr_addr with mut;
+let is [4096]i64 as tr_pos with mut;
+let is [4096]i64 as tr_src with mut;
+let is i64 as tr_n with mut = 0;
+fn rt_tr_enter(pos as i64, src as *u8) as void {
+    let is i64 as here = 0;
+    let is i64 as a = cast(i64, &here);
+    while (tr_n > 0 && tr_addr[tr_n - 1] <= a) { tr_n = tr_n - 1; }
+    if (tr_n < 4096) { tr_addr[tr_n] = a; tr_pos[tr_n] = pos; tr_src[tr_n] = cast(i64, src); tr_n = tr_n + 1; }
+    rt_at = pos;
+    rt_at_src = src;
+}
+let is i64 as rt_where_key with mut = 10;
 fn rt_where(msg as *u8) as void {
     if (cast(i64, rt_at_src) == 0) { return; }
     syscall(1, 2, "js error: ", 10);
     syscall(1, 2, msg, cstrlen(msg));
+    if (is_ptr(rt_where_key) == 1 && kind_of(rt_where_key) == K_STR) {
+        syscall(1, 2, cast(*Str, rt_where_key).bytes, cast(*Str, rt_where_key).len);
+    }
+    rt_where_key = 10;
     syscall(1, 2, "\n    near: ", 12);
     let is i64 as back with mut = 100;
     if (rt_at < back) { back = rt_at; }
@@ -1504,6 +1522,7 @@ fn rt_error(kind_name as *u8, msg as *u8) as i64 {
     return 0;
 }
 fn rt_error_key(kind_name as *u8, msg as *u8, key as i64) as i64 {
+    rt_where_key = key;
     rt_where(msg);
     let is i64 as ctor = rt_global_or_undef(lit(kind_name));
     let is i64 as text with mut = str_new(cast(i64, msg), cstrlen(msg));
@@ -1588,7 +1607,21 @@ fn n_err_mark(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i6
     let is i64 as start = cast(i64, rt_at_src) + rt_at - back;
     let is i64 as n with mut = 0;
     while (n < back + 300 && cast(i64, *cast(*u8, start + n)) != 0) { n = n + 1; }
-    rt_def_hidden(a, lit("__at"), str_new(start, n));
+    let is i64 as text with mut = str_new(start, n);
+    let is i64 as here = 0;
+    let is i64 as lv with mut = tr_n - 1;
+    let is i64 as shown with mut = 0;
+    while (lv >= 0 && shown < 8) {
+        if (tr_addr[lv] > cast(i64, &here)) {
+            let is i64 as w with mut = 0;
+            let is i64 as fr = tr_src[lv] + tr_pos[lv];
+            while (w < 140 && cast(i64, *cast(*u8, fr + w)) != 0) { w = w + 1; }
+            text = str_concat(str_concat(text, lit("\n  called in: ")), str_new(fr, w));
+            shown = shown + 1;
+        }
+        lv = lv - 1;
+    }
+    rt_def_hidden(a, lit("__at"), text);
     return UNDEF;
 }
 fn report_uncaught(v as i64) as void {
@@ -1803,23 +1836,84 @@ fn iter_result(v as i64, done as i64) as i64 {
     obj_add(cast(*Obj, r), S_done, box_b(cast(i32, done)));
     return r;
 }
-fn rt_yield(v as i64) as i64 {
+// Gives v and waits: what comes back is what next, throw or return was given, with sent_mode saying which.
+fn co_yield_raw(v as i64) as i64 {
     let is *Co as c with mut = co_cur;
     if (cast(i64, c) == 0) { return rt_error("SyntaxError", "yield outside a generator"); }
     c.out = v;
     c.state = 1;
     co_switch(&c.sp, c.caller_sp);
-    c = co_cur;
+    return co_cur.sent;
+}
+fn rt_yield(v as i64) as i64 {
+    co_yield_raw(v);
+    let is *Co as c = co_cur;
     if (c.sent_mode == 1) { ex.throw(c.sent); }
     if (c.sent_mode == 2) { ex.throw(CO_RETURN); }
     return c.sent;
 }
+// One step of a yield*: hands over what the generator was asked, as it was asked. The answer is the
+// delegate's result object, or the return when the delegate has none to give.
+fn delegate_ask(it as i64, next_f as i64, mode as i64, sent as i64) as i64 {
+    let is i64 as f with mut = next_f;
+    if (mode == 1) { f = get_slow(it, lit("throw"), NOIC()); }
+    if (mode == 2) { f = get_slow(it, lit("return"), NOIC()); }
+    if (mode != 0 && (is_ptr(f) == 0 || kind_of(f) != K_FN)) {
+        if (mode == 1) { return rt_error("TypeError", "The iterator does not provide a 'throw' method"); }
+        co_cur.ret_v = sent;
+        ex.throw(CO_RETURN);
+    }
+    return rt_fcall(f, it, 1, sent, UNDEF, UNDEF, UNDEF);
+}
+fn delegate_done(r as i64, mode as i64) as i64 {
+    if (is_obj(r) == 0) { return rt_error("TypeError", "Iterator result is not an object"); }
+    if (rt_truthy(get_slow(r, S_done, NOIC())) == 0) { return 0; }
+    if (mode == 2) {
+        co_cur.ret_v = get_slow(r, S_value, NOIC());
+        ex.throw(CO_RETURN);
+    }
+    return 1;
+}
 fn rt_yield_all(v as i64) as i64 {
-    let is i64 as it = rt_iter(v);
+    if (is_ptr(v) == 1 && (kind_of(v) == K_ARR || kind_of(v) == K_STR)) {
+        let is i64 as cur = rt_iter(v);
+        while (1 == 1) {
+            let is i64 as x = rt_iter_next(cur);
+            if (x == 0) { return UNDEF; }
+            rt_yield(x);
+        }
+    }
+    if (v == UNDEF || v == NULLV) { return rt_error("TypeError", "undefined or null is not iterable"); }
+    let is i64 as f = get_slow(v, SYM_iterator, NOIC());
+    if (is_ptr(f) == 0 || kind_of(f) != K_FN) { return rt_error("TypeError", "value is not iterable"); }
+    let is i64 as it = rt_fcall(f, v, 0, UNDEF, UNDEF, UNDEF, UNDEF);
+    let is i64 as nx = get_slow(it, S_next, NOIC());
+    let is i64 as mode with mut = 0;
+    let is i64 as sent with mut = UNDEF;
     while (1 == 1) {
-        let is i64 as x = rt_iter_next(it);
-        if (x == 0) { return UNDEF; }
-        rt_yield(x);
+        let is i64 as r = delegate_ask(it, nx, mode, sent);
+        if (delegate_done(r, mode) == 1) { return get_slow(r, S_value, NOIC()); }
+        sent = co_yield_raw(get_slow(r, S_value, NOIC()));
+        mode = co_cur.sent_mode;
+    }
+    return UNDEF;
+}
+// In an async generator: every answer of the delegate is awaited, and what it gives is yielded.
+fn rt_yield_all_a(v as i64) as i64 {
+    if (v == UNDEF || v == NULLV) { return rt_error("TypeError", "undefined or null is not iterable"); }
+    let is i64 as af = get_slow(v, SYM_asyncIterator, NOIC());
+    let is i64 as f with mut = af;
+    if (is_ptr(f) == 0 || kind_of(f) != K_FN) { f = get_slow(v, SYM_iterator, NOIC()); }
+    if (is_ptr(f) == 0 || kind_of(f) != K_FN) { return rt_error("TypeError", "value is not async iterable"); }
+    let is i64 as it = rt_fcall(f, v, 0, UNDEF, UNDEF, UNDEF, UNDEF);
+    let is i64 as nx = get_slow(it, S_next, NOIC());
+    let is i64 as mode with mut = 0;
+    let is i64 as sent with mut = UNDEF;
+    while (1 == 1) {
+        let is i64 as r = rt_yield(delegate_ask(it, nx, mode, sent));
+        if (delegate_done(r, mode) == 1) { return get_slow(r, S_value, NOIC()); }
+        sent = co_yield_raw(rt_agen_wrap(get_slow(r, S_value, NOIC())));
+        mode = co_cur.sent_mode;
     }
     return UNDEF;
 }
