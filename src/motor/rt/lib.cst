@@ -759,13 +759,19 @@ fn n_get_own_desc(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) a
             rt_seti(r, S_set, ac.setter);
         } else {
             rt_seti(r, S_value, val);
-            rt_seti(r, S_writable, box_b(cast(i32, ob.frozen == 0 && (shape_flags(ob.shape, key) & P_RO) == 0)));
+            rt_seti(r, S_writable, box_b(cast(i32, (ob.frozen & 1) == 0 && (shape_flags(ob.shape, key) & P_RO) == 0)));
         }
         rt_seti(r, S_enumerable, box_b(cast(i32, (shape_flags(ob.shape, key) & P_NONENUM) == 0)));
-        rt_seti(r, S_configurable, box_b(cast(i32, ob.frozen == 0 && (shape_flags(ob.shape, key) & P_NOCONF) == 0)));
+        rt_seti(r, S_configurable, box_b(cast(i32, (ob.frozen & 1) == 0 && (shape_flags(ob.shape, key) & P_NOCONF) == 0)));
         return r;
     }
     rt_seti(r, S_value, get_slow(a, key, NOIC()));
+    if (is_ptr(a) == 1 && kind_of(a) == K_FN && (key == S_length || key == S_name)) {
+        rt_seti(r, S_writable, FALSEV);
+        rt_seti(r, S_enumerable, FALSEV);
+        rt_seti(r, S_configurable, TRUEV);
+        return r;
+    }
     rt_seti(r, S_writable, TRUEV);
     rt_seti(r, S_enumerable, box_b(cast(i32, key != S_length)));
     rt_seti(r, S_configurable, box_b(cast(i32, key != S_length)));
@@ -774,17 +780,17 @@ fn n_get_own_desc(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) a
 fn n_freeze(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     if (is_obj(a) == 1) {
         let is *Obj as o = cast(*Obj, a);
-        if (o.frozen == 0) {
+        if ((o.frozen & 1) == 0) {
             // A shape of its own, or a write the cache remembers would still go through.
             shape_rebuild(o, 0, 0, 0, 1);
-            o.frozen = 1;
+            o.frozen = o.frozen | 1;
         }
     }
     return a;
 }
 fn n_is_frozen(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     if (is_obj(a) == 0) { return TRUEV; }
-    return box_b(cast(i32, cast(*Obj, a).frozen == 1));
+    return box_b(cast(i32, (cast(*Obj, a).frozen & 1) == 1));
 }
 fn n_is(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     if (is_num(a) == 1 && is_num(b) == 1) {
@@ -938,6 +944,10 @@ fn n_fn_tostring(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as
     let is i64 as r = nm_find(t);
     if (r != 0 && *cast(*i64, r + 24) != 0) {
         return str_new(*cast(*i64, r + 24) + *cast(*i64, r + 32), *cast(*i64, r + 40) - *cast(*i64, r + 32));
+    }
+    if (cast(i64, cast(*Obj, t).code) == cast(i64, fn_ptr(n_default_ctor)) && cast(*Obj, t).env[2] != 0) {
+        let is *i64 as ce = cast(*Obj, t).env;
+        return str_new(ce[2] + ce[3], ce[4] - ce[3]);
     }
     let is i64 as nm = n_fn_name(e, t, UNDEF, UNDEF, UNDEF, UNDEF);
     return str_concat(str_concat(lit("function "), nm), lit("() { [native code] }"));

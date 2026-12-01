@@ -6,7 +6,7 @@ caustic -q -O1 tools/motor_tojs.cst -o build/motor/tojs 2>/dev/null || exit 1
 caustic -q -O1 tests/motor/srv.cst -o build/motor/srv 2>/dev/null || exit 1
 MAIN='fn main() as i32 { js_main(cast(*i64, 0)); while (1 == 1) { let is i64 as w = js_next_timer(); if (w < 0) { break; } if (w > 0) { let is [2]i64 as ts; ts[0] = w / 1000; ts[1] = (w % 1000) * 1000000; syscall(35, &ts, 0); } js_tick(); } return 0; }'
 fails=0
-for c in a b g features h n y u; do
+for c in a b g features h n y u z; do
   build/motor/tojs tests/motor/cases/$c.js > $O/$c.gen || { echo "$c: not translated"; fails=$((fails+1)); continue; }
   { cat build/motor/rt.cst $O/$c.gen; echo "$MAIN"; } > $O/$c.cst
   caustic -q -O1 $O/$c.cst -o $O/$c 2>/dev/null

@@ -5,11 +5,11 @@
 struct N {
     k as i64; op as *u8; s as *u8; num as f64; flag as i64; st as i64; opt as i64; is_gen as i64; is_async as i64;
     a as *N; b as *N; c as *N; d as *N; list as *N; next as *N;
-    scope as *Scope; fnc as *Func; iife as i64; srcs as i64; srce as i64; pos as i64; home as i64;
+    scope as *Scope; fnc as *Func; iife as i64; srcs as i64; srce as i64; pos as i64; home as i64; nocons as i64;
 }
-struct Var { konst as i64; name as *u8; func as *Func; sc as *Scope; owner as *Scope; in_loop as i64; captured as i64; slot as i64; cname as *u8; next as *Var; nextf as *Var; prop as i64; hnext as *Var; hash as i64; }
+struct Var { konst as i64; name as *u8; func as *Func; sc as *Scope; owner as *Scope; in_loop as i64; captured as i64; slot as i64; cname as *u8; next as *Var; nextf as *Var; prop as i64; hnext as *Var; hash as i64; lex as i64; dend as i64; sw as i64; need_tdz as i64; }
 struct Scope { parent as *Scope; func as *Func; vars as *Var; has_env as i64; nslots as i64; ename as *u8; }
-struct Func { uses_nt as i64; derived as i64; parent as *Func; node as *N; root as *Scope; arrow as i64; has_try as i64; needs_argc as i64; this_var as *Var; args_var as *Var; self_var as *Var; vars as *Var; nextall as *Func; cname as *u8; uses_this as i64; strict as i64; }
+struct Func { uses_nt as i64; derived as i64; parent as *Func; node as *N; root as *Scope; arrow as i64; has_try as i64; needs_argc as i64; this_var as *Var; args_var as *Var; self_var as *Var; vars as *Var; nextall as *Func; cname as *u8; uses_this as i64; strict as i64; hoisted as i64; }
 struct Buf { p as *u8; n as i64; cap as i64; }
 struct Chunk { next as *Chunk; size as i64; }
 
@@ -375,7 +375,7 @@ fn nn(k as i64) as *N {
     let is *N as n = cast(*N, ja(sizeof(N)));
     n.k = k; n.op = cast(*u8, 0); n.s = cast(*u8, 0); n.num = 0.0; n.flag = 0; n.st = 0; n.opt = 0; n.is_gen = 0; n.is_async = 0;
     n.a = cast(*N, 0); n.b = cast(*N, 0); n.c = cast(*N, 0); n.d = cast(*N, 0); n.list = cast(*N, 0); n.next = cast(*N, 0);
-    n.scope = cast(*Scope, 0); n.fnc = cast(*Func, 0); n.iife = 0; n.srcs = 0; n.srce = 0; n.pos = tk_start; n.home = 0;
+    n.scope = cast(*Scope, 0); n.fnc = cast(*Func, 0); n.iife = 0; n.srcs = 0; n.srce = 0; n.pos = tk_start; n.home = 0; n.nocons = 0;
     return n;
 }
 fn push(parent as *N, tail as *N, x as *N) as *N {
@@ -582,6 +582,7 @@ fn parse_class_body() as *N {
         else { fail("class member ", tk_s); return c; }
         if (is_p("(") == 1) {
             m.a = src_mark(parse_function_rest(cast(*u8, 0), is_gen, is_async), member_start);
+            if (!(cast(i64, m.s) != 0 && seq(m.s, "constructor") == 1 && m.st == 0)) { m.a.nocons = 1; }
             tail = push(c, tail, m);
         } else {
             let is *N as v with mut = cast(*N, 0);
@@ -743,6 +744,7 @@ fn primary() as *N {
                 let is *N as outer_home = cur_home;
                 cur_home = o;
                 p.a = src_mark(parse_function_rest(cast(*u8, 0), is_gen, is_async), prop_start);
+                p.a.nocons = 1;
                 cur_home = outer_home;
             }
             else if (was_id == 1) {
@@ -1043,6 +1045,7 @@ fn parse_var(kind as i64) as *N {
         let is *N as d = nn(S_DECL);
         d.b = binding();
         if (eat("=") == 1) { d.a = assign(); }
+        d.srce = tk_start;
         tail = push(v, tail, d);
         if (eat(",") == 0) { break; }
     }
@@ -1149,8 +1152,10 @@ fn stmt() as *N {
                 no_in = 1;
                 if (is_kw("var") == 1 || is_kw("let") == 1 || is_kw("const") == 1) {
                     let is i64 as kind = cast(i64, is_kw("var") == 0);
+                    let is i64 as is_const = is_kw("const");
                     next();
                     init = parse_var(kind);
+                    init.st = is_const;
                 } else { init = expr(); }
                 no_in = 0;
             }
@@ -1295,7 +1300,7 @@ fn var_new(name as *u8, sc as *Scope, in_loop as i64) as *Var {
     let is *Var as v = cast(*Var, ja(sizeof(Var)));
     let is *Func as f = sc.func;
     v.name = name; v.func = f; v.sc = sc; v.owner = cast(*Scope, 0); v.in_loop = in_loop; v.captured = 0; v.slot = 0; v.cname = cast(*u8, 0);
-    v.prop = 0; v.konst = 0;
+    v.prop = 0; v.konst = 0; v.lex = 0; v.dend = 0; v.sw = 0; v.need_tdz = 0;
     v.next = sc.vars; sc.vars = v;
     v.nextf = f.vars; f.vars = v;
     v.hash = name_hash(name);
@@ -1318,24 +1323,35 @@ fn declare(sc as *Scope, name as *u8, in_loop as i64) as *Var {
     if (cast(i64, x) != 0) { return x; }
     return var_new(name, sc, in_loop);
 }
+// A let or const of a script's top level lives on the global object: what lookup found instead.
+let is *Var as last_prop with mut = cast(*Var, 0);
 fn lookup(sc0 as *Scope, name as *u8) as *Var {
+    last_prop = cast(*Var, 0);
     let is *Scope as sc with mut = sc0;
     let is i64 as h = name_hash(name);
     while (cast(i64, sc) != 0) {
         let is *Var as x = var_here(sc, name, h);
         if (cast(i64, x) != 0) {
             // A property of the global object is reached by name, like anything undeclared.
-            if (x.prop == 1) { return cast(*Var, 0); }
+            if (x.prop == 1) { last_prop = x; return cast(*Var, 0); }
             return x;
         }
         sc = sc.parent;
     }
     return cast(*Var, 0);
 }
+let is i64 as pat_lex with mut = 0;
+let is i64 as pat_dend with mut = 0;
+let is i64 as pat_const with mut = 0;
+let is i64 as pat_sw with mut = 0;
 fn pat_names(n as *N, sc as *Scope, lp as i64) as void {
     if (is_null(n) == 1) { return; }
     let is i64 as k = n.k;
-    if (k == E_ID) { declare(sc, n.s, lp); return; }
+    if (k == E_ID) {
+        let is *Var as v = declare(sc, n.s, lp);
+        if (pat_lex == 1) { v.lex = 1; v.dend = pat_dend; v.konst = pat_const; v.sw = pat_sw; }
+        return;
+    }
     if (k == E_ASSIGN) { pat_names(n.a, sc, lp); return; }
     if (k == E_SPREAD) { pat_names(n.a, sc, lp); return; }
     if (k == E_PROP) { pat_names(n.a, sc, lp); return; }
@@ -1366,12 +1382,16 @@ fn block_decls(first as *N, sc as *Scope, lp as i64) as void {
         if (st.k == S_VAR && st.flag == 1) {
             let is *N as d with mut = st.list;
             while (is_null(d) == 0) {
+                pat_lex = 1; pat_dend = d.srce; pat_const = st.st;
                 pat_names(d.b, sc, lp);
-                if (st.st == 1 && d.b.k == E_ID) { lookup_here(sc, d.b.s).konst = 1; }
+                pat_lex = 0;
                 d = d.next;
             }
         } else if (st.k == S_FN) { declare(sc, st.s, lp); }
-        else if (st.k == S_CLASS) { declare(sc, st.s, lp); }
+        else if (st.k == S_CLASS) {
+            let is *Var as cv = declare(sc, st.s, lp);
+            cv.lex = 1; cv.dend = st.pos; cv.sw = pat_sw;
+        }
         st = st.next;
     }
 }
@@ -1386,6 +1406,8 @@ fn has_directive(st0 as *N) as i64 {
 }
 fn analyze_fn(n as *N, sc as *Scope, f as *Func) as void {
     let is *Func as g = func_new(f, n, n.flag);
+    g.hoisted = next_hoisted;
+    next_hoisted = 0;
     n.fnc = g;
     if (has_directive(n.a.list) == 1) { g.strict = 1; }
     let is *Scope as s = scope_new(sc, g);
@@ -1412,6 +1434,20 @@ fn analyze_fn(n as *N, sc as *Scope, f as *Func) as void {
 fn lookup_here(s as *Scope, name as *u8) as *Var {
     return var_here(s, name, name_hash(name));
 }
+// Whether a use of this variable, there, can come before it has a value. Inside its own function
+// that is a use written before the end of its declaration; from a function written later, only one
+// that is hoisted can run that early. In a switch, a case can jump over the declaration.
+fn may_be_early(v as *Var, f as *Func, pos as i64) as i64 {
+    if (v.lex == 0) { return 0; }
+    if (v.sw == 1) { return 1; }
+    if (f == v.func) { return cast(i64, pos < v.dend); }
+    let is *Func as g with mut = f;
+    while (cast(i64, g) != 0 && g.parent != v.func) { g = g.parent; }
+    if (cast(i64, g) == 0 || cast(i64, g.node) == 0 || g.hoisted == 1) { return 1; }
+    return cast(i64, g.node.pos < v.dend);
+}
+let is i64 as in_binding with mut = 0;
+let is i64 as next_hoisted with mut = 0;
 fn mark_use(sc as *Scope, f as *Func, name as *u8) as void {
     let is *Var as v = lookup(sc, name);
     if (cast(i64, v) != 0 && v.func != f) { v.captured = 1; }
@@ -1430,7 +1466,18 @@ fn analyze(n as *N, sc as *Scope, f as *Func, lp as i64) as void {
         return;
     }
     if (k == E_FN) { analyze_fn(n, sc, f); return; }
-    if (k == S_FN) { analyze_fn(n.a, sc, f); return; }
+    if (k == S_FN) { next_hoisted = 1; analyze_fn(n.a, sc, f); return; }
+    if (k == S_VAR && n.flag == 1) {
+        let is *N as d with mut = n.list;
+        while (is_null(d) == 0) {
+            in_binding = cast(i64, d.b.k == E_ID);
+            analyze(d.b, sc, f, lp);
+            in_binding = 0;
+            if (is_null(d.a) == 0) { analyze(d.a, sc, f, lp); }
+            d = d.next;
+        }
+        return;
+    }
     if (k == S_CLASS) { analyze(n.a, sc, f, lp); return; }
     if (k == E_OBJ && n.home == 1) {
         let is *Scope as hs = scope_new(sc, f);
@@ -1460,6 +1507,24 @@ fn analyze(n as *N, sc as *Scope, f as *Func, lp as i64) as void {
         class_depth = class_depth - 1;
         return;
     }
+    if (k == S_SWITCH) {
+        // let and const in a switch belong to the whole of it, and a case can jump past them.
+        analyze(n.a, sc, f, lp);
+        let is *Scope as b = scope_new(sc, f);
+        n.scope = b;
+        let is *N as c with mut = n.list;
+        pat_sw = 1;
+        while (is_null(c) == 0) { block_decls(c.list, b, lp); c = c.next; }
+        pat_sw = 0;
+        c = n.list;
+        while (is_null(c) == 0) {
+            if (is_null(c.a) == 0) { analyze(c.a, b, f, lp); }
+            let is *N as x with mut = c.list;
+            while (is_null(x) == 0) { analyze(x, b, f, lp); x = x.next; }
+            c = c.next;
+        }
+        return;
+    }
     if (k == S_BLOCK) {
         let is *Scope as b = scope_new(sc, f);
         n.scope = b;
@@ -1473,7 +1538,12 @@ fn analyze(n as *N, sc as *Scope, f as *Func, lp as i64) as void {
         n.scope = b;
         if ((k == S_FOR || k == S_OF || k == S_FORIN) && is_null(n.a) == 0 && n.a.k == S_VAR && n.a.flag == 1) {
             let is *N as d with mut = n.a.list;
-            while (is_null(d) == 0) { pat_names(d.b, b, 1); d = d.next; }
+            while (is_null(d) == 0) {
+                pat_lex = 1; pat_dend = d.srce; pat_const = n.a.st;
+                pat_names(d.b, b, 1);
+                pat_lex = 0;
+                d = d.next;
+            }
         }
         walk_kids(n, fn_ptr(analyze), b, f, 1);
         return;
@@ -1508,6 +1578,10 @@ fn analyze(n as *N, sc as *Scope, f as *Func, lp as i64) as void {
             }
         }
         mark_use(sc, f, n.s);
+        if (in_binding == 0) {
+            let is *Var as lv = lookup(sc, n.s);
+            if (cast(i64, lv) != 0 && may_be_early(lv, f, n.pos) == 1) { lv.need_tdz = 1; }
+        }
         return;
     }
     if (k == E_THIS || k == E_SUPER) {
@@ -1766,6 +1840,24 @@ fn open_env(s as *Scope) as void {
     g_scope = saved;
     e3("let is *i64 as % with mut = rt_env(%, %);\n", s.ename, up, itos(s.nslots));
 }
+// Variables that can be used before they have a value hold a mark until they do. Most never can,
+// and pay nothing.
+fn tdz_enter(s as *Scope) as void {
+    let is *Var as v with mut = s.vars;
+    while (cast(i64, v) != 0) {
+        if (v.need_tdz == 1 && v.prop == 0) { e1("% = TDZV;\n", var_ref(v)); }
+        v = v.next;
+    }
+}
+fn tdz_guard(v as *Var, r as *u8, pos as i64) as void {
+    if (v.need_tdz == 1 && may_be_early(v, g_func, pos) == 1) { e2("if (% == TDZV) { rt_tdz(%); }\n", r, strv(v.name)); }
+}
+// A let at a script's top level, used above its declaration in the top level itself.
+fn tdz_top(pos as i64) as void {
+    if (cast(i64, last_prop) != 0 && last_prop.lex == 1 && last_prop.func == g_func && pos < last_prop.dend) {
+        e1("rt_tdz(%);\n", strv(last_prop.name));
+    }
+}
 fn binfn(op as *u8) as *u8 {
     if (seq(op, "+") == 1) { return "rt_add"; }
     if (seq(op, "-") == 1) { return "rt_sub"; }
@@ -1891,12 +1983,21 @@ fn with_value(name as *u8, th as *u8, soft as i64) as *u8 {
     let is *u8 as r = tmp();
     e1("let is i64 as % with mut = UNDEF;\n", r);
     let is i64 as opened with mut = with_open(name, v, r, th);
-    if (cast(i64, v) != 0) { e2("% = %;\n", r, var_ref(v)); }
+    if (cast(i64, v) != 0) {
+        e2("% = %;\n", r, var_ref(v));
+        if (v.need_tdz == 1) { e2("if (% == TDZV) { rt_tdz(%); }\n", r, strv(v.name)); }
+    }
     else if (soft == 1) { e2("% = rt_global_or_undef(%);\n", r, strv(name)); }
     else { e2("% = rt_global(%);\n", r, strv(name)); }
     while (opened > 0) { e0("}\n"); opened = opened - 1; }
     return r;
 }
+// Assigning to a const, or to a pattern's name that is one.
+fn is_const(v as *Var) as i64 {
+    if (cast(i64, v) != 0) { return cast(i64, v.konst == 1); }
+    return cast(i64, cast(i64, last_prop) != 0 && last_prop.konst == 1);
+}
+let is i64 as pat_assign with mut = 0;
 fn const_error() as void { e0("rt_error(\"TypeError\", \"Assignment to constant variable.\");\n"); }
 fn name_set(name as *u8, x as *u8) as void {
     let is *Var as v = lookup(g_scope, name);
@@ -1924,7 +2025,15 @@ fn name_set(name as *u8, x as *u8) as void {
 // A pattern takes a value apart, in a declaration or an assignment alike.
 fn gen_pat(n as *N, val as *u8) as void {
     let is i64 as k = n.k;
-    if (k == E_ID) { name_set(n.s, val); return; }
+    if (k == E_ID) {
+        if (pat_assign == 1) {
+            let is *Var as v = lookup(g_scope, n.s);
+            if (is_const(v) == 1) { const_error(); return; }
+            if (cast(i64, v) != 0) { tdz_guard(v, sp(var_ref(v)), n.pos); }
+        }
+        name_set(n.s, val);
+        return;
+    }
     if (k == E_MEM) { let is *u8 as o = gx(n.a); mem_set(n, o, "", val); return; }
     if (k == E_IDX) { let is *u8 as o = gx(n.a); let is *u8 as kk = gx(n.b); mem_set(n, o, kk, val); return; }
     if (k == E_ASSIGN) {
@@ -1988,12 +2097,14 @@ fn gen_class(n as *N) as *u8 {
         m = m.next;
     }
     let is *u8 as f with mut = "";
-    if (is_null(ctor) == 0) { ctor.srcs = n.srcs; ctor.srce = n.srce; class_fields_var = fv; class_parent = n.a; f = sp(make_fn(ctor)); class_fields_var = cast(*Var, 0); }
+    if (is_null(ctor) == 0) { ctor.nocons = 8; ctor.srcs = n.srcs; ctor.srce = n.srce; class_fields_var = fv; class_parent = n.a; f = sp(make_fn(ctor)); class_fields_var = cast(*Var, 0); }
     else {
         // No constructor: the parent's, with the same arguments, and then the fields.
         f = sp(fmt("rt_default_ctor(%, %)", var_ref(pv), var_ref(fv), "", ""));
+        if (src_span(n) == 1) { e4("rt_ctor_src(%, js_src(), %, %);\n", f, itos(n.srcs - src_from), itos(n.srce - src_from), ""); }
     }
     if (cast(i64, n.s) != 0) { e2("% = %;\n", var_ref(lookup_here(n.scope, n.s)), f); e3("rt_def_hidden(%, %, %);\n", f, strv("name"), strv(n.s)); }
+    else if (cast(i64, n.op) != 0) { e3("rt_def_hidden(%, %, %);\n", f, strv("name"), strv(n.op)); }
     let is *u8 as p = sp(fmt("rt_class_proto(%, %)", f, var_ref(pv), "", ""));
     m = n.list;
     while (is_null(m) == 0) {
@@ -2097,13 +2208,21 @@ fn make_lazy(n as *N) as *u8 {
     cur = held;
     return fmt("rt_fn_lazy(lz_base + %, %)", itos(id), env_expr(), "", "");
 }
-fn make_fn(n as *N) as *u8 {
+fn make_fn_any(n as *N) as *u8 {
     if (lazy_on == 1 && cur_unit == 0 && n.iife == 0 && n.srce > 0 && cast(i64, class_fields_var) == 0) {
         let is i64 as size = n.srce - n.srcs;
         if (size >= LAZY_MIN_SRC && size <= LAZY_MAX_SRC) { return make_lazy(n); }
     }
     let is *u8 as name = compile_func(n);
     return fmt("fn_new(fn_ptr(%), %)", name, env_expr(), "", "");
+}
+// An arrow, a method and an async function are not constructors, and have no prototype; a
+// generator is not one either, but has its prototype.
+fn make_fn(n as *N) as *u8 {
+    let is *u8 as x = make_fn_any(n);
+    if (n.is_gen == 1) { return fmt("rt_noctor(%, 2)", x, "", "", ""); }
+    if (n.flag == 1 || n.is_async == 1 || n.nocons == 1) { return fmt("rt_noctor(%, 6)", x, "", "", ""); }
+    return x;
 }
 fn this_expr() as *u8 {
     let is *Func as g with mut = g_func;
@@ -2211,7 +2330,12 @@ fn gx(n as *N) as *u8 {
         if (with_n > 0) { return with_value(n.s, "", 0); }
         if (seq(n.s, "undefined") == 1) { return "UNDEF"; }
         let is *Var as v = lookup(g_scope, n.s);
-        if (cast(i64, v) != 0) { return sp(var_ref(v)); }
+        if (cast(i64, v) != 0) {
+            let is *u8 as r = sp(var_ref(v));
+            tdz_guard(v, r, n.pos);
+            return r;
+        }
+        tdz_top(n.pos);
         return sp(fmt("rt_global(%)", strv(n.s), "", "", ""));
     }
     if (k == E_THIS) { return this_expr(); }
@@ -2290,10 +2414,10 @@ fn gx(n as *N) as *u8 {
         let is *N as t = n.a;
         if (t.k == E_ID) {
             let is *Var as v = lookup(g_scope, t.s);
-            if (cast(i64, v) != 0 && v.konst == 1) { const_error(); return "UNDEF"; }
+            if (is_const(v) == 1) { const_error(); return "UNDEF"; }
             let is *u8 as cv with mut = "";
             if (with_n > 0) { cv = with_value(t.s, "", 0); }
-            else if (cast(i64, v) != 0) { cv = var_ref(v); } else { cv = fmt("rt_global(%)", strv(t.s), "", "", ""); }
+            else if (cast(i64, v) != 0) { cv = sp(var_ref(v)); tdz_guard(v, cv, t.pos); } else { cv = fmt("rt_global(%)", strv(t.s), "", "", ""); }
             let is *u8 as old = sp(fmt("rt_numeric(%)", cv, "", "", ""));
             let is *u8 as nv = sp(fmt("rt_inc(%, %)", old, one, "", ""));
             name_set(t.s, nv);
@@ -2316,16 +2440,24 @@ fn gx(n as *N) as *u8 {
         let is i64 as lg = cast(i64, seq(bop, "&&") == 1 || seq(bop, "||") == 1 || seq(bop, "??") == 1);
         if (t.k == E_ARR || t.k == E_OBJ) {
             let is *u8 as x = gx(n.b);
+            let is i64 as was_pa = pat_assign;
+            pat_assign = 1;
             gen_pat(t, x);
+            pat_assign = was_pa;
             return x;
         }
         if (t.k == E_ID) {
             let is *Var as v = lookup(g_scope, t.s);
-            if (cast(i64, v) != 0 && v.konst == 1) { gx(n.b); const_error(); return "UNDEF"; }
-            if (plain == 1) { let is *u8 as x = gx(n.b); name_set(t.s, x); return x; }
+            if (is_const(v) == 1) { gx(n.b); const_error(); return "UNDEF"; }
+            if (plain == 1) {
+                let is *u8 as x = gx(n.b);
+                if (cast(i64, v) != 0 && v.need_tdz == 1 && with_n == 0) { tdz_guard(v, sp(var_ref(v)), t.pos); }
+                name_set(t.s, x);
+                return x;
+            }
             let is *u8 as cv with mut = "";
             if (with_n > 0) { cv = with_value(t.s, "", 0); }
-            else if (cast(i64, v) != 0) { cv = sp(var_ref(v)); } else { cv = sp(fmt("rt_global(%)", strv(t.s), "", "", "")); }
+            else if (cast(i64, v) != 0) { cv = sp(var_ref(v)); tdz_guard(v, cv, t.pos); } else { cv = sp(fmt("rt_global(%)", strv(t.s), "", "", "")); }
             if (lg == 1) {
                 let is *u8 as r = tmp();
                 e2("let is i64 as % with mut = %;\n", r, cv);
@@ -2421,7 +2553,7 @@ fn gx(n as *N) as *u8 {
             }
             else if (seq(x.s, "__proto__") == 1) { let is *u8 as v = gx(x.a); e2("rt_set_proto(%, %);\n", r, v); }
             else {
-                if (x.a.k == E_FN && x.st != 1) { x.a.op = x.s; }
+                if ((x.a.k == E_FN || x.a.k == E_CLASS) && x.st != 1) { x.a.op = x.s; }
                 let is *u8 as v = gx(x.a);
                 if (x.st == 1) { e4("rt_set(%, %, %, %);\n", r, strv_n(x.s, x.flag), v, ic()); }
                 else { e4("rt_set(%, %, %, %);\n", r, strv(x.s), v, ic()); }
@@ -2612,7 +2744,7 @@ fn gs_plain(n as *N) as void {
     if (k == S_VAR) {
         let is *N as d with mut = n.list;
         while (is_null(d) == 0) {
-            if (is_null(d.a) == 0 && d.a.k == E_FN && d.b.k == E_ID) { d.a.op = d.b.s; }
+            if (is_null(d.a) == 0 && (d.a.k == E_FN || d.a.k == E_CLASS) && d.b.k == E_ID) { d.a.op = d.b.s; }
             if (is_null(d.a) == 0) { let is *u8 as x = gx(d.a); gen_pat(d.b, x); }
             else if (n.flag == 1 && d.b.k == E_ID) { name_set(d.b.s, "UNDEF"); }
             d = d.next;
@@ -2642,7 +2774,7 @@ fn gs_plain(n as *N) as void {
     }
     if (k == S_BLOCK) {
         let is *Scope as old = g_scope;
-        if (cast(i64, n.scope) != 0) { g_scope = n.scope; open_env(n.scope); }
+        if (cast(i64, n.scope) != 0) { g_scope = n.scope; open_env(n.scope); tdz_enter(n.scope); }
         hoist_fns(n.list);
         let is *N as x with mut = n.list;
         while (is_null(x) == 0) { gs(x); x = x.next; }
@@ -2672,6 +2804,7 @@ fn gs_plain(n as *N) as void {
         let is *u8 as lbl = pending_label;
         pending_label = cast(*u8, 0);
         open_env(n.scope);
+        tdz_enter(n.scope);
         if (k == S_FOR && is_null(n.a) == 0) { if (n.a.k == S_VAR) { gs(n.a); } else { gx(n.a); } }
         pending_label = lbl;
         e0("while (1 == 1) {\n");
@@ -2710,7 +2843,13 @@ fn gs_plain(n as *N) as void {
         e1("if (% == 0) { break; }\n", v);
         loop_push(L_LOOP, cast(*N, 0), n.scope);
         open_env(n.scope);
-        if (n.a.k == S_VAR) { gen_pat(n.a.list.b, v); } else { gen_pat(n.a, v); }
+        tdz_enter(n.scope);
+        if (n.a.k == S_VAR) { gen_pat(n.a.list.b, v); }
+        else {
+            pat_assign = 1;
+            gen_pat(n.a, v);
+            pat_assign = 0;
+        }
         gs(n.c);
         nloop = nloop - 1;
         e0("}\n");
@@ -2730,8 +2869,9 @@ fn gs_plain(n as *N) as void {
         e1("let is i64 as % with mut = 0;\n", hit);
         // let and const in a switch belong to the whole of it.
         let is *Scope as old = g_scope;
-        let is *Scope as sw = scope_new(g_scope, g_func);
-        let is *N as cc with mut = n.list;
+        g_scope = n.scope;
+        open_env(n.scope);
+        tdz_enter(n.scope);
         pending_label = lbl;
         e0("while (1 == 1) {\n");
         loop_push(L_SWITCH, cast(*N, 0), cast(*Scope, 0));
@@ -2817,6 +2957,8 @@ fn compile_func(n as *N) as *u8 {
         if (seq(v.cname, "slot") == 0) { e1("let is i64 as % with mut = UNDEF;\n", v.cname); }
         v = v.nextf;
     }
+    tdz_enter(n.scope);
+    if (n.nocons == 8) { e0("rt_class_called(this_v);\n"); }
     if (trace_calls == 1 && src_span(n) == 1) { e1("rt_tr_enter(%, js_src());\n", itos(n.srcs - src_from)); }
     if (cast(i64, f.this_var) != 0) { e1("% = this_v;\n", var_ref(f.this_var)); }
     if (cast(i64, f.self_var) != 0) { e1("% = self_v;\n", var_ref(f.self_var)); }
@@ -2990,6 +3132,7 @@ fn translate(source as *u8, n as i64, out_n as *i64) as *u8 {
         if (tv.prop == 1) { e1("rt_global_decl(%);\n", strv(tv.name)); }
         tv = tv.next;
     }
+    tdz_enter(sc);
     hoist_fns(prog.list);
     st = prog.list;
     // Each script of a page stands alone: one that throws does not stop the next.
