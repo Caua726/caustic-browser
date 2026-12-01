@@ -47,7 +47,17 @@ fn rx_emit(a as i64, b as i64, c as i64) as i64 {
     return at0;
 }
 fn rx_set(i as i64, b as i64, c as i64) as void { rxc.code[i * 3 + 1] = b; rxc.code[i * 3 + 2] = c; }
-fn rx_err(msg as *u8) as i64 { return rt_error("SyntaxError", msg); }
+fn rx_err(msg as *u8) as i64 {
+    let is i64 as t with mut = str_concat(lit("Invalid regular expression: /"), rxc.src);
+    t = str_concat(str_concat(str_concat(t, lit("/")), rxc.flags), lit(": "));
+    t = str_concat(t, str_new(cast(i64, msg), cstrlen(msg)));
+    let is *Str as ts = cast(*Str, t);
+    let is *u8 as z = cast(*u8, alloc(ts.len + 1));
+    let is i64 as i with mut = 0;
+    while (i < ts.len) { z[i] = ts.bytes[i]; i = i + 1; }
+    z[ts.len] = cast(u8, 0);
+    return rt_error("SyntaxError", z);
+}
 struct RxCls { bits as *u8; neg as i64; hi_all as i64; nr as i64; cap as i64; r as *i64; }
 fn cls_new() as *RxCls {
     let is *RxCls as k = cast(*RxCls, alloc(sizeof(RxCls)));
@@ -76,40 +86,246 @@ fn cls_range(k as *RxCls, a as i64, b as i64) as void {
     k.r[k.nr * 2 + 1] = b;
     k.nr = k.nr + 1;
 }
-// What \p{...} means, as code points in rising order. These cover the writing systems and symbols
-// pages use; they are not the whole Unicode tables.
-fn uni_table(s as *u8, n as i64) as *u8 {
-    if (uni_is(s, n, "L") == 1 || uni_is(s, n, "Letter") == 1 || uni_is(s, n, "Alphabetic") == 1 || uni_is(s, n, "Alpha") == 1) {
-        return "65-90,97-122,170,181,186,192-214,216-246,248-705,710-721,736-740,748,750,880-884,886-887,890-893,895,902,904-1013,1015-1153,1162-1327,1329-1366,1369,1376-1416,1488-1514,1519-1522,1568-1610,1646-1647,1649-1747,1749,1765-1766,1774-1775,1786-1788,1808,1810-1839,1869-1957,2308-2361,2384,2392-2401,2437-2489,2565-2617,2693-2745,2949-3001,3077-3129,3205-3257,3333-3386,3585-3632,3634-3635,3648-3654,3713-3760,4256-4351,4352-4680,7680-8188,8305,8319,11264-11492,12293-12294,12353-12438,12449-12538,12549-12591,12593-12686,13312-19903,19968-42124,44032-55203,63744-64217,64256-64262,65313-65338,65345-65370,65382-65470,66560-66717,131072-173791,173824-177976";
+// What \p{...} means, from the tables in unidata.cst.
+fn uni_find(pre as *u8, s as *u8, n as i64) as *u8 {
+    let is *u8 as t = uni_names();
+    let is i64 as at with mut = 0;
+    while (t[at] != 0) {
+        // key=number;
+        let is i64 as k with mut = at;
+        let is i64 as same with mut = 1;
+        if (t[k] != pre[0]) { same = 0; }
+        k = k + 2;
+        let is i64 as m with mut = 0;
+        while (t[k] != 61) {
+            if (same == 1 && (m >= n || t[k] != s[m])) { same = 0; }
+            m = m + 1;
+            k = k + 1;
+        }
+        if (m != n) { same = 0; }
+        k = k + 1;
+        let is i64 as id with mut = 0;
+        while (t[k] != 59) { id = id * 10 + cast(i64, t[k]) - 48; k = k + 1; }
+        if (same == 1) { return uni_data(id); }
+        at = k + 1;
     }
-    if (uni_is(s, n, "Lu") == 1 || uni_is(s, n, "Uppercase_Letter") == 1 || uni_is(s, n, "Uppercase") == 1) { return "65-90,192-214,216-222,913-939,1024-1071"; }
-    if (uni_is(s, n, "Ll") == 1 || uni_is(s, n, "Lowercase_Letter") == 1 || uni_is(s, n, "Lowercase") == 1) { return "97-122,181,223-246,248-255,945-969,1072-1119"; }
-    if (uni_is(s, n, "N") == 1 || uni_is(s, n, "Number") == 1) { return "48-57,178-179,185,188-190,1632-1641,1776-1785,2406-2415,8304,8308-8313,8320-8329,8528-8578,9312-9371,65296-65305"; }
-    if (uni_is(s, n, "Nd") == 1 || uni_is(s, n, "Decimal_Number") == 1) { return "48-57,1632-1641,1776-1785,2406-2415,65296-65305"; }
-    if (uni_is(s, n, "P") == 1 || uni_is(s, n, "Punctuation") == 1) { return "33-35,37-42,44-47,58-59,63-64,91-93,95,123,125,161,167,171,182-183,187,191,8208-8231,8240-8259,12289-12291,12296-12305,65281-65283"; }
-    if (uni_is(s, n, "S") == 1 || uni_is(s, n, "Symbol") == 1) { return "36,43,60-62,94,96,124,126,162-166,168-169,172,174-177,180,184,215,247,8352-8384,8592-9215,9472-10175,127744-129535"; }
-    if (uni_is(s, n, "Z") == 1 || uni_is(s, n, "Separator") == 1 || uni_is(s, n, "Zs") == 1 || uni_is(s, n, "White_Space") == 1) { return "32,160,5760,8192-8202,8232-8233,8239,8287,12288"; }
-    if (uni_is(s, n, "Emoji") == 1 || uni_is(s, n, "Emoji_Presentation") == 1 || uni_is(s, n, "Extended_Pictographic") == 1) { return "8986-8987,9193-9203,9728-10175,127744-129535"; }
-    if (uni_is(s, n, "ASCII") == 1) { return "0-127"; }
-    if (uni_is(s, n, "Any") == 1) { return "0-1114111"; }
-    if (uni_is(s, n, "Script=Latin") == 1 || uni_is(s, n, "sc=Latin") == 1 || uni_is(s, n, "Script_Extensions=Latin") == 1) { return "65-90,97-122,170,186,192-214,216-246,248-696,7680-7935"; }
-    if (uni_is(s, n, "Script=Cyrillic") == 1 || uni_is(s, n, "sc=Cyrillic") == 1 || uni_is(s, n, "Script_Extensions=Cyrillic") == 1) { return "1024-1327"; }
-    if (uni_is(s, n, "Script=Greek") == 1 || uni_is(s, n, "sc=Greek") == 1 || uni_is(s, n, "Script_Extensions=Greek") == 1) { return "880-1023,7936-8190"; }
-    if (uni_is(s, n, "Script=Han") == 1 || uni_is(s, n, "sc=Han") == 1 || uni_is(s, n, "Script_Extensions=Han") == 1) { return "13312-19903,19968-40959,63744-64217,131072-173791"; }
-    if (uni_is(s, n, "Script=Hiragana") == 1 || uni_is(s, n, "sc=Hiragana") == 1) { return "12353-12438"; }
-    if (uni_is(s, n, "Script=Katakana") == 1 || uni_is(s, n, "sc=Katakana") == 1) { return "12449-12538,65382-65437"; }
-    if (uni_is(s, n, "Script=Hangul") == 1 || uni_is(s, n, "sc=Hangul") == 1) { return "4352-4607,12593-12686,44032-55203"; }
-    if (uni_is(s, n, "Script=Arabic") == 1 || uni_is(s, n, "sc=Arabic") == 1) { return "1536-1791"; }
-    if (uni_is(s, n, "Script=Hebrew") == 1 || uni_is(s, n, "sc=Hebrew") == 1) { return "1424-1535"; }
     return cast(*u8, 0);
 }
-fn uni_is(s as *u8, n as i64, name as *u8) as i64 {
+fn uni_named(s as *u8, n as i64, name as *u8) as i64 {
     let is i64 as i with mut = 0;
     while (i < n) {
         if (name[i] == 0 || name[i] != s[i]) { return 0; }
         i = i + 1;
     }
     return cast(i64, name[n] == 0);
+}
+fn uni_table(s as *u8, n as i64) as *u8 {
+    let is i64 as eq with mut = 0;
+    while (eq < n && s[eq] != 61) { eq = eq + 1; }
+    if (eq < n) {
+        let is *u8 as v = cast(*u8, cast(i64, s) + eq + 1);
+        let is i64 as vn = n - eq - 1;
+        if (uni_named(s, eq, "General_Category") == 1 || uni_named(s, eq, "gc") == 1) { return uni_find("g", v, vn); }
+        if (uni_named(s, eq, "Script") == 1 || uni_named(s, eq, "sc") == 1) { return uni_find("s", v, vn); }
+        if (uni_named(s, eq, "Script_Extensions") == 1 || uni_named(s, eq, "scx") == 1) { return uni_find("x", v, vn); }
+        return cast(*u8, 0);
+    }
+    let is *u8 as t = uni_find("g", s, n);
+    if (cast(i64, t) != 0) { return t; }
+    return uni_find("b", s, n);
+}
+// Case, in runs read from the same tables the first time anything needs them: start, end, step,
+// offset, in rising order.
+let is *i64 as case_up with mut = cast(*i64, 0);
+let is *i64 as case_lo with mut = cast(*i64, 0);
+let is *i64 as case_up_sp with mut = cast(*i64, 0);
+let is *i64 as case_lo_sp with mut = cast(*i64, 0);
+let is i64 as case_up_n with mut = 0;
+let is i64 as case_lo_n with mut = 0;
+let is i64 as case_up_sp_n with mut = 0;
+let is i64 as case_lo_sp_n with mut = 0;
+let is i64 as parsed_n with mut = 0;
+fn nums_of(t as *u8, each as i64) as *i64 {
+    // Numbers, a negative one too, separated by anything else; each record has this many.
+    let is i64 as count with mut = 1;
+    let is i64 as i with mut = 0;
+    while (t[i] != 0) { if (t[i] == 44) { count = count + 1; } i = i + 1; }
+    let is *i64 as out = cast(*i64, os_map(count * each * 8 + 8));
+    let is i64 as rec with mut = 0;
+    let is i64 as f with mut = 0;
+    i = 0;
+    while (t[i] != 0) {
+        let is i64 as neg with mut = 0;
+        if (t[i] == 45) { neg = 1; i = i + 1; }
+        let is i64 as v with mut = 0;
+        while (t[i] >= 48 && t[i] <= 57) { v = v * 10 + cast(i64, t[i]) - 48; i = i + 1; }
+        if (neg == 1) { v = 0 - v; }
+        if (f < each) { out[rec * each + f] = v; }
+        f = f + 1;
+        if (t[i] == 44) { rec = rec + 1; f = 0; i = i + 1; }
+        else if (t[i] != 0) { i = i + 1; }
+    }
+    parsed_n = rec + 1;
+    return out;
+}
+fn case_load() as void {
+    if (cast(i64, case_up) != 0) { return; }
+    case_lo = nums_of(uni_lower_runs(), 4); case_lo_n = parsed_n;
+    case_lo_sp = nums_of(uni_lower_special(), 4); case_lo_sp_n = parsed_n;
+    case_up_sp = nums_of(uni_upper_special(), 4); case_up_sp_n = parsed_n;
+    case_up = nums_of(uni_upper_runs(), 4); case_up_n = parsed_n;
+}
+fn case_simple(cp as i64, t as *i64, n as i64) as i64 {
+    let is i64 as lo with mut = 0;
+    let is i64 as hi with mut = n - 1;
+    while (lo <= hi) {
+        let is i64 as m = (lo + hi) / 2;
+        if (cp < t[m * 4]) { hi = m - 1; }
+        else if (cp > t[m * 4 + 1]) { lo = m + 1; }
+        else {
+            if ((cp - t[m * 4]) % t[m * 4 + 2] == 0) { return cp + t[m * 4 + 3]; }
+            return cp;
+        }
+    }
+    return cp;
+}
+// Every character a class has also matches in its other cases, under the i flag.
+fn cls_fold_runs(k as *RxCls, t as *i64, tn as i64) as void {
+    let is i64 as nr = k.nr;
+    let is i64 as i with mut = 0;
+    while (i < tn) {
+        let is i64 as a = t[i * 4];
+        let is i64 as b = t[i * 4 + 1];
+        let is i64 as j with mut = 0;
+        while (j < nr) {
+            let is i64 as from with mut = k.r[j * 2];
+            let is i64 as to with mut = k.r[j * 2 + 1];
+            if (from < a) { from = a; }
+            if (to > b) { to = b; }
+            while (from <= to) {
+                if ((from - a) % t[i * 4 + 2] == 0) {
+                    let is i64 as m = from + t[i * 4 + 3];
+                    if (m < 128) { cls_set(k, m); cls_set(k, m | 32); cls_set(k, m & 95); }
+                    else { cls_range(k, m, m); }
+                }
+                from = from + 1;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    // And what maps onto a character the class has: a final sigma's capital is the same capital.
+    i = 0;
+    while (i < tn) {
+        let is i64 as dl = t[i * 4 + 3];
+        let is i64 as a = t[i * 4] + dl;
+        let is i64 as b = t[i * 4 + 1] + dl;
+        let is i64 as j with mut = 0;
+        while (j < nr) {
+            let is i64 as from with mut = k.r[j * 2];
+            let is i64 as to with mut = k.r[j * 2 + 1];
+            if (from < a) { from = a; }
+            if (to > b) { to = b; }
+            while (from <= to) {
+                if ((from - a) % t[i * 4 + 2] == 0 && from - dl >= 128) { cls_range(k, from - dl, from - dl); }
+                from = from + 1;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+fn cls_fold(k as *RxCls) as void {
+    case_load();
+    cls_fold_runs(k, case_lo, case_lo_n);
+    cls_fold_runs(k, case_up, case_up_n);
+    cls_fold_runs(k, case_lo, case_lo_n);
+    cls_fold_runs(k, case_up, case_up_n);
+}
+fn uni_ranges_has(t as *u8, cp as i64) as i64 {
+    let is i64 as at with mut = 0;
+    while (t[at] != 0) {
+        let is i64 as a with mut = 0;
+        while (t[at] >= 48 && t[at] <= 57) { a = a * 10 + cast(i64, t[at]) - 48; at = at + 1; }
+        let is i64 as b with mut = a;
+        if (t[at] == 45) {
+            at = at + 1;
+            b = 0;
+            while (t[at] >= 48 && t[at] <= 57) { b = b * 10 + cast(i64, t[at]) - 48; at = at + 1; }
+        }
+        if (cp < a) { return 0; }
+        if (cp <= b) { return 1; }
+        if (t[at] == 44) { at = at + 1; }
+    }
+    return 0;
+}
+// A capital sigma at the end of a word is the final one.
+fn sigma_final(s as *Str, at as i64) as i64 {
+    let is *u8 as cased = uni_find("b", "Cased", 5);
+    let is *u8 as ign = uni_find("b", "CI", 2);
+    let is i64 as i with mut = at;
+    let is i64 as before with mut = 0;
+    while (i > 0 && before == 0) {
+        i = i - 1;
+        while (i > 0 && (cast(i64, s.bytes[i]) & 192) == 128) { i = i - 1; }
+        let is i64 as cp = cp_at(s.bytes, i, s.len);
+        if (uni_ranges_has(ign, cp) == 0) {
+            if (uni_ranges_has(cased, cp) == 0) { return 0; }
+            before = 1;
+        }
+    }
+    if (before == 0) { return 0; }
+    i = at + 2;
+    while (i < s.len) {
+        let is i64 as cp = cp_at(s.bytes, i, s.len);
+        if (uni_ranges_has(ign, cp) == 0) { return 1 - uni_ranges_has(cased, cp); }
+        i = i + cplen(cast(i64, s.bytes[i]));
+    }
+    return 1;
+}
+fn case_full(s as *Str, upper as i64) as i64 {
+    let is i64 as i with mut = 0;
+    while (i < s.len && s.bytes[i] < 128) { i = i + 1; }
+    if (i == s.len) {
+        if (upper == 1) { return map_case(s, 97, 122, -32); }
+        return map_case(s, 65, 90, 32);
+    }
+    case_load();
+    let is *i64 as t with mut = case_lo;
+    let is i64 as tn with mut = case_lo_n;
+    let is *i64 as sp with mut = case_lo_sp;
+    let is i64 as spn with mut = case_lo_sp_n;
+    if (upper == 1) { t = case_up; tn = case_up_n; sp = case_up_sp; spn = case_up_sp_n; }
+    let is *u8 as out = cast(*u8, alloc(s.len * 3 + 8));
+    let is i64 as w with mut = 0;
+    i = 0;
+    while (i < s.len) {
+        let is i64 as c = cast(i64, s.bytes[i]);
+        if (c < 128) {
+            let is i64 as x with mut = c;
+            if (upper == 1 && c >= 97 && c <= 122) { x = c - 32; }
+            if (upper == 0 && c >= 65 && c <= 90) { x = c + 32; }
+            out[w] = cast(u8, x);
+            w = w + 1;
+            i = i + 1;
+            continue;
+        }
+        let is i64 as cp = cp_at(s.bytes, i, s.len);
+        let is i64 as done with mut = 0;
+        if (upper == 0 && cp == 931 && sigma_final(s, i) == 1) { w = w + cp_put(cast(*u8, cast(i64, out) + w), 962); done = 1; }
+        let is i64 as q with mut = 0;
+        while (q < spn && done == 0) {
+            if (sp[q * 4] == cp) {
+                let is i64 as f with mut = 1;
+                while (f < 4 && sp[q * 4 + f] != 0) { w = w + cp_put(cast(*u8, cast(i64, out) + w), sp[q * 4 + f]); f = f + 1; }
+                done = 1;
+            }
+            q = q + 1;
+        }
+        if (done == 0) { w = w + cp_put(cast(*u8, cast(i64, out) + w), case_simple(cp, t, tn)); }
+        i = i + cplen(c);
+    }
+    return str_new(cast(i64, out), w);
 }
 // rxi is on the p: leaves it on the closing brace. Inverted, the class gets what lies between.
 fn cls_unicode(k as *RxCls, neg as i64) as void {
@@ -220,6 +436,12 @@ fn rx_escape_char() as i64 {
     return c;
 }
 fn rx_emit_cp(cp as i64) as void {
+    if (rxc.icase == 1 && cp >= 128) {
+        let is *RxCls as k = cls_new();
+        cls_range(k, cp, cp);
+        cls_fold(k);
+        if (k.nr > 1) { rx_emit(RX_CLASS, cast(i64, k), 0); return; }
+    }
     let is [4]u8 as b;
     let is i64 as n = cp_put(cast(*u8, &b), cp);
     let is i64 as i with mut = 0;
@@ -232,7 +454,7 @@ fn rx_class() as void {
         let is i64 as ch with mut = cast(i64, rxp[rxi]);
         if (ch == 92) {
             rxi = rxi + 1;
-            if (rxi >= rxn) { rx_err("bad escape in a character class"); return; }
+            if (rxi >= rxn) { rx_err("Unterminated character class"); return; }
             let is i64 as esc = cast(i64, rxp[rxi]);
             if (cls_escape(k, esc) == 1) { rxi = rxi + 1; continue; }
             if (esc == 98) { rxi = rxi + 1; ch = 8; }
@@ -256,6 +478,7 @@ fn rx_class() as void {
             if (cls_has(k, x0) == 1 || cls_has(k, x0 + 32) == 1) { cls_set(k, x0); cls_set(k, x0 + 32); }
             x0 = x0 + 1;
         }
+        cls_fold(k);
     }
     rx_emit(RX_CLASS, cast(i64, k), 0);
 }
@@ -358,7 +581,7 @@ fn rx_atom() as void {
     if (c == 36) { rx_emit(RX_EOL, 0, 0); return; }
     if (c == 91) { rx_class(); return; }
     if (c == 92) {
-        if (rxi >= rxn) { rx_err("trailing backslash"); return; }
+        if (rxi >= rxn) { rx_err("\\ at end of pattern"); return; }
         let is i64 as esc = cast(i64, rxp[rxi]);
         if (esc == 98) { rxi = rxi + 1; rx_emit(RX_WORDB, 0, 0); return; }
         if (esc == 66) { rxi = rxi + 1; rx_emit(RX_NWORDB, 0, 0); return; }
@@ -472,6 +695,148 @@ fn rx_alt() as void {
         rx_set(j0, rxc.n - j0 - 1, 0);
     }
 }
+// The syntax errors a pattern can have, before it is compiled: scripts try patterns to see what
+// the engine takes, so one that is wrong must say so.
+fn rx_quant_end(at as i64, lo as *i64, hi as *i64) as i64 {
+    // {n} {n,} {n,m}: where it ends, or -1 when the brace is only a brace.
+    let is i64 as j with mut = at + 1;
+    let is i64 as a with mut = 0;
+    let is i64 as seen with mut = 0;
+    while (j < rxn && rxp[j] >= 48 && rxp[j] <= 57) { if (a < 1000000000) { a = a * 10 + cast(i64, rxp[j]) - 48; } j = j + 1; seen = 1; }
+    if (seen == 0) { return -1; }
+    let is i64 as b with mut = a;
+    if (j < rxn && rxp[j] == 44) {
+        j = j + 1;
+        b = -1;
+        if (j < rxn && rxp[j] >= 48 && rxp[j] <= 57) {
+            b = 0;
+            while (j < rxn && rxp[j] >= 48 && rxp[j] <= 57) { if (b < 1000000000) { b = b * 10 + cast(i64, rxp[j]) - 48; } j = j + 1; }
+        }
+    }
+    if (j >= rxn || rxp[j] != 125) { return -1; }
+    *lo = a; *hi = b;
+    return j + 1;
+}
+fn rx_validate_class(at as i64) as i64 {
+    let is i64 as i with mut = at;
+    if (i < rxn && rxp[i] == 94) { i = i + 1; }
+    let is i64 as prev with mut = -1;
+    let is i64 as in_range with mut = 0;
+    while (i < rxn && rxp[i] != 93) {
+        let is i64 as c = cast(i64, rxp[i]);
+        let is i64 as v with mut = -1;
+        if (c == 92) {
+            if (i + 1 >= rxn) { rx_err("\\ at end of pattern"); }
+            i = i + 1 + cplen(cast(i64, rxp[i + 1]));
+        } else {
+            v = cp_at(rxp, i, rxn);
+            i = i + cplen(c);
+        }
+        if (in_range == 1) {
+            if (prev >= 0 && v >= 0 && v < prev) { rx_err("Range out of order in character class"); }
+            in_range = 0;
+            prev = -1;
+        } else if (c == 45 && prev >= 0 && i < rxn && rxp[i] != 93) {
+            in_range = 1;
+        } else {
+            prev = v;
+        }
+    }
+    if (i >= rxn) { rx_err("Unterminated character class"); }
+    return i + 1;
+}
+fn rx_validate() as void {
+    let is [256]i64 as stack;
+    let is i64 as depth with mut = 0;
+    // 0 nothing to repeat, 1 something, 2 something that must not be.
+    let is i64 as can with mut = 0;
+    let is i64 as i with mut = 0;
+    let is i64 as bar_at with mut = 0;
+    let is i64 as names with mut = UNDEF;
+    while (i < rxn) {
+        let is i64 as c = cast(i64, rxp[i]);
+        if (c == 92) {
+            if (i + 1 >= rxn) { rx_err("\\ at end of pattern"); }
+            let is i64 as e = cast(i64, rxp[i + 1]);
+            can = cast(i64, e != 98 && e != 66);
+            i = i + 1 + cplen(e);
+        } else if (c == 91) {
+            i = rx_validate_class(i + 1);
+            can = 1;
+        } else if (c == 40) {
+            let is i64 as kind with mut = 1;
+            i = i + 1;
+            if (i < rxn && rxp[i] == 63) {
+                i = i + 1;
+                if (i >= rxn) { rx_err("Invalid group"); }
+                let is i64 as k = cast(i64, rxp[i]);
+                if (k == 58 || k == 61 || k == 33) { i = i + 1; }
+                else if (k == 60) {
+                    i = i + 1;
+                    if (i < rxn && (rxp[i] == 61 || rxp[i] == 33)) { kind = 2; i = i + 1; }
+                    else {
+                        let is i64 as st = i;
+                        while (i < rxn && rxp[i] != 62) {
+                            let is i64 as nc = cast(i64, rxp[i]);
+                            let is i64 as good = cast(i64, nc == 36 || nc == 95 || nc >= 128 || nc == 92 || (nc >= 65 && nc <= 90) || (nc >= 97 && nc <= 122) || (i > st && nc >= 48 && nc <= 57));
+                            if (good == 0) { rx_err("Invalid capture group name"); }
+                            i = i + 1;
+                        }
+                        if (i >= rxn || i == st) { rx_err("Invalid capture group name"); }
+                        // The same name twice only in different alternatives.
+                        let is i64 as nm = str_new(cast(i64, rxp) + st, i - st);
+                        if (names == UNDEF) { names = arr_new(4); }
+                        let is *Arr as na = cast(*Arr, names);
+                        let is i64 as q with mut = 0;
+                        while (q < na.len) {
+                            if (rt_seq(na.data[q], nm) == 1 && na.data[q + 1] >= bar_at) { rx_err("Duplicate capture group name"); }
+                            q = q + 2;
+                        }
+                        arr_push(names, nm);
+                        arr_push(names, st);
+                        i = i + 1;
+                    }
+                }
+                else { rx_err("Invalid group"); }
+            }
+            if (depth >= 256) { rx_err("Regular expression too large"); }
+            stack[depth] = kind;
+            depth = depth + 1;
+            can = 0;
+        } else if (c == 41) {
+            if (depth == 0) { rx_err("Unmatched ')'"); }
+            depth = depth - 1;
+            can = 1;
+            if (stack[depth] == 2) { can = 2; }
+            i = i + 1;
+        } else if (c == 124) {
+            bar_at = i;
+            can = 0;
+            i = i + 1;
+        } else if (c == 94 || c == 36) {
+            can = 0;
+            i = i + 1;
+        } else if (c == 42 || c == 43 || c == 63 || c == 123) {
+            let is i64 as lo with mut = 0;
+            let is i64 as hi with mut = -1;
+            let is i64 as end with mut = i + 1;
+            if (c == 123) { end = rx_quant_end(i, &lo, &hi); }
+            if (end < 0) { can = 1; i = i + 1; }
+            else {
+                if (can == 0) { rx_err("Nothing to repeat"); }
+                if (can == 2) { rx_err("Invalid quantifier"); }
+                if (c == 123 && hi >= 0 && lo > hi) { rx_err("numbers out of order in {} quantifier"); }
+                i = end;
+                if (i < rxn && rxp[i] == 63) { i = i + 1; }
+                can = 0;
+            }
+        } else {
+            can = 1;
+            i = i + cplen(c);
+        }
+    }
+    if (depth > 0) { rx_err("Unterminated group"); }
+}
 fn rt_regex_new(src as i64, flags as i64) as i64 {
     let is *Rx as r = cast(*Rx, alloc(sizeof(Rx)));
     r.code = cast(*i64, 0); r.n = 0; r.cap = 0; r.ngroups = 0; r.nmarks = 0;
@@ -496,8 +861,9 @@ fn rt_regex_new(src as i64, flags as i64) as i64 {
     let is i64 as si = rxi;
     let is *Rx as sc = rxc;
     rxp = ss.bytes; rxn = ss.len; rxi = 0; rxc = r;
+    rx_validate();
     rx_alt();
-    if (rxi < rxn) { rx_err("unmatched ) in a regular expression"); }
+    if (rxi < rxn) { rx_err("Unmatched ')'"); }
     rx_emit(RX_MATCH, 0, 0);
     rxp = sp0; rxn = sn; rxi = si; rxc = sc;
     let is i64 as o = obj_with(P_REGEX, root_for(P_REGEX));
@@ -946,7 +1312,8 @@ fn n_search(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 
 }
 
 fn def_prop(ov as i64, name as *u8, v as i64) as void { obj_add_flags(cast(*Obj, ov), lit(name), v, P_NONENUM); }
-fn def_n(ov as i64, name as *u8, code as *u8) as void { def_prop(ov, name, fn_new(code, cast(*i64, 0))); }
+fn def_n(ov as i64, name as *u8, code as *u8) as void { rt_nm_once(code, name); def_prop(ov, name, fn_new(code, cast(*i64, 0))); }
+fn constructing(t as i64) as i64 { return cast(i64, is_ptr(t) == 1 && t == rt_nt_this && rt_nt_f == rt_callee); }
 fn def_get(ov as i64, name as *u8, code as *u8) as void {
     rt_def_accessor(ov, lit(name), fn_new(code, cast(*i64, 0)), UNDEF, 0);
 }
@@ -978,7 +1345,7 @@ fn rt_init() as void {
     P_REGEX = obj_new();
     P_GEN = obj_new();
     S_prototype = lit("prototype"); S_constructor = lit("constructor"); S_length = lit("length"); S_proto = lit("__proto__");
-    S_toString = lit("toString"); S_valueOf = lit("valueOf"); S_next = lit("next"); S_done = lit("done"); S_value = lit("value");
+    S_toString = lit("toString"); S_valueOf = lit("valueOf"); S_next = lit("next"); S_return = lit("return"); S_prim = lit("__prim"); S_lex = lit("__lex"); S_nlist = lit("__cn"); S_clist = lit("__ch"); S_done = lit("done"); S_value = lit("value");
     S_get = lit("get"); S_set = lit("set"); S_enumerable = lit("enumerable"); S_configurable = lit("configurable"); S_writable = lit("writable");
     S_lastIndex = lit("lastIndex"); S_index = lit("index"); S_input = lit("input"); S_groups = lit("groups"); S_name = lit("name"); S_message = lit("message");
     CO_RETURN = obj_new();
@@ -1023,6 +1390,8 @@ fn rt_init() as void {
     def_n(G_Object, "keys", fn_ptr(n_keys)); def_n(G_Object, "values", fn_ptr(n_values)); def_n(G_Object, "entries", fn_ptr(n_entries));
     def_n(G_Object, "getOwnPropertyNames", fn_ptr(n_names)); def_n(G_Object, "getOwnPropertySymbols", fn_ptr(n_own_symbols));
     def_n(G_Object, "assign", fn_ptr(n_assign)); def_n(G_Object, "create", fn_ptr(n_create));
+    P_ARGS = obj_new();
+    def_n(G_Object, "__argsProto", fn_ptr(n_args_proto));
     def_n(G_Object, "getPrototypeOf", fn_ptr(n_get_proto)); def_n(G_Object, "setPrototypeOf", fn_ptr(n_set_proto));
     def_n(G_Object, "defineProperty", fn_ptr(n_define_property)); def_n(G_Object, "defineProperties", fn_ptr(n_define_properties));
     def_n(G_Object, "getOwnPropertyDescriptor", fn_ptr(n_get_own_desc)); def_n(G_Object, "freeze", fn_ptr(n_freeze));
@@ -1088,6 +1457,7 @@ fn rt_init() as void {
     def_n(g, "__construct", fn_ptr(n_construct));
     def_n(g, "__utf8Bytes", fn_ptr(n_utf8_bytes));
     def_n(g, "__utf8Text", fn_ptr(n_utf8_text));
+    def_n(g, "__classTag", fn_ptr(n_class_tag));
     rt_x = cast(*i64, &rt_x0);
     P_ABUF = obj_new();
     let is i64 as c_ab = fn_with_proto(fn_ptr(n_abuf), P_ABUF);

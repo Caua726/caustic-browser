@@ -58,3 +58,44 @@ t('frozen arrow', function(){ var f = () => 1; Object.freeze(f); f.x = 1; return
 t('frozen desc', function(){ var f = () => 1; f.x = 1; return Object.getOwnPropertyDescriptor(f, 'x').writable; });
 class Empty {}
 p('class call', (function(){ try { Empty(); return 'no'; } catch (e) { return e.name; } })());
+var UC = function (s) { return s.toUpperCase(); }, LC = function (s) { return s.toLowerCase(); };
+p('case1', UC('straße'), LC('İ').length, UC('ﬁ'), UC('ŉ'), LC('Σ'), LC('AΣ'), LC('AΣ B'), UC('և'), UC('ǰ').length);
+p('case2', UC('привет'), LC('ПРИВЕТ'), UC('γειά'), LC('ΓΕΙΆ ΣΑΣ'), UC('ı'), UC('ſ'), LC('K'), UC('µ'), LC('ẞ'));
+p('case3', LC('𐐀').codePointAt(0), UC('𐐨').codePointAt(0), LC('ǅ'), UC('ǅ'), UC('ÿ'), LC('Ÿ'), UC('ÀÉÎÕÜ'), LC('ÀÉÎÕÜ'));
+p('case4', 'x'.toLocaleUpperCase(), 'Ç'.toLocaleLowerCase());
+p('rx1', /привет/i.test('ПРИВЕТ'), /[а-я]+/i.exec('ПРИвет')[0], /Σ/i.test('ς'), /ς/i.test('σ'), /é/i.test('É'), /[é]/i.test('É'), /é/i.test('É'));
+p('rx2', /\p{Lu}/u.test('Ж'), /\p{Lu}/u.test('ж'), /\p{Ll}/u.test('ж'), /\P{L}/u.test('ж'), /\p{Script=Cyrillic}/u.test('ж'), /\p{sc=Grek}/u.test('α'), /\p{scx=Hira}/u.test('ー'));
+p('rx3', /\p{Emoji}/u.test('😀'), /\p{Extended_Pictographic}/u.test('😀'), /\p{ID_Start}/u.test('a'), /\p{Nd}/u.test('٣'), /\p{Sc}/u.test('€'), /\p{Zs}/u.test('　'), /\p{White_Space}/u.test(' '), /\p{ASCII}/u.test('é'), /\p{Any}/u.test('é'));
+p('rx4', /\p{General_Category=Uppercase_Letter}/u.test('Q'), /\p{Lowercase}/u.test('q'), /\p{Alpha}/u.test('1'));
+t('rx5', function(){ return new RegExp('\\p{Nope}', 'u'); });
+t('rx6', function(){ return new RegExp('\\p{Script=Nope}', 'u'); });
+p('rx7', 'Olá Мир 世界 ١٢'.match(/\p{L}+/gu).join('|'), 'Olá Мир 世界 ١٢'.match(/\p{N}+/gu).join('|'), 'Ab'.replace(/\p{Lu}/gu, function (m) { return LC(m); }));
+['(', '[', '*', 'a**', ')', '\\', '(?<n>a)(?<n>b)', 'a{2,1}', '(?<', '[b-a]', '(?', 'a{1', '\\1', '+', '?', '{1}', '(?<=a)+'].forEach(function (src) { t('rx syntax ' + src, function () { return String(new RegExp(src)); }); });
+p('sur', '😀'.codePointAt(0), '😀' === '😀', '\ud83d' + '\ude00' === '😀', '\u{1F600}' === '😀', `😀` === '😀', /😀/u.test('😀'), JSON.parse('"\\ud83d\\ude00"') === '😀', '😀'.length, 'a\ud83d'.length, '\ude00\ud83d'.codePointAt(0));
+function mkit(log){ var i=0; return { [Symbol.iterator](){ return this; }, next(){ log.push('n'); return {value:i++,done:i>3}; }, return(v){ log.push('r'); return {}; } }; }
+(function(){ var log=[]; for (var x of mkit(log)) { break; } p('close break', log.join()); })();
+(function(){ var log=[]; (function(){ for (var x of mkit(log)) { return 1; } })(); p('close return', log.join()); })();
+(function(){ var log=[]; try { for (var x of mkit(log)) { throw 1; } } catch (e) { log.push('c'+e); } p('close throw', log.join()); })();
+(function(){ var log=[]; for (var x of mkit(log)) {} p('close end', log.join()); })();
+(function(){ var log=[]; a: for (var y of [1,2]) { for (var x of mkit(log)) { continue a; } } p('close label', log.join()); })();
+(function(){ var log=[]; for (var x of mkit(log)) { continue; } p('close continue', log.join()); })();
+(function(){ var log=[]; for (var y of mkit(log)) { for (var x of mkit(log)) { break; } break; } p('close nested', log.join()); })();
+(function(){ var log=[]; function* g(){ try { yield 1; yield 2; } finally { log.push('fin'); } } for (var x of g()) { break; } p('gen finally', log.join()); })();
+(function(){ var log=[]; function* g(){ try { for (var x of mkit(log)) { yield x; } } finally { log.push('f'); } } var i=g(); i.next(); i.return(); p('gen inner', log.join()); })();
+(function(){ var log=[]; function f(){ for (var x of mkit(log)) { throw 2; } } try { try { f(); } finally { log.push('F'); } } catch (e) { log.push(e); } p('close through', log.join()); })();
+(function(){ var log=[]; var [a]=mkit(log); p('destr close', log.join()); var [b,c,d,e]=mkit(log); p('destr end', log.join()); })();
+(async function(){ var log=[]; async function* g(){ try { yield 1; yield 2; } finally { log.push('afin'); } } for await (var x of g()) { break; } log.push('after'); p('await close', log.join()); })();
+p('wrap1', typeof new String('a'), typeof Object('a'), new String('ab').length, new String('ab')[1], new String('a') + 'b', new Number(4) + 1, new Number(4).toFixed(1), new Boolean(false) ? 'truthy' : 'falsy', new Boolean(false).valueOf(), new Boolean(true).toString(), new Number(255).toString(16));
+p('wrap2', Object.prototype.toString.call(new String('')), Object.prototype.toString.call(new Number(0)), Object.prototype.toString.call(new Boolean(0)), Object.prototype.toString.call(Object(1)), Object(true) instanceof Boolean, Object('s') instanceof String, new String('x') == 'x', new String('x') === 'x', new Number(1) == 1, typeof Object(Symbol('s')), typeof Object(1n), Object(1n) + 1n);
+p('wrap3', JSON.stringify([new String('s'), new Number(2), new Boolean(true)]), JSON.stringify({a:new String('q')}), Object.keys(new String('hi')).join(), Object.getOwnPropertyNames(new String('h')).join(), 'length' in new String(''), new String('abc').slice(1), new String('abc').toUpperCase(), [new String('a')].join(), String(new String('z')), Number(new Number(3)), Object(1).valueOf() === 1);
+p('wrap4', (function(){ class S extends String { x(){ return this.length; } } return new S('abc').x() + new S('abc').toUpperCase(); })(), (function(){ class N extends Number {} return new N(4) + 1; })());
+p('wrap5', String(new Number(2)), `${new String('t')}`, Boolean(new Boolean(false)), new Number('12').valueOf(), new Number().valueOf(), new String().length, Object.getOwnPropertyDescriptor(new String('a'), '0').writable, Object.getOwnPropertyDescriptor(new String('a'), 'length').enumerable);
+p('tags', [undefined, null, 1, 's', true, [], {}, function(){}, /x/, new Date(0), new Error('x'), new TypeError('x'), new Map, new Set, new WeakMap, new WeakSet, Promise.resolve(), Symbol('a'), 1n, new ArrayBuffer(1), new Uint8Array(1), new DataView(new ArrayBuffer(1)), JSON, Math, Reflect, (function(){ return arguments; })(), (function*(){})(), new Proxy({}, {}), new Proxy([], {}), globalThis.Intl, Atomics].map(function (v) { return Object.prototype.toString.call(v); }).join());
+p('names', Promise.prototype.then.name, [].map.name, Array.from.name, Map.prototype.get.name, parseInt.name, JSON.stringify.name, Object.keys.name, Symbol.for.name, Math.max.name);
+
+(function(){
+  var r=(function(){return [Array.isArray(arguments),Object.prototype.toString.call(arguments),typeof arguments.slice,[].slice.call(arguments).length,[...arguments].join(),Array.from(arguments).length,Object.getPrototypeOf(arguments)===Object.prototype,JSON.stringify(arguments),[].concat(arguments).length,arguments.length,Math.max.apply(null,arguments),Object.keys(arguments).join()].join("|")})(1,2,3);
+  console.log("arguments",r);
+  var o={};(function(){for(var x of arguments)o[x]=1;for(var k in arguments)o["k"+k]=1})("a","b");console.log(Object.keys(o).join());
+  (function(a){arguments[0]=9;console.log("mapped",arguments[0],arguments.length);arguments.length=0;console.log(arguments.length)})(1);
+})();

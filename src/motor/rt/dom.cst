@@ -43,6 +43,7 @@ let is i64 as H_CONTENT with imut = 41;
 let is i64 as H_MATCHES with imut = 42;
 let is i64 as H_MEDIA with imut = 43;
 let is i64 as H_INJECT with imut = 44;
+let is i64 as H_TREE_GEN with imut = 45;
 let is i64 as H_COMPUTED with imut = 24;
 fn hc(i as i64) as *u8 { return cast(*u8, host_t[i]); }
 
@@ -244,15 +245,52 @@ fn n_as_list(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64
     if (b == TRUEV) { return list_of(a, P_COLLECTION); }
     return list_of(a, P_NODELIST);
 }
-fn node_list(node as i64, elements as i64) as i64 {
+fn node_list_now(node as i64, elements as i64) as i64 {
     let is i64 as r = arr_new(8);
     let is i64 as c with mut = call(hc(H_LINK), node, 0);
     while (c != 0) {
         if (elements == 0 || call(hc(H_KIND), c) == 1) { arr_push(r, wrap(c)); }
         c = call(hc(H_LINK), c, 2);
     }
-    if (elements == 1) { return list_of(r, P_COLLECTION); }
-    return list_of(r, P_NODELIST);
+    return r;
+}
+// A list that stays true: looked at again only when the tree has changed since it last was.
+fn live_list(root as i64, mode as i64, sel as i64) as i64 {
+    let is i64 as r = arr_new(8);
+    let is *Arr as a = cast(*Arr, r);
+    let is i64 as pr with mut = P_COLLECTION;
+    if (mode == 0) { pr = P_NODELIST; }
+    a.proto = pr;
+    a.shape = root_for(pr);
+    a.kind = K_LIVE;
+    let is *i64 as st = cast(*i64, alloc(32));
+    st[0] = root; st[1] = mode; st[2] = sel; st[3] = -1;
+    a.env = st;
+    return r;
+}
+fn live_fill_now(v as i64) as void {
+    let is *Arr as a = cast(*Arr, v);
+    let is *i64 as st = a.env;
+    let is i64 as g = call(hc(H_TREE_GEN));
+    if (st[3] == g) { return; }
+    st[3] = g;
+    let is i64 as fresh with mut = 0;
+    if (st[1] <= 1) { fresh = node_list_now(node_of(st[0]), st[1]); }
+    else { fresh = n_query_all(cast(*i64, 0), st[0], st[2], UNDEF, UNDEF, UNDEF); }
+    let is *Arr as f = cast(*Arr, fresh);
+    a.data = f.data; a.len = f.len; a.acap = f.acap;
+}
+// One list for each node: el.childNodes === el.childNodes.
+fn node_list(node as i64, elements as i64) as i64 {
+    let is i64 as w = wrap(node);
+    let is i64 as key with mut = S_nlist;
+    if (elements == 1) { key = S_clist; }
+    let is *Obj as o = cast(*Obj, w);
+    let is i64 as at = shape_find(o.shape, key);
+    if (at >= 0) { return o.slots[at]; }
+    let is i64 as r = live_list(w, elements, UNDEF);
+    obj_add_flags(o, key, r, P_NONENUM);
+    return r;
 }
 fn kin(node as i64, which as i64, elements as i64) as i64 {
     let is i64 as c with mut = call(hc(H_LINK), node, which);
@@ -309,7 +347,7 @@ fn n_random_u32(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as 
 fn n_run_slot(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     // __runScriptSlot(number): one of this page's big scripts, compiled by itself, now.
     let is i64 as r = call(hc(H_FRAME), 7, int_of(a));
-    if (r == 0) { return UNDEF; }
+    if (r == 0) { return FALSEV; }
     let is *i64 as ans = cast(*i64, r);
     eval_text(cast(*Str, str_new(ans[0], ans[1])));
     return UNDEF;
@@ -786,7 +824,7 @@ fn n_matches(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64
     if (r < 0) { return not_selector(s); }
     return box_b(cast(i32, r == 1));
 }
-fn n_by_tag(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { return list_of(n_query_all(e, t, map_case(str_of(a), 65, 90, 32), UNDEF, UNDEF, UNDEF), P_COLLECTION); }
+fn n_by_tag(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { return live_list(t, 2, map_case(str_of(a), 65, 90, 32)); }
 // Several names are all required: .a.b, one after the other.
 fn n_by_class(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     let is *Str as s = str_of(a);
@@ -799,7 +837,7 @@ fn n_by_class(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i6
         if (i > st) { sel = str_concat(str_concat(sel, lit(".")), sub_str(s, st, i)); }
     }
     if (cast(*Str, sel).len == 0) { return list_of(arr_new(1), P_COLLECTION); }
-    return list_of(n_query_all(e, t, sel, UNDEF, UNDEF, UNDEF), P_COLLECTION);
+    return live_list(t, 2, sel);
 }
 fn n_create_el(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     let is *Str as s = str_of(a);
@@ -1382,6 +1420,11 @@ fn dom_init() as void {
         def_n(g, "__frame", fn_ptr(n_frame));
         def_n(g, "__curScript", fn_ptr(n_cur_script));
         def_n(g, "__runScriptSlot", fn_ptr(n_run_slot));
+        def_n(g, "__curSet", fn_ptr(n_cur_set));
+        def_n(g, "__storeGen", fn_ptr(n_store_gen));
+        def_n(g, "__storeGet", fn_ptr(n_store_get));
+        def_n(g, "__storeSet", fn_ptr(n_store_set));
+        def_n(g, "__reportUncaught", fn_ptr(n_report_uncaught));
         def_n(g, "__attrs", fn_ptr(n_attrs));
         def_n(g, "__formSubmit", fn_ptr(n_form_submit));
         def_n(g, "__randomU32", fn_ptr(n_random_u32));
@@ -1488,6 +1531,39 @@ fn js_dispatch(node as i64, tp as i64, tn as i64, info as *i64) as i64 {
 // A fetch came back: status 0 when it could not be had.
 // A script added by a script: the text run as a script of this page, then load or error on it.
 let is i64 as cur_script with mut = 0;
+// __storeGen(name): a number that changes with it, -1 when this page's origin keeps nothing.
+fn n_store_gen(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    let is *Str as s = str_of(a);
+    let is [4]i64 as q;
+    q[0] = cast(i64, s.bytes); q[1] = s.len; q[2] = 0; q[3] = 0;
+    return box_i(call(hc(H_FRAME), 20, cast(i64, &q)));
+}
+fn n_store_get(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    let is *Str as s = str_of(a);
+    let is [4]i64 as q;
+    q[0] = cast(i64, s.bytes); q[1] = s.len; q[2] = 0; q[3] = 0;
+    if (call(hc(H_FRAME), 21, cast(i64, &q)) < 0 || q[2] == 0) { return NULLV; }
+    return str_new(q[2], q[3]);
+}
+fn n_store_set(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    let is *Str as s = str_of(a);
+    let is [4]i64 as q;
+    q[0] = cast(i64, s.bytes); q[1] = s.len; q[2] = 0; q[3] = 0;
+    if (b != NULLV) {
+        let is *Str as v = str_of(b);
+        q[2] = cast(i64, v.bytes); q[3] = v.len;
+    }
+    call(hc(H_FRAME), 22, cast(i64, &q));
+    return UNDEF;
+}
+fn n_cur_set(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    cur_script = call(hc(H_FRAME), 16, int_of(a));
+    return UNDEF;
+}
+fn n_report_uncaught(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    report_uncaught(a);
+    return UNDEF;
+}
 fn n_cur_script(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { return wrap(cur_script); }
 fn js_run_script(data as i64, n as i64, node as i64, ok as i64) as i64 {
     let is i64 as anchor = 0;

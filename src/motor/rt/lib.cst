@@ -320,6 +320,8 @@ fn n_array(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
 // from what the language promises.
 fn str_this(t as i64) as *Str {
     if (is_ptr(t) == 1 && kind_of(t) == K_STR) { return cast(*Str, t); }
+    let is i64 as held = prim_of(t);
+    if (held != 0 && is_ptr(held) == 1 && kind_of(held) == K_STR) { return cast(*Str, held); }
     if (t == UNDEF || t == NULLV) { rt_error("TypeError", "string method on undefined or null"); }
     return str_of(t);
 }
@@ -464,8 +466,8 @@ fn map_case(s as *Str, lo as i64, hi as i64, delta as i64) as i64 {
     }
     return r;
 }
-fn n_lower(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { return map_case(str_this(t), 65, 90, 32); }
-fn n_upper(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { return map_case(str_this(t), 97, 122, -32); }
+fn n_lower(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { return case_full(str_this(t), 0); }
+fn n_upper(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { return case_full(str_this(t), 1); }
 fn trim_ws(s as *Str, l as i64, r as i64) as i64 {
     let is i64 as i with mut = 0;
     let is i64 as j with mut = s.len;
@@ -495,6 +497,10 @@ fn n_str_concat(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as 
 }
 fn n_str_value(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { return cast(i64, str_this(t)); }
 fn n_string(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    if (constructing(t) == 1) {
+        if (rt_argc == 0) { return wrap_prim(t, lit("")); }
+        return wrap_prim(t, to_str(a));
+    }
     if (rt_argc == 0) { return lit(""); }
     if (is_ptr(a) == 1 && kind_of(a) == K_SYM) { return str_concat(str_concat(lit("Symbol("), to_str(cast(*Sym, a).desc)), lit(")")); }
     return to_str(a);
@@ -502,12 +508,19 @@ fn n_string(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 
 
 // Numbers.
 fn n_number(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
-    if (rt_argc == 0) { return box_i(0); }
-    let is i64 as p = to_prim(a, 0);
-    if (is_big(p) == 1) { return box_num(bn_to_f64(cast(*BigV, p))); }
-    return box_num(to_num_f(p));
+    let is i64 as newed = constructing(t);
+    let is i64 as v with mut = box_i(0);
+    if (rt_argc != 0) {
+        let is i64 as p = to_prim(a, 0);
+        if (is_big(p) == 1) { v = box_num(bn_to_f64(cast(*BigV, p))); } else { v = box_num(to_num_f(p)); }
+    }
+    if (newed == 1) { return wrap_prim(t, v); }
+    return v;
 }
-fn n_boolean(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { return box_b(rt_truthy(a)); }
+fn n_boolean(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    if (constructing(t) == 1) { return wrap_prim(t, box_b(rt_truthy(a))); }
+    return box_b(rt_truthy(a));
+}
 fn n_is_nan(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { let is f64 as x = to_num_f(a); return box_b(cast(i32, x != x)); }
 fn finite_f(x as f64) as i32 { if (x == x && x <= 1.7976931348623157e308 && x >= -1.7976931348623157e308) { return 1; } return 0; }
 fn n_is_finite(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { return box_b(finite_f(to_num_f(a))); }
@@ -546,7 +559,10 @@ fn n_parse_int(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i
     if (seen == 0) { return box_d(math.nan()); }
     return box_num(sign * r);
 }
-fn n_num_tostring(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+fn n_num_tostring(e as *i64, t0 as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    let is i64 as held = prim_of(t0);
+    let is i64 as t with mut = t0;
+    if (held != 0) { t = held; }
     let is i64 as radix with mut = 10;
     if (a != UNDEF) { radix = to_i32(a); }
     if (radix == 10) { return to_str(t); }
@@ -607,8 +623,16 @@ fn n_to_fixed(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i6
     out = str_concat(out, lit("."));
     return str_concat(out, sub_str(dd, intl, dd.len));
 }
-fn n_value_self(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { return t; }
-fn n_bool_tostring(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { return to_str(t); }
+fn n_value_self(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    let is i64 as held = prim_of(t);
+    if (held != 0) { return held; }
+    return t;
+}
+fn n_bool_tostring(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    let is i64 as held = prim_of(t);
+    if (held != 0) { return to_str(held); }
+    return to_str(t);
+}
 
 // Symbols.
 let is i64 as sym_reg with mut = 10;
@@ -638,7 +662,14 @@ fn n_symbol_desc(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as
 // Object.
 fn n_object(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     if (is_obj(a) == 1) { return a; }
-    return obj_new();
+    if (a == UNDEF || a == NULLV) { return obj_new(); }
+    if (is_ptr(a) == 1 && kind_of(a) == K_SYM) {
+        return wrap_prim(obj_with(P_SYMBOL, root_for(P_SYMBOL)), a);
+    }
+    if (is_big(a) == 1) { return wrap_prim(obj_with(P_BIGINT, root_for(P_BIGINT)), a); }
+    if (is_ptr(a) == 1 && kind_of(a) == K_STR) { return wrap_prim(obj_with(P_STRING, root_for(P_STRING)), a); }
+    if (is_num(a) == 1) { return wrap_prim(obj_with(P_NUMBER, root_for(P_NUMBER)), a); }
+    return wrap_prim(obj_with(P_BOOLEAN, root_for(P_BOOLEAN)), a);
 }
 fn n_keys(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     if (a == UNDEF || a == NULLV) { return rt_error("TypeError", "Cannot convert undefined or null to object"); }
@@ -697,11 +728,13 @@ fn n_create(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 
     if (b != UNDEF) { define_props(o, b); }
     return o;
 }
+fn n_args_proto(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { return P_ARGS; }
 fn n_get_proto(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     if (is_ptr(a) == 1) {
         if (kind_of(a) == K_STR) { return P_STRING; }
         if (kind_of(a) == K_SYM) { return P_SYMBOL; }
         if (kind_of(a) == K_BIG) { return P_BIGINT; }
+        if (cast(*Obj, a).proto == P_ARGS) { return cast(*Obj, P_ARGS).proto; }
         return cast(*Obj, a).proto;
     }
     if ((a & NUM_TAG) != 0) { return P_NUMBER; }
@@ -816,16 +849,45 @@ fn n_is_proto_of(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as
     while (is_ptr(w) == 1) { if (w == t) { return TRUEV; } w = cast(*Obj, w).proto; }
     return FALSEV;
 }
+// Date and Error say what they are with no tag on them to see.
+let is [8]i64 as class_protos with mut;
+let is [8]i64 as class_names with mut;
+let is i64 as class_n with mut = 0;
+fn n_class_tag(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    if (class_n < 8) { class_protos[class_n] = a; class_names[class_n] = b; class_n = class_n + 1; }
+    return UNDEF;
+}
 fn n_obj_tostring(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     if (t == UNDEF) { return lit("[object Undefined]"); }
     if (t == NULLV) { return lit("[object Null]"); }
     if (is_obj(t) == 1) {
         let is i64 as tag = get_slow(t, SYM_toStringTag, NOIC());
         if (is_ptr(tag) == 1 && kind_of(tag) == K_STR) { return str_concat(str_concat(lit("[object "), tag), lit("]")); }
+        let is i64 as w with mut = cast(*Obj, t).proto;
+        while (is_ptr(w) == 1 && class_n > 0) {
+            let is i64 as q with mut = 0;
+            while (q < class_n) {
+                if (class_protos[q] == w) { return str_concat(str_concat(lit("[object "), class_names[q]), lit("]")); }
+                q = q + 1;
+            }
+            w = cast(*Obj, w).proto;
+        }
+        let is i64 as held = prim_of(t);
+        if (held != 0) {
+            if (is_ptr(held) == 1 && kind_of(held) == K_STR) { return lit("[object String]"); }
+            if (is_num(held) == 1) { return lit("[object Number]"); }
+            if (held == TRUEV || held == FALSEV) { return lit("[object Boolean]"); }
+        }
         let is i64 as k = kind_of(t);
+        if (k == K_ARR && cast(*Arr, t).proto == P_ARGS) { return lit("[object Arguments]"); }
+        if (k == K_PROXY && n_is_array(e, t, t, b, c, d) == TRUEV) { return lit("[object Array]"); }
         if (k == K_ARR) { return lit("[object Array]"); }
         if (k == K_FN) { return lit("[object Function]"); }
         if (k == K_REGEX) { return lit("[object RegExp]"); }
+    }
+    if (is_ptr(t) == 1 && (kind_of(t) == K_SYM || is_big(t) == 1)) {
+        let is i64 as ptag = get_slow(t, SYM_toStringTag, NOIC());
+        if (is_ptr(ptag) == 1 && kind_of(ptag) == K_STR) { return str_concat(str_concat(lit("[object "), ptag), lit("]")); }
     }
     if (is_ptr(t) == 1 && kind_of(t) == K_STR) { return lit("[object String]"); }
     if (is_num(t) == 1) { return lit("[object Number]"); }
@@ -883,6 +945,30 @@ let is i64 as nm_tab with mut = 0;
 let is i64 as NM_SZ with imut = 262144;
 let is i64 as NM_E with imut = 48;
 let is i64 as nm_n with mut = 0;
+// A native function's name, for the first name its code has, in a table of their own: there are
+// a few hundred of them and every page has them, asked for or not.
+let is i64 as NAT_SZ with imut = 4096;
+let is [4096]i64 as nat_code with mut;
+let is [4096]*u8 as nat_name with mut;
+fn rt_nm_once(code as *u8, name as *u8) as void {
+    let is i64 as k = cast(i64, code);
+    let is i64 as i with mut = ((k >> 4) * 2654435761) & (NAT_SZ - 1);
+    while (nat_code[i] != 0) {
+        if (nat_code[i] == k) { return; }
+        i = (i + 1) & (NAT_SZ - 1);
+    }
+    nat_code[i] = k;
+    nat_name[i] = name;
+}
+fn nat_find(t as i64) as i64 {
+    let is i64 as k = cast(i64, cast(*Obj, t).code);
+    let is i64 as i with mut = ((k >> 4) * 2654435761) & (NAT_SZ - 1);
+    while (nat_code[i] != 0) {
+        if (nat_code[i] == k) { return lit(nat_name[i]); }
+        i = (i + 1) & (NAT_SZ - 1);
+    }
+    return 0;
+}
 fn rt_nm(code as *u8, name as i64, plen as i64) as void {
     rt_nm_src(code, name, plen, cast(*u8, 0), 0, 0);
 }
@@ -925,7 +1011,13 @@ fn n_fn_name(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64
         return str_concat(lit("bound "), n_fn_name(e, cast(*Obj, t).env[0], UNDEF, UNDEF, UNDEF, UNDEF));
     }
     let is i64 as r = nm_find(t);
-    if (r == 0 || *cast(*i64, r + 8) == 0) { return lit(""); }
+    if (r == 0 || *cast(*i64, r + 8) == 0) {
+        if (is_ptr(t) == 1 && kind_of(t) == K_FN) {
+            let is i64 as native = nat_find(t);
+            if (native != 0) { return native; }
+        }
+        return lit("");
+    }
     return *cast(*i64, r + 8);
 }
 fn n_fn_length(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
@@ -949,7 +1041,12 @@ fn n_fn_tostring(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as
         let is *i64 as ce = cast(*Obj, t).env;
         return str_new(ce[2] + ce[3], ce[4] - ce[3]);
     }
-    let is i64 as nm = n_fn_name(e, t, UNDEF, UNDEF, UNDEF, UNDEF);
+    // The name it was given, for what the prelude writes: those read as native too.
+    let is *Obj as fo = cast(*Obj, t);
+    let is i64 as na = shape_find(fo.shape, S_name);
+    let is i64 as nm with mut = 0;
+    if (na >= 0 && is_ptr(fo.slots[na]) == 1 && kind_of(fo.slots[na]) == K_STR) { nm = fo.slots[na]; }
+    else { nm = n_fn_name(e, t, UNDEF, UNDEF, UNDEF, UNDEF); }
     return str_concat(str_concat(lit("function "), nm), lit("() { [native code] }"));
 }
 fn n_construct(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { return rt_construct(a, b, c); }
@@ -974,6 +1071,13 @@ fn rt_anext(it as i64) as i64 {
     let is i64 as r = rt_yield(rt_fcall(nx, it, 0, UNDEF, UNDEF, UNDEF, UNDEF));
     if (rt_truthy(get_slow(r, S_done, NOIC())) == 1) { return 0; }
     return rt_yield(get_slow(r, S_value, NOIC()));
+}
+// Leaving a for await before the end.
+fn rt_aclose(it as i64) as void {
+    let is i64 as f = get_slow(it, S_return, NOIC());
+    if (f == UNDEF || f == NULLV) { return; }
+    let is i64 as r = rt_yield(rt_fcall(f, it, 0, UNDEF, UNDEF, UNDEF, UNDEF));
+    if (is_obj(r) == 0) { rt_error("TypeError", "iterator.return() did not return an object"); }
 }
 fn rt_agen_wrap(v as i64) as i64 {
     return rt_fcall(rt_global_or_undef(lit("__agy")), UNDEF, 1, v, UNDEF, UNDEF, UNDEF);

@@ -130,6 +130,16 @@ fn read_escape(b as *u8, n0 as i64) as i64 {
             let is i64 as i with mut = 0;
             while (i < 4) { u = u * 16 + hexv(at(pos + i)); i = i + 1; }
             pos = pos + 4;
+            // Two halves written as two escapes are one character.
+            if (u >= 55296 && u < 56320 && at(pos) == 92 && at(pos + 1) == 117 && at(pos + 2) != 123) {
+                let is i64 as lo with mut = 0;
+                i = 0;
+                while (i < 4) { lo = lo * 16 + hexv(at(pos + 2 + i)); i = i + 1; }
+                if (lo >= 56320 && lo < 57344) {
+                    u = 65536 + ((u - 55296) << 10) + (lo - 56320);
+                    pos = pos + 6;
+                }
+            }
         }
         return put_utf8(b, n, u);
     }
@@ -1987,7 +1997,7 @@ fn with_value(name as *u8, th as *u8, soft as i64) as *u8 {
         e2("% = %;\n", r, var_ref(v));
         if (v.need_tdz == 1) { e2("if (% == TDZV) { rt_tdz(%); }\n", r, strv(v.name)); }
     }
-    else if (soft == 1) { e2("% = rt_global_or_undef(%);\n", r, strv(name)); }
+    else if (soft == 1) { e2("% = rt_global_soft(%);\n", r, strv(name)); }
     else { e2("% = rt_global(%);\n", r, strv(name)); }
     while (opened > 0) { e0("}\n"); opened = opened - 1; }
     return r;
@@ -2022,6 +2032,16 @@ fn name_set(name as *u8, x as *u8) as void {
     if (cast(i64, v) != 0) { e2("% = %;\n", var_ref(v), x); }
     else { e2("rt_global_set(%, %);\n", strv(name), x); }
 }
+// A declaration gives its variable its first value: at a script's top level that lives among the
+// global names, where even a const has to take it once.
+fn lex_init(name as *u8, x as *u8) as void {
+    let is *Var as v = lookup(g_scope, name);
+    if (cast(i64, v) == 0 && cast(i64, last_prop) != 0 && last_prop.lex == 1) {
+        e2("rt_lex_init(%, %);\n", strv(name), x);
+        return;
+    }
+    name_set(name, x);
+}
 // A pattern takes a value apart, in a declaration or an assignment alike.
 fn gen_pat(n as *N, val as *u8) as void {
     let is i64 as k = n.k;
@@ -2030,8 +2050,10 @@ fn gen_pat(n as *N, val as *u8) as void {
             let is *Var as v = lookup(g_scope, n.s);
             if (is_const(v) == 1) { const_error(); return; }
             if (cast(i64, v) != 0) { tdz_guard(v, sp(var_ref(v)), n.pos); }
+            name_set(n.s, val);
+            return;
         }
-        name_set(n.s, val);
+        lex_init(n.s, val);
         return;
     }
     if (k == E_MEM) { let is *u8 as o = gx(n.a); mem_set(n, o, "", val); return; }
@@ -2046,7 +2068,12 @@ fn gen_pat(n as *N, val as *u8) as void {
         return;
     }
     if (k == E_ARR) {
-        let is *u8 as a = sp(fmt("rt_iter_to_array(%)", val, "", "", ""));
+        // As many as it asks for: the iterator may have no end, and is told when it is left.
+        let is i64 as want with mut = 0;
+        let is i64 as has_rest with mut = 0;
+        let is *N as w with mut = n.list;
+        while (is_null(w) == 0) { if (w.k == E_SPREAD) { has_rest = 1; } else { want = want + 1; } w = w.next; }
+        let is *u8 as a = sp(fmt("rt_iter_take(%, %, %)", val, itos(want), itos(has_rest), ""));
         let is i64 as i with mut = 0;
         let is *N as x with mut = n.list;
         while (is_null(x) == 0) {
@@ -2399,7 +2426,7 @@ fn gx(n as *N) as *u8 {
         }
         if (seq(o, "typeof") == 1 && n.a.k == E_ID && cast(i64, lookup(g_scope, n.a.s)) == 0) {
             if (seq(n.a.s, "undefined") == 1) { return strv("undefined"); }
-            return sp(fmt("rt_typeof(rt_global_or_undef(%))", strv(n.a.s), "", "", ""));
+            return sp(fmt("rt_typeof(rt_global_soft(%))", strv(n.a.s), "", "", ""));
         }
         let is *u8 as v = gx(n.a);
         if (seq(o, "-") == 1) { return sp(fmt("rt_neg(%)", v, "", "", "")); }
@@ -2598,6 +2625,19 @@ fn hoist_fns(first as *N) as void {
         st = st.next;
     }
 }
+let is [MAX_DEPTH]*u8 as loop_iter with mut;
+let is [MAX_DEPTH]i64 as loop_async with mut;
+// What a jump out of the loop tells the iterator it was walking.
+fn close_iters(from as i64, down_to as i64) as void {
+    let is i64 as i with mut = from;
+    while (i >= down_to) {
+        if (cast(i64, loop_iter[i]) != 0) {
+            if (loop_async[i] == 1) { e1("rt_aclose(%);\n", loop_iter[i]); }
+            else { e1("rt_iter_close(%);\n", loop_iter[i]); }
+        }
+        i = i - 1;
+    }
+}
 fn loop_push(kind as i64, n as *N, sc as *Scope) as void {
     if (nloop >= MAX_DEPTH) { fail("loops nested too deep", NONE()); return; }
     loop_kind[nloop] = kind;
@@ -2609,6 +2649,8 @@ fn loop_push(kind as i64, n as *N, sc as *Scope) as void {
     loop_crossed[nloop] = 0;
     loop_tries[nloop] = ntry;
     loop_scope[nloop] = sc;
+    loop_iter[nloop] = cast(*u8, 0);
+    loop_async[nloop] = 0;
     nloop = nloop + 1;
 }
 // What a jump leaves: try frames inside the target, and their finally blocks.
@@ -2644,6 +2686,7 @@ fn gen_jump(n as *N, is_cont as i64) as void {
         t = t - 1;
     }
     if (t < loop_base) { fail("jump without a target", n.s); return; }
+    if (is_cont == 1) { close_iters(nloop - 1, t + 1); } else { close_iters(nloop - 1, t); }
     unwind_tries(loop_tries[t]);
     if (t == nloop - 1) {
         if (is_cont == 1) { loop_continue_code(t); } else { e0("break;\n"); }
@@ -2673,8 +2716,11 @@ fn gen_try(n as *N) as void {
     if (ntry >= 250) { fail("try nested too deep", NONE()); return; }
     let is *u8 as fo with mut = "";
     let is *u8 as co with mut = "";
+    let is *u8 as ito with mut = "";
     if (is_null(n.d) == 0) {
         fo = tmp(); co = tmp();
+        ito = tmp();
+        e1("let is i64 as % = iter_top;\n", ito);
         e4("let is ex.Frame as %;\nlet is i64 as % = ex.begin(&%);\nif (% == 0) {\n", fo, co, fo, co);
         e1("ex.enter(&%);\n", fo);
         try_frame[ntry] = fo;
@@ -2684,6 +2730,8 @@ fn gen_try(n as *N) as void {
     if (is_null(n.c) == 0) {
         let is *u8 as fi = tmp();
         let is *u8 as ci = tmp();
+        let is *u8 as iti = tmp();
+        e1("let is i64 as % = iter_top;\n", iti);
         e4("let is ex.Frame as %;\nlet is i64 as % = ex.begin(&%);\nif (% == 0) {\n", fi, ci, fi, ci);
         e1("ex.enter(&%);\n", fi);
         try_frame[ntry] = fi;
@@ -2692,6 +2740,7 @@ fn gen_try(n as *N) as void {
         gs(n.a);
         ntry = ntry - 1;
         e1("ex.leave(&%);\n} else {\n", fi);
+        e1("rt_iters_close(%);\n", iti);
         let is *Scope as saved = g_scope;
         g_scope = n.scope;
         open_env(n.scope);
@@ -2706,7 +2755,7 @@ fn gen_try(n as *N) as void {
         ntry = ntry - 1;
         e1("ex.leave(&%);\n", fo);
         gs(n.d);
-        e0("} else {\n");
+        e1("} else {\nrt_iters_close(%);\n", ito);
         gs(n.d);
         e1("ex.throw(%);\n}\n", co);
     }
@@ -2746,7 +2795,7 @@ fn gs_plain(n as *N) as void {
         while (is_null(d) == 0) {
             if (is_null(d.a) == 0 && (d.a.k == E_FN || d.a.k == E_CLASS) && d.b.k == E_ID) { d.a.op = d.b.s; }
             if (is_null(d.a) == 0) { let is *u8 as x = gx(d.a); gen_pat(d.b, x); }
-            else if (n.flag == 1 && d.b.k == E_ID) { name_set(d.b.s, "UNDEF"); }
+            else if (n.flag == 1 && d.b.k == E_ID) { lex_init(d.b.s, "UNDEF"); }
             d = d.next;
         }
         return;
@@ -2754,13 +2803,14 @@ fn gs_plain(n as *N) as void {
     if (k == S_FN || k == S_EMPTY) { return; }
     if (k == S_CLASS) {
         let is *u8 as x = gen_class(n.a);
-        name_set(n.s, x);
+        lex_init(n.s, x);
         return;
     }
     if (k == S_RET) {
         let is *u8 as x with mut = "UNDEF";
         if (is_null(n.a) == 0) { x = sp(gx(n.a)); }
         else if (g_func.derived == 1) { x = this_expr(); }
+        close_iters(nloop - 1, loop_base);
         unwind_tries(try_base);
         e1("return %;\n", x);
         return;
@@ -2833,7 +2883,7 @@ fn gs_plain(n as *N) as void {
         g_scope = n.scope;
         let is *u8 as it = tmp();
         if (k == S_OF && n.flag == 1) { e2("let is i64 as % = rt_aiter(%);\n", it, subject); }
-        else if (k == S_OF) { e2("let is i64 as % = rt_iter(%);\n", it, subject); }
+        else if (k == S_OF) { e2("let is i64 as % = rt_iter_for(%);\n", it, subject); }
         else { e2("let is i64 as % = rt_iter(rt_forin_keys(%));\n", it, subject); }
         pending_label = lbl;
         e0("while (1 == 1) {\n");
@@ -2842,6 +2892,10 @@ fn gs_plain(n as *N) as void {
         else { e2("let is i64 as % = rt_iter_next(%);\n", v, it); }
         e1("if (% == 0) { break; }\n", v);
         loop_push(L_LOOP, cast(*N, 0), n.scope);
+        if (k == S_OF) {
+            loop_iter[nloop - 1] = it;
+            loop_async[nloop - 1] = n.flag;
+        }
         open_env(n.scope);
         tdz_enter(n.scope);
         if (n.a.k == S_VAR) { gen_pat(n.a.list.b, v); }
@@ -3105,7 +3159,7 @@ fn translate(source as *u8, n as i64, out_n as *i64) as *u8 {
     block_decls(prog.list, sc, 0);
     // Scripts compiled apart see each other's let and const only as properties of the global
     // object: no other script can reach a variable of this file by name.
-    if (eval_mode == 1 || has_text(source, n, "__runScriptSlot(") == 1) {
+    if (has_text(source, n, "__script__;") == 1 || has_text(source, n, "__runScriptSlot(") == 1) {
         tv = sc.vars;
         while (cast(i64, tv) != 0) { if (is_private(tv.name) == 0) { tv.prop = 1; } tv = tv.next; }
     }
@@ -3129,7 +3183,8 @@ fn translate(source as *u8, n as i64, out_n as *i64) as *u8 {
     if (lazy_on == 1) { e0("js_lz_init();\n"); }
     tv = sc.vars;
     while (cast(i64, tv) != 0) {
-        if (tv.prop == 1) { e1("rt_global_decl(%);\n", strv(tv.name)); }
+        if (tv.prop == 1 && tv.lex == 1) { e2("rt_lex_decl(%, %);\n", strv(tv.name), itos(tv.konst)); }
+        else if (tv.prop == 1) { e1("rt_global_decl(%);\n", strv(tv.name)); }
         tv = tv.next;
     }
     tdz_enter(sc);

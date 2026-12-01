@@ -2,6 +2,8 @@
 # The engine against what Node printed, then the DOM suite against what Chromium printed.
 # Run from the checkout, after `caustic-mk build browser`. Display :88 is private.
 cd "$(dirname "$0")/../.."; O=build/motor/test; mkdir -p $O
+# What scripts keep goes here, not in the profile of whoever runs this.
+export CAUSTIC_PROFILE="$PWD/$O/profile"; rm -rf "$CAUSTIC_PROFILE"
 caustic -q -O1 tools/motor_tojs.cst -o build/motor/tojs 2>/dev/null || exit 1
 caustic -q -O1 tests/motor/srv.cst -o build/motor/srv 2>/dev/null || exit 1
 MAIN='fn main() as i32 { js_main(cast(*i64, 0)); while (1 == 1) { let is i64 as w = js_next_timer(); if (w < 0) { break; } if (w > 0) { let is [2]i64 as ts; ts[0] = w / 1000; ts[1] = (w % 1000) * 1000000; syscall(35, &ts, 0); } js_tick(); } return 0; }'
@@ -98,6 +100,17 @@ m=re.search(r'<pre id="out">(.*?)</pre>',open(sys.argv[1],errors='replace').read
 print((m.group(1) if m else 'NO OUT').replace('&amp;','&').replace('&lt;','<').replace('&gt;','>'),end='')
 P
 if diff -q $O/lazy.txt tests/motor/lazy/expected.txt >/dev/null; then echo "lazy: same as Chromium"; else echo "lazy: differs"; fails=$((fails+1)); fi
+# Storage, streams, Blob and what scripts keep, against Chromium in real time.
+build/motor/srv tests/motor/api 5186 & SP=$!
+sleep 0.5
+env -u WAYLAND_DISPLAY DISPLAY=:88 timeout 60 build/browser --run http://127.0.0.1:5186/ > $O/api.html 2>/dev/null
+kill $SP 2>/dev/null
+uv run --no-project python - "$O/api.html" > $O/api.txt <<'P'
+import re,html,sys
+m=re.search(r'<pre id="out">(.*?)</pre>',open(sys.argv[1],errors='replace').read(),re.S)
+print(html.unescape(m.group(1)).strip() if m else 'NO RESULT')
+P
+if diff -q $O/api.txt tests/motor/api/expected.txt >/dev/null; then echo "api: same as Chromium"; else echo "api: differs"; fails=$((fails+1)); fi
 build/motor/srv tests/motor/anim 5191 & SP=$!
 sleep 0.5
 # In a window, because frames are what touch a transition. Still alive when time is up.

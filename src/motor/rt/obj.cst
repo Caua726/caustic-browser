@@ -311,6 +311,11 @@ let is i64 as S_proto with mut = 0;
 let is i64 as S_toString with mut = 0;
 let is i64 as S_valueOf with mut = 0;
 let is i64 as S_next with mut = 0;
+let is i64 as S_return with mut = 0;
+let is i64 as S_prim with mut = 0;
+let is i64 as S_lex with mut = 0;
+let is i64 as S_nlist with mut = 0;
+let is i64 as S_clist with mut = 0;
 let is i64 as S_done with mut = 0;
 let is i64 as S_value with mut = 0;
 let is i64 as S_get with mut = 0;
@@ -368,8 +373,9 @@ fn arr_push(av as i64, v as i64) as void {
     a.data[a.len] = v;
     a.len = a.len + 1;
 }
+fn live_refresh(v as i64) as void { live_fill_now(v); }
 fn has_shape(k as i64) as i32 {
-    if (k == K_OBJ || k == K_FN || k == K_ARR || k == K_ABUF || k == K_HOST || k == K_STYLE || k == K_REGEX || k == K_PROXY || k == K_TYPED) { return 1; }
+    if (k == K_OBJ || k == K_FN || k == K_ARR || k == K_ABUF || k == K_HOST || k == K_STYLE || k == K_REGEX || k == K_PROXY || k == K_TYPED || k == K_LIVE) { return 1; }
     return 0;
 }
 fn is_obj(v as i64) as i32 {
@@ -461,7 +467,8 @@ fn get_slow(ov as i64, key as i64, ic as *i64) as i64 {
             start = P_BIGINT;
         } else {
             if (k == K_PROXY) { return proxy_get(ov, key); }
-            if (k == K_ARR || k == K_TYPED) {
+            if (k == K_LIVE) { live_refresh(ov); }
+            if (k == K_ARR || k == K_TYPED || k == K_LIVE) {
                 if (key == S_length) { return box_i(cast(*Arr, ov).len); }
                 let is i64 as ai = str_index_of_key(key);
                 if (ai >= 0) { return rt_geti(ov, box_i(ai)); }
@@ -541,6 +548,8 @@ fn set_slow(ov as i64, key as i64, v as i64, ic as *i64) as void {
     }
     let is i64 as k = kind_of(ov);
     if (has_shape(k) == 0) { return; }
+    // A list of nodes is what the tree says, whatever a script writes on it.
+    if (k == K_LIVE && (key == S_length || str_index_of_key(key) >= 0)) { return; }
     if (k == K_ARR) {
         if (key == S_length) {
             let is *Arr as a = cast(*Arr, ov);
@@ -614,7 +623,8 @@ fn geti_slow(ov as i64, k as i64) as i64 {
         let is i64 as i = cast(i64, d);
         if (cast(f64, i) == d && i >= 0) {
             let is i64 as kd = kind_of(ov);
-            if (kd == K_ARR || kd == K_TYPED) {
+            if (kd == K_LIVE) { live_refresh(ov); }
+            if (kd == K_ARR || kd == K_TYPED || kd == K_LIVE) {
                 let is *Arr as a = cast(*Arr, ov);
                 if (i < a.len) {
                     if (kd == K_TYPED) { return ta_get(a, i); }
@@ -695,7 +705,8 @@ fn own_has(ov as i64, key as i64) as i32 {
     }
     if (has_shape(k) == 0) { return 0; }
     if (k == K_PROXY) { return own_has(cast(*Obj, ov).env[0], key); }
-    if (k == K_ARR || k == K_TYPED) {
+    if (k == K_LIVE) { live_refresh(ov); }
+    if (k == K_ARR || k == K_TYPED || k == K_LIVE) {
         if (key == S_length) { return 1; }
         let is i64 as ai = str_index_of_key(key);
         if (ai >= 0) {
@@ -767,7 +778,8 @@ fn own_keys(ov as i64, only_enum as i64, syms as i64) as i64 {
     }
     if (has_shape(k) == 0) { return r; }
     if (k == K_PROXY) { return proxy_keys(ov, only_enum, syms); }
-    if (k == K_ARR || k == K_TYPED) {
+    if (k == K_LIVE) { live_refresh(ov); }
+    if (k == K_ARR || k == K_TYPED || k == K_LIVE) {
         let is i64 as i with mut = 0;
         while (i < cast(*Arr, ov).len) {
             if (!(k == K_ARR && cast(*Arr, ov).code == ARR_HOLES && cast(*Arr, ov).data[i] == UNDEF)) { arr_push(r, intern(int_str(i))); }
@@ -792,6 +804,8 @@ fn own_keys(ov as i64, only_enum as i64, syms as i64) as i64 {
         let is i64 as lastnum with mut = -1;
         while (i < n) {
             let is i64 as kk = ks[i];
+            // What the engine keeps on an object for itself.
+            if (kk == S_prim || kk == S_nlist || kk == S_clist || kk == S_lex) { i = i + 1; continue; }
             let is i64 as issym = cast(i64, kind_of(kk) == K_SYM);
             if (issym == syms && !(only_enum == 1 && (fs[i] & P_NONENUM) != 0)) {
                 let is i64 as idx with mut = -1;
@@ -1039,7 +1053,17 @@ fn rt_rest(from as i64, argc as i64, p0 as i64, p1 as i64, p2 as i64, p3 as i64)
     while (i < argc) { arr_push(r, arg_get(i, argc, p0, p1, p2, p3)); i = i + 1; }
     return r;
 }
-fn rt_arguments(argc as i64, p0 as i64, p1 as i64, p2 as i64, p3 as i64) as i64 { return rt_rest(0, argc, p0, p1, p2, p3); }
+// arguments is a list, not an Array: no array methods, and isArray says no. Its prototype is one
+// object between it and Object.prototype, to hold the iterator every one of them would have as its own.
+let is i64 as P_ARGS with mut = 10;
+fn rt_arguments(argc as i64, p0 as i64, p1 as i64, p2 as i64, p3 as i64) as i64 {
+    let is i64 as r = rt_rest(0, argc, p0, p1, p2, p3);
+    let is *Arr as l = cast(*Arr, r);
+    l.proto = P_ARGS;
+    l.shape = root_for(P_ARGS);
+    l.code = ARR_LIST;
+    return r;
+}
 fn rt_env(up as *i64, n as i64) as *i64 {
     let is *i64 as s = cast(*i64, alloc((n + 1) * 8));
     s[0] = cast(i64, up);
@@ -1147,6 +1171,29 @@ fn rt_super_base(parent as i64) as i64 {
 }
 
 // ── Conversions and operators ──
+// new String("x") and the like: an object holding a primitive.
+fn prim_of(v as i64) as i64 {
+    if (is_ptr(v) == 0 || kind_of(v) != K_OBJ) { return 0; }
+    let is *Obj as o = cast(*Obj, v);
+    let is i64 as at = shape_find(o.shape, S_prim);
+    if (at < 0) { return 0; }
+    return o.slots[at];
+}
+fn wrap_prim(t as i64, p as i64) as i64 {
+    obj_add_flags(cast(*Obj, t), S_prim, p, P_NONENUM);
+    if (is_ptr(p) == 1 && kind_of(p) == K_STR) {
+        let is *Str as s = cast(*Str, p);
+        let is i64 as n = s_ulen(s);
+        let is i64 as i with mut = 0;
+        while (i < n && i < 65536) {
+            let is i64 as ch = rt_geti(p, box_i(i));
+            obj_add_flags(cast(*Obj, t), intern(int_str(i)), ch, P_RO | P_NOCONF);
+            i = i + 1;
+        }
+        obj_add_flags(cast(*Obj, t), S_length, box_i(n), P_NONENUM | P_RO | P_NOCONF);
+    }
+    return t;
+}
 fn to_prim(v as i64, want_str as i64) as i64 {
     if (is_obj(v) == 0) { return v; }
     let is i64 as ex0 = get_slow(v, SYM_toPrimitive, NOIC());
@@ -1606,7 +1653,45 @@ fn rt_global_or_undef(key as i64) as i64 {
     if (global_inherits(key) == 1) { return get_slow(G_global, key, NOIC()); }
     return named_on_window(key);
 }
+// let, const and class at the top of a script: seen by every script, and not properties of window.
+let is i64 as G_lex with mut = 0;
+fn rt_lex_decl(key as i64, konst as i64) as void {
+    if (G_lex == 0) {
+        G_lex = obj_new();
+        cast(*Obj, G_lex).proto = NULLV;
+        obj_add_flags(cast(*Obj, G_global), S_lex, G_lex, P_NONENUM);
+    }
+    let is *Obj as o = cast(*Obj, G_lex);
+    let is i64 as i = shape_find(o.shape, key);
+    if (i >= 0) { o.slots[i] = TDZV; return; }
+    let is i64 as fl with mut = 0;
+    if (konst == 1) { fl = P_RO; }
+    obj_add_flags(o, key, TDZV, fl);
+}
+fn rt_lex_init(key as i64, v as i64) as void {
+    let is *Obj as o = cast(*Obj, G_lex);
+    o.slots[shape_find(o.shape, key)] = v;
+}
+fn rt_global_soft(key as i64) as i64 {
+    if (G_lex != 0) {
+        let is *Obj as o = cast(*Obj, G_lex);
+        let is i64 as i = shape_find(o.shape, key);
+        if (i >= 0) {
+            if (o.slots[i] == TDZV) { rt_tdz(key); }
+            return o.slots[i];
+        }
+    }
+    return rt_global_or_undef(key);
+}
 fn rt_global(key as i64) as i64 {
+    if (G_lex != 0) {
+        let is *Obj as o = cast(*Obj, G_lex);
+        let is i64 as li = shape_find(o.shape, key);
+        if (li >= 0) {
+            if (o.slots[li] == TDZV) { rt_tdz(key); }
+            return o.slots[li];
+        }
+    }
     let is *Obj as g = cast(*Obj, G_global);
     if (shape_find(g.shape, key) >= 0 || global_inherits(key) == 1) { return get_slow(G_global, key, NOIC()); }
     let is i64 as named = named_on_window(key);
@@ -1622,7 +1707,19 @@ fn rt_global_decl(key as i64) as void {
     let is *Obj as g = cast(*Obj, G_global);
     if (shape_find(g.shape, key) < 0) { set_slow(G_global, key, UNDEF, NOIC()); }
 }
-fn rt_global_set(key as i64, v as i64) as void { set_slow(G_global, key, v, NOIC()); }
+fn rt_global_set(key as i64, v as i64) as void {
+    if (G_lex != 0) {
+        let is *Obj as o = cast(*Obj, G_lex);
+        let is i64 as i = shape_find(o.shape, key);
+        if (i >= 0) {
+            if (o.slots[i] == TDZV) { rt_tdz(key); }
+            if ((shape_flags(o.shape, key) & P_RO) != 0) { rt_error("TypeError", "Assignment to constant variable."); }
+            o.slots[i] = v;
+            return;
+        }
+    }
+    set_slow(G_global, key, v, NOIC());
+}
 fn print_value(v as i64) as void {
     if (is_num(v) == 1 && (v >> 49) != -1 && v == box_d(-1.0 * 0.0)) { out_c("-0"); return; }
     let is ex.Frame as f;
@@ -1701,7 +1798,7 @@ fn report_uncaught(v as i64) as void {
 // ── Iteration ──
 fn rt_iter(v as i64) as i64 {
     let is *Cursor as c = cast(*Cursor, alloc(sizeof(Cursor)));
-    c.kind = K_CURSOR; c.shape = 1; c.subject = v; c.idx = 0; c.mode = 0; c.next_fn = 0;
+    c.kind = K_CURSOR; c.shape = 1; c.subject = v; c.idx = 0; c.mode = 0; c.next_fn = 0; c.prev = 0;
     if (is_ptr(v) == 1) {
         let is i64 as k = kind_of(v);
         if (k == K_ARR) {
@@ -1717,6 +1814,46 @@ fn rt_iter(v as i64) as i64 {
     c.subject = rt_fcall(f, v, 0, UNDEF, UNDEF, UNDEF, UNDEF);
     c.next_fn = get_slow(c.subject, S_next, NOIC());
     return cast(i64, c);
+}
+// A for-of over an iterator that is one, on the list of what must be told if the loop is left by a
+// throw. Each coroutine has its own list.
+let is i64 as iter_top with mut = 0;
+fn rt_iter_for(v as i64) as i64 {
+    let is i64 as cv = rt_iter(v);
+    let is *Cursor as c = cast(*Cursor, cv);
+    if (c.mode == 2) { c.prev = iter_top; iter_top = cv; }
+    return cv;
+}
+// Leaving before the end: the iterator gets to clean up.
+fn rt_iter_close(cv as i64) as void {
+    let is *Cursor as c = cast(*Cursor, cv);
+    if (c.mode != 2) { return; }
+    if (iter_top == cv) { iter_top = c.prev; }
+    c.mode = 3;
+    let is i64 as f = get_slow(c.subject, S_return, NOIC());
+    if (f == UNDEF || f == NULLV) { return; }
+    let is i64 as r = rt_fcall(f, c.subject, 0, UNDEF, UNDEF, UNDEF, UNDEF);
+    if (is_obj(r) == 0) { rt_error("TypeError", "iterator.return() did not return an object"); }
+}
+// A try caught a throw: every loop started inside it is over, and what they tell comes second to
+// the throw.
+fn rt_iters_close(to as i64) as void {
+    while (iter_top != to && iter_top != 0) {
+        let is i64 as cv = iter_top;
+        let is *Cursor as c = cast(*Cursor, cv);
+        iter_top = c.prev;
+        if (c.mode == 2) {
+            c.mode = 3;
+            let is ex.Frame as f0;
+            let is i64 as code = ex.begin(&f0);
+            if (code == 0) {
+                ex.enter(&f0);
+                let is i64 as f = get_slow(c.subject, S_return, NOIC());
+                if (f != UNDEF && f != NULLV) { rt_fcall(f, c.subject, 0, UNDEF, UNDEF, UNDEF, UNDEF); }
+                ex.leave(&f0);
+            }
+        }
+    }
 }
 // The next value, or 0 at the end.
 fn rt_iter_next(cv as i64) as i64 {
@@ -1740,10 +1877,29 @@ fn rt_iter_next(cv as i64) as i64 {
         return r;
     }
     let is i64 as r = rt_fcall(c.next_fn, c.subject, 0, UNDEF, UNDEF, UNDEF, UNDEF);
-    if (rt_truthy(get_slow(r, S_done, NOIC())) == 1) { return 0; }
+    if (rt_truthy(get_slow(r, S_done, NOIC())) == 1) {
+        if (iter_top == cv) { iter_top = c.prev; }
+        c.mode = 3;
+        return 0;
+    }
     return get_slow(r, S_value, NOIC());
 }
+fn rt_iter_take(v as i64, n as i64, rest as i64) as i64 {
+    if (is_ptr(v) == 1 && kind_of(v) == K_ARR) { return v; }
+    let is i64 as cv = rt_iter(v);
+    let is i64 as r = arr_new(n + 1);
+    let is i64 as i with mut = 0;
+    while (rest == 1 || i < n) {
+        let is i64 as x = rt_iter_next(cv);
+        if (x == 0) { return r; }
+        arr_push(r, x);
+        i = i + 1;
+    }
+    rt_iter_close(cv);
+    return r;
+}
 fn rt_iter_to_array(v as i64) as i64 {
+    if (is_ptr(v) == 1 && kind_of(v) == K_LIVE) { live_refresh(v); }
     if (is_ptr(v) == 1 && kind_of(v) == K_ARR) { return v; }
     let is i64 as r = arr_new(8);
     rt_arr_spread(r, v);
@@ -1768,6 +1924,7 @@ fn rt_arr_from(av as i64, i0 as i64) as i64 {
 // ── Generators: each body on a stack of its own ──
 let is i64 as CO_STACK with imut = 262144;
 struct Co {
+    iters as i64;       // its for-of loops open now
     sp as i64;          // where to resume it
     caller_sp as i64;   // where it resumes whoever asked
     stack as i64;
@@ -1850,10 +2007,14 @@ fn co_resume(c as *Co, v as i64, mode as i64) as i64 {
     c.prev_co = prev;
     let is i64 as head_saved = cast(i64, ex._head);
     let is i64 as limit_saved = stack_limit;
+    let is i64 as iters_saved = iter_top;
     co_cur = c;
     ex._head = cast(*ex.Frame, c.head);
     stack_limit = c.stack + 32768;
+    iter_top = c.iters;
     co_switch(&c.caller_sp, c.sp);
+    c.iters = iter_top;
+    iter_top = iters_saved;
     c.head = cast(i64, ex._head);
     ex._head = cast(*ex.Frame, head_saved);
     stack_limit = limit_saved;
@@ -1968,7 +2129,7 @@ fn rt_coroutine(code as *u8, env as *i64, this_v as i64, p0 as i64, p1 as i64, p
     let is i64 as args = rt_rest(0, rt_argc, p0, p1, p2, p3);
     let is *Co as c = cast(*Co, alloc(sizeof(Co)));
     c.sp = 0; c.caller_sp = 0; c.stack = 0; c.code = code; c.env = env; c.this_v = this_v; c.args = args; c.state = 0;
-    c.sent = UNDEF; c.sent_mode = 0; c.out = UNDEF; c.threw = 0; c.head = 0; c.saved_limit = 0;
+    c.iters = 0; c.sent = UNDEF; c.sent_mode = 0; c.out = UNDEF; c.threw = 0; c.head = 0; c.saved_limit = 0;
     let is i64 as g = obj_with(P_GEN, root_for(P_GEN));
     let is *Obj as o = cast(*Obj, g);
     o.code = cast(*u8, 1);

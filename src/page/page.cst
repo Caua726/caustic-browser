@@ -22,6 +22,7 @@ use "../motor/host.cst" as jshost;
 use "../dom/dom.cst" as dom;
 use "../dom/tags.cst" as tg;
 use "../dom/shadow.cst" as shadow;
+use "store.cst" as store;
 use "../paint/svg.cst" as paint_svg;
 use "../html/tree.cst" as tree;
 use "../layout/box.cst" as bx;
@@ -76,7 +77,13 @@ struct ImgWatch {
     next  as *ImgWatch;
 }
 
+struct RunUnit {
+    text as *u8;
+    n    as i64;
+    next as *RunUnit;
+}
 struct ScriptSlot {
+    node   as *dom.Node;
     text   as *u8;
     n      as i64;
     module as i64;
@@ -109,6 +116,8 @@ struct Page {
     frames as *Frame;
     js_msg as i64;
     js_script as i64;
+    units_first as *RunUnit;
+    units_last  as *RunUnit;
     scripts_first as *ScriptSlot;
     scripts_last  as *ScriptSlot;
     scripts_out   as i64;
@@ -753,6 +762,8 @@ fn _start_document(p as *Page) as void {
     p.root = cast(*bx.Box, 0);
     p.title_n = 0;
     p.title[0] = cast(u8, 0);
+    p.units_first = cast(*RunUnit, 0);
+    p.units_last = cast(*RunUnit, 0);
     p.scripts_first = cast(*ScriptSlot, 0);
     p.scripts_last = cast(*ScriptSlot, 0);
     p.scripts_out = 0;
@@ -1065,6 +1076,7 @@ fn _ask_scripts(p as *Page) as void {
             else if (decl.eq(ty.value, ty.value_len, "text/javascript") == 1) { wanted = 1; }
             if (wanted != 0) {
                 let is *ScriptSlot as sl = cast(*ScriptSlot, arena.alloc(&p.docs_a, sizeof(ScriptSlot)));
+                sl.node = x;
                 sl.text = cast(*u8, 0);
                 sl.n = 0;
                 sl.module = cast(i64, wanted == 2);
@@ -1100,7 +1112,34 @@ fn _script_arrived(p as *Page, j as *fetcher.Job) as void {
     _all_in(p);
 }
 
-// Scripts in document order. A module's names are its own, so each sits in a function.
+// Scripts in document order. A module's names are its own, so each sits in a function. They are not
+// part of the image with the runtime: that one is the same for every page, and already there when
+// a page opens. Those next to each other go in one unit, compiled together; a big one, or one that
+// does not parse and must not take the others with it, is one by itself.
+fn _unit_add(p as *Page, text as *u8, n as i64) as void {
+    let is *RunUnit as u = cast(*RunUnit, arena.alloc(&p.docs_a, sizeof(RunUnit)));
+    u.text = text; u.n = n; u.next = cast(*RunUnit, 0);
+    if (p.units_last == null) { p.units_first = u; } else { p.units_last.next = u; }
+    p.units_last = u;
+}
+fn _unit_marker(to as *u8, idx as i64, module as i64) as i64 {
+    let is i64 as at with mut = 0;
+    let is *u8 as pre = "__curSet(";
+    while (pre[at] != 0) { to[at] = pre[at]; at = at + 1; }
+    if (module == 1) { to[at] = 45; to[at + 1] = 49; at = at + 2; }
+    else {
+        let is [20]u8 as dg;
+        let is i64 as dn with mut = 0;
+        let is i64 as dv with mut = idx;
+        if (dv == 0) { dg[0] = 48; dn = 1; }
+        while (dv > 0) { dg[dn] = cast(u8, 48 + dv % 10); dv = dv / 10; dn = dn + 1; }
+        while (dn > 0) { dn = dn - 1; to[at] = dg[dn]; at = at + 1; }
+    }
+    let is *u8 as post = ");\n__script__;\n";
+    let is i64 as k with mut = 0;
+    while (post[k] != 0) { to[at] = post[k]; at = at + 1; k = k + 1; }
+    return at;
+}
 fn _run_scripts(p as *Page) as void {
     if (p.scripts_first == null) { return; }
     _js_mark_sheets(p);
@@ -1108,56 +1147,35 @@ fn _run_scripts(p as *Page) as void {
     let is *ScriptSlot as s with mut = p.scripts_first;
     while (s != null) { total = total + s.n + 96; s = s.next; }
     let is *u8 as b = arena.alloc(&p.docs_a, total + 1);
+    let is i64 as start with mut = 0;
     let is i64 as at with mut = 0;
+    p.units_first = cast(*RunUnit, 0);
+    p.units_last = cast(*RunUnit, 0);
     let is i64 as pass with mut = 0;
     while (pass < 2) {
         s = p.scripts_first;
+        let is i64 as idx with mut = 0;
         while (s != null) {
-            if (s.module == pass && s.text != null && s.n > BIG_SCRIPT) {
-                // Compiled by itself, so that it is kept whatever else this page has in it, and
-                // run from here, in its place among the others.
-                if (pass == 1) {
-                    let is *u8 as w = arena.alloc(&p.docs_a, s.n + 20);
-                    mem.memcpy(w, "(function(){", 12);
-                    mem.memcpy(cast(*u8, cast(i64, w) + 12), s.text, s.n);
-                    mem.memcpy(cast(*u8, cast(i64, w) + 12 + s.n), "\n})();", 6);
-                    s.text = w;
-                    s.n = s.n + 18;
-                    s.module = 2;
-                }
-                let is i64 as idx with mut = 0;
-                let is *ScriptSlot as c with mut = p.scripts_first;
-                while (c != s) { idx = idx + 1; c = c.next; }
-                let is [64]u8 as line;
-                let is *u8 as pre = "__script__;\n__runScriptSlot(";
-                let is i64 as ln with mut = 0;
-                while (pre[ln] != 0) { line[ln] = pre[ln]; ln = ln + 1; }
-                let is [20]u8 as dg;
-                let is i64 as dn with mut = 0;
-                let is i64 as dv with mut = idx;
-                if (dv == 0) { dg[0] = 48; dn = 1; }
-                while (dv > 0) { dg[dn] = cast(u8, 48 + dv % 10); dv = dv / 10; dn = dn + 1; }
-                while (dn > 0) { dn = dn - 1; line[ln] = dg[dn]; ln = ln + 1; }
-                line[ln] = 41; line[ln + 1] = 59; line[ln + 2] = 10;
-                ln = ln + 3;
-                mem.memcpy(cast(*u8, cast(i64, b) + at), cast(*u8, &line), ln);
-                at = at + ln;
-            } else if (s.module == pass && s.text != null) {
-                mem.memcpy(cast(*u8, cast(i64, b) + at), "__script__;\n", 12);
-                at = at + 12;
+            if (s.module == pass && s.text != null) {
+                let is i64 as alone = cast(i64, s.n > BIG_SCRIPT || jshost.parses(s.text, s.n) == 0);
+                if (alone == 1 && at > start) { _unit_add(p, cast(*u8, cast(i64, b) + start), at - start); start = at; }
+                at = at + _unit_marker(cast(*u8, cast(i64, b) + at), idx, pass);
                 if (pass == 1) { mem.memcpy(cast(*u8, cast(i64, b) + at), "(function(){", 12); at = at + 12; }
                 mem.memcpy(cast(*u8, cast(i64, b) + at), s.text, s.n);
                 at = at + s.n;
                 if (pass == 1) { mem.memcpy(cast(*u8, cast(i64, b) + at), "\n})();", 6); at = at + 6; }
                 mem.memcpy(cast(*u8, cast(i64, b) + at), "\n", 1);
                 at = at + 1;
+                if (alone == 1) { _unit_add(p, cast(*u8, cast(i64, b) + start), at - start); start = at; }
             }
+            idx = idx + 1;
             s = s.next;
         }
         pass = pass + 1;
     }
+    if (at > start) { _unit_add(p, cast(*u8, cast(i64, b) + start), at - start); }
     _js_own(p);
-    p.js_dispatch = jshost.run(&p.doc, b, at);
+    p.js_dispatch = jshost.run(&p.doc, "", 0);
     if (p.js_dispatch != 0) { p.js_next = jshost.last_next; p.js_tick = jshost.last_tick; p.js_msg = jshost.last_msg; p.js_script = jshost.last_script; p.js_done = jshost.last_done; }
 }
 
@@ -2607,13 +2625,41 @@ fn _js_frame(user as *u8, op as i64, a as i64) as i64 {
     if (op == 1) { if (p.parent == null) { return 0; } return p.parent.id; }
     if (op == 2) { return top_of(p).id; }
     if (op == 7) {
+        let is *RunUnit as un with mut = p.units_first;
+        let is i64 as k with mut = a;
+        while (un != null && k > 0) { un = un.next; k = k - 1; }
+        if (un == null) { return 0; }
+        slot_answer[0] = cast(i64, un.text);
+        slot_answer[1] = un.n;
+        return cast(i64, &slot_answer);
+    }
+    // What lasts, for this page's origin. An origin of nothing has none.
+    if (op == 20 || op == 21 || op == 22) {
+        let is *i64 as q = cast(*i64, a);
+        let is [MAX_URL]u8 as org;
+        _origin_copy(cast(*u8, &p.url), cast(*u8, &org), MAX_URL);
+        let is i64 as on with mut = 0;
+        while (org[on] != 0) { on = on + 1; }
+        if (on == 0 || (org[0] != 104 && org[0] != 102) || (org[0] == 102 && org[1] == 116)) { return -1; }
+        if (op == 20) { return store.version(cast(*u8, &org), on, cast(*u8, q[0]), q[1]); }
+        if (op == 21) {
+            let is i64 as vn with mut = 0;
+            let is *u8 as v = store.get(cast(*u8, &org), on, cast(*u8, q[0]), q[1], &vn);
+            q[2] = cast(i64, v);
+            q[3] = vn;
+            return 0;
+        }
+        store.put(cast(*u8, &org), on, cast(*u8, q[0]), q[1], cast(*u8, q[2]), q[3]);
+        return 0;
+    }
+    // 16: the element of the script with this number, for document.currentScript.
+    if (op == 16) {
         let is *ScriptSlot as sl with mut = p.scripts_first;
         let is i64 as k with mut = a;
+        if (k < 0) { return 0; }
         while (sl != null && k > 0) { sl = sl.next; k = k - 1; }
-        if (sl == null || sl.text == null) { return 0; }
-        slot_answer[0] = cast(i64, sl.text);
-        slot_answer[1] = sl.n;
-        return cast(i64, &slot_answer);
+        if (sl == null) { return 0; }
+        return cast(i64, sl.node);
     }
     // 14: a page for a worker, held by an element in no document. 15: it goes.
     if (op == 14) {
