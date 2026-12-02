@@ -111,6 +111,18 @@ m=re.search(r'<pre id="out">(.*?)</pre>',open(sys.argv[1],errors='replace').read
 print(html.unescape(m.group(1)).strip() if m else 'NO RESULT')
 P
 if diff -q $O/shadow.txt tests/motor/shadow/expected.txt >/dev/null; then echo "shadow: same as Chromium"; else echo "shadow: differs"; fails=$((fails+1)); diff $O/shadow.txt tests/motor/shadow/expected.txt | cut -c1-200 | head -20; fi
+# Web Animations: what they compute, what they say and when, against Chromium.
+Xvfb :88 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 & XP=$!
+build/motor/srv tests/motor/waapi 5188 & SP=$!
+sleep 0.5
+env -u WAYLAND_DISPLAY DISPLAY=:88 timeout 60 build/browser --run http://127.0.0.1:5188/ > $O/waapi.html 2>/dev/null
+kill $SP $XP 2>/dev/null
+uv run --no-project python - "$O/waapi.html" > $O/waapi.txt <<'P'
+import re,html,sys
+m=re.search(r'<pre id="out">(.*?)</pre>',open(sys.argv[1],errors='replace').read(),re.S)
+print(html.unescape(m.group(1)).strip() if m else 'NO RESULT')
+P
+if diff -q $O/waapi.txt tests/motor/waapi/expected.txt >/dev/null; then echo "waapi: same as Chromium"; else echo "waapi: differs"; fails=$((fails+1)); diff $O/waapi.txt tests/motor/waapi/expected.txt | cut -c1-200 | head -20; fi
 # Transitions written in style="", through restyles that free what the style said.
 Xvfb :88 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 & XP=$!
 # Then a script big enough to be compiled a piece at a time, against Chromium.

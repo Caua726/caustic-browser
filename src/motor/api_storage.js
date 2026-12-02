@@ -110,16 +110,24 @@ var fireAll=function(path,e){
     var ls=t._L&&t._L[e.type]?t._L[e.type].slice():[],imm=false;
     e.stopImmediatePropagation=function(){imm=true;stop=true;sI.call(e)};
     for(var j=0;j<ls.length&&!imm;j++){var f=ls[j];try{if(typeof f==="function")f.call(t,e);else if(f&&f.handleEvent)f.handleEvent(e)}catch(x){__reportUncaught(x)}}
-    if(!imm){var h=t["on"+e.type];if(typeof h==="function"){try{h.call(t,e)}catch(x){__reportUncaught(x)}}}
   }
   return e;
+};
+var onProps=function(proto,events){
+  events.forEach(function(n){var key="_on"+n;Object.defineProperty(proto,"on"+n,{get:function(){return this[key]===undefined?null:this[key]},set:function(f){
+    var v=typeof f==="function"||(typeof f==="object"&&f)?f:null,had=this[key],self=this;V(this,key,v);
+    // A handler has its place among the listeners from when it was first set.
+    var m=this._L||(V(this,"_L",Object.create(null)),this._L),a=m[n]||(m[n]=[]),w=this["_w"+n];
+    if(v&&!had){w=function(e){var h=self[key];if(typeof h==="function")return h.call(self,e)};V(this,"_w"+n,w);a.push(w)}
+    else if(!v&&had&&w){var i=a.indexOf(w);if(i>=0)a.splice(i,1)}
+  },configurable:true,enumerable:true})});
 };
 var ET=function(proto,events){
   Object.setPrototypeOf(proto,EventTarget.prototype);
   V(proto,"addEventListener",function(t,f){if(f===null||f===undefined)return;var m=this._L||(V(this,"_L",Object.create(null)),this._L);var a=m[t]||(m[t]=[]);if(a.indexOf(f)<0)a.push(f)});
   V(proto,"removeEventListener",function(t,f){var a=this._L&&this._L[t];if(a){var i=a.indexOf(f);if(i>=0)a.splice(i,1)}});
   V(proto,"dispatchEvent",function(e){fireAll([this],e);return !e.defaultPrevented});
-  events.forEach(function(n){var key="_on"+n;Object.defineProperty(proto,"on"+n,{get:function(){return this[key]===undefined?null:this[key]},set:function(f){V(this,key,typeof f==="function"||(typeof f==="object"&&f)?f:null)},configurable:true,enumerable:true})});
+  onProps(proto,events);
 };
 G.__miniTarget=ET;G.__miniFire=fireAll;
 
@@ -248,7 +256,7 @@ acc(RQ.prototype,"readyState",function(){return this._st});
 tag(RQ,"IDBRequest");V(G,"IDBRequest",RQ);
 var OR=function IDBOpenDBRequest(){throw new TypeError("Illegal constructor")};
 OR.prototype=Object.create(RQ.prototype);V(OR.prototype,"constructor",OR);
-["blocked","upgradeneeded"].forEach(function(n){var key="_on"+n;Object.defineProperty(OR.prototype,"on"+n,{get:function(){return this[key]===undefined?null:this[key]},set:function(f){V(this,key,f)},configurable:true,enumerable:true})});
+onProps(OR.prototype,["blocked","upgradeneeded"]);
 tag(OR,"IDBOpenDBRequest");V(G,"IDBOpenDBRequest",OR);
 var VC=function IDBVersionChangeEvent(t,o){var e=new Event(t,o);Object.setPrototypeOf(e,VC.prototype);V(e,"_o",o&&o.oldVersion||0);V(e,"_n",o&&o.newVersion!==undefined?o.newVersion:null);return e};
 VC.prototype=Object.create(Event.prototype);V(VC.prototype,"constructor",VC);
