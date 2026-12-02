@@ -99,6 +99,30 @@ m=re.search(r'<pre id="out">(.*?)</pre>',open(sys.argv[1],errors='replace').read
 print(html.unescape(m.group(1)).strip() if m else 'NO RESULT')
 P
 if diff -q $O/stream.txt tests/motor/stream/expected.txt >/dev/null; then echo "stream: same as Chromium"; else echo "stream: differs"; fails=$((fails+1)); diff $O/stream.txt tests/motor/stream/expected.txt | cut -c1-200 | head -20; fi
+# HTTP/2 and TLS, with certificates made here, which is why they are looked at by hand and not against Chromium.
+K=$O/h2k; mkdir -p $K
+if [ ! -s $K/all.pem ]; then
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout $K/k.pem -out $K/c.pem -days 3650 -subj /CN=rsa -addext subjectAltName=DNS:localhost 2>/dev/null
+  openssl ecparam -name prime256v1 -genkey -noout -out $K/ek.pem 2>/dev/null
+  openssl req -x509 -new -key $K/ek.pem -out $K/ec.pem -days 3650 -subj /CN=ec256 -addext subjectAltName=DNS:localhost 2>/dev/null
+  openssl ecparam -name secp384r1 -genkey -noout -out $K/ek3.pem 2>/dev/null
+  openssl req -x509 -new -key $K/ek3.pem -out $K/ec3.pem -days 3650 -sha384 -subj /CN=ec384 -addext subjectAltName=DNS:localhost 2>/dev/null
+  cat $K/c.pem $K/ec.pem $K/ec3.pem > $K/all.pem
+fi
+Xvfb :88 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 & XP=$!
+node tests/motor/h2/server.js $K 2>/dev/null & SP=$!
+sleep 0.7
+env -u WAYLAND_DISPLAY DISPLAY=:88 SSL_CERT_FILE=$K/all.pem timeout 60 build/browser --run https://localhost:8443/ > $O/h2.html 2>/dev/null
+kill $SP 2>/dev/null
+uv run --no-project python - "$O/h2.html" > $O/h2.txt <<'P'
+import re,html,sys
+m=re.search(r'<pre id="o">(.*?)</pre>',open(sys.argv[1],errors='replace').read(),re.S)
+print(html.unescape(m.group(1)).strip() if m else 'NO RESULT')
+P
+if diff -q $O/h2.txt tests/motor/h2/expected.txt >/dev/null; then echo "h2: as expected"; else echo "h2: differs"; fails=$((fails+1)); diff $O/h2.txt tests/motor/h2/expected.txt | head -10; fi
+env -u WAYLAND_DISPLAY DISPLAY=:88 bash tests/motor/h2/tls.sh $K > $O/tls.txt 2>/dev/null
+kill $XP 2>/dev/null
+if diff -q $O/tls.txt tests/motor/h2/tls_expected.txt >/dev/null; then echo "tls: as expected"; else echo "tls: differs"; fails=$((fails+1)); diff $O/tls.txt tests/motor/h2/tls_expected.txt | head -10; fi
 # Shadow trees: styles, slots, events across them, layout through them.
 Xvfb :88 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 & XP=$!
 build/motor/srv tests/motor/shadow 5187 & SP=$!
