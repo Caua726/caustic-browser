@@ -19,6 +19,7 @@ use "caustic-net/proto/http1.cst" as http;
 use "caustic-media/text/sfnt/woff.cst" as woff;
 use "caustic-net/proto/cookie.cst" as cookie;
 use "caustic-net/tls/trust.cst" as trust;
+use "./h2.cst" as h2;
 use "std/mem.cst" as mem;
 use "std/env.cst" as env;
 use "./file.cst" as file;
@@ -517,34 +518,34 @@ fn _head_known(f as *fetch.Fetch, r as *Resource) as void {
     r.final[i] = cast(u8, 0);
     r.head_sent = 1;
 }
-// One exchange of a script's request. Unlike fetch._once it sends no type a script did not give,
-// can be stopped at any time, and hands the answer over as it arrives. A compressed answer can
-// only be handed over whole.
-fn _script_once(f as *fetch.Fetch, u as *parsed.Url, method as *u8, deadline as i64, redir as *u8, redirmax as i64, r as *Resource) as i64 {
-    redir[0] = cast(u8, 0);
-    if (cast(i64, f.c) != 0) { conn.conn_free(f.c); f.c = cast(*conn.Conn, 0); }
-    f.tls_err = 0;
-    f.conn_err = 0;
-    f.c = fetch._connect(f, u, deadline);
-    if (cast(i64, f.c) == 0) {
-        if (f.tls_err != 0) { return fetch.FETCH_ERR_TLS; }
-        return fetch.FETCH_ERR_CONNECT;
-    }
-    let is i64 as https = parsed.url_scheme_is(u, "https");
-    // Reads only follow a wait, so this bounds a read that started and then stalled.
-    if (https == 1) { tp.set_recv_timeout(cast(*tlsc.TlsCtx, f.c.ctx).inner, 300); }
-    else { tp.set_recv_timeout(f.c, 300); }
-    let is bytes.Bytes as req with mut = bytes.bytes_new(1024);
-    if (cast(i64, req.ptr) == 0) { return fetch.FETCH_ERR_ALLOC; }
+// Takes in a whole answer that was to be kept, undone from its Content-Encoding, where f.body has it.
+fn _keep_plain(f as *fetch.Fetch) as i64 {
+    f.encoding = decode.response_encoding(&f.r);
+    if (f.encoding < 0) { return f.encoding; }
+    if (f.encoding == decode.ENC_NONE || f.encoding == decode.ENC_IDENTITY) { return 0; }
+    let is bytes.Bytes as plain with mut = bytes.bytes_new(16384);
+    if (cast(i64, plain.ptr) == 0) { return fetch.FETCH_ERR_ALLOC; }
+    let is i64 as lim with mut = f.limit;
+    if (lim <= 0) { lim = fetch.DEFAULT_LIMIT; }
+    sync.mutex_lock(&fetch._decode_lock);
+    let is i64 as dn = decode.decode_body(f.encoding, f.body.ptr, f.body.len, &plain, lim);
+    sync.mutex_unlock(&fetch._decode_lock);
+    if (dn < 0) { bytes.bytes_free(&plain); return dn; }
+    bytes.bytes_free(&f.body);
+    f.body = plain;
+    return 0;
+}
+// A request written as HTTP/1.1, whatever it goes out as.
+fn _build_request(f as *fetch.Fetch, u as *parsed.Url, method as *u8, req as *bytes.Bytes, r as *Resource) as i64 {
     let is i64 as rc with mut = 0;
     let is i64 as keepalive with mut = 0;
     if (cast(i64, f.pl) != 0) { keepalive = 1; }
-    if (http.req_for_url(&req, method, u, keepalive) < 0) { rc = fetch.FETCH_ERR_SPACE; }
-    if (rc == 0 && http.req_header(&req, "User-Agent", fetch._user_agent) < 0) { rc = fetch.FETCH_ERR_SPACE; }
+    if (http.req_for_url(req, method, u, keepalive) < 0) { rc = fetch.FETCH_ERR_SPACE; }
+    if (rc == 0 && http.req_header(req, "User-Agent", fetch._user_agent) < 0) { rc = fetch.FETCH_ERR_SPACE; }
     if (rc == 0) {
         let is *u8 as accept with mut = "*/*";
         if (cast(i64, f.req_accept) != 0) { accept = f.req_accept; }
-        if (http.req_header(&req, "Accept", accept) < 0) { rc = fetch.FETCH_ERR_SPACE; }
+        if (http.req_header(req, "Accept", accept) < 0) { rc = fetch.FETCH_ERR_SPACE; }
     }
     if (rc == 0 && cast(i64, f.req_extra) != 0) {
         let is *u8 as at with mut = f.req_extra;
@@ -552,29 +553,135 @@ fn _script_once(f as *fetch.Fetch, u as *parsed.Url, method as *u8, deadline as 
             let is i64 as nl = _strlen(at);
             let is *u8 as val = cast(*u8, cast(i64, at) + nl + 1);
             let is i64 as vl = _strlen(val);
-            if (http.req_header(&req, at, val) < 0) { rc = fetch.FETCH_ERR_SPACE; }
+            if (http.req_header(req, at, val) < 0) { rc = fetch.FETCH_ERR_SPACE; }
             at = cast(*u8, cast(i64, val) + vl + 1);
         }
     }
     if (rc == 0 && f.accept_encoding == 1 && r.req_plain == 0) {
-        if (http.req_header(&req, "Accept-Encoding", decode.ACCEPT_ENCODING) < 0) { rc = fetch.FETCH_ERR_SPACE; }
+        if (http.req_header(req, "Accept-Encoding", decode.ACCEPT_ENCODING) < 0) { rc = fetch.FETCH_ERR_SPACE; }
     }
     if (rc == 0 && cast(i64, f.jar) != 0) {
         let is [4096]u8 as ch;
         sync.mutex_lock(&fetch._jar_lock);
         let is i64 as cookies = cookie.jar_header(f.jar, u, time.unix_time(), cast(*u8, &ch), 4096);
         sync.mutex_unlock(&fetch._jar_lock);
-        if (cookies > 0 && http.req_header(&req, "Cookie", cast(*u8, &ch)) < 0) { rc = fetch.FETCH_ERR_SPACE; }
+        if (cookies > 0 && http.req_header(req, "Cookie", cast(*u8, &ch)) < 0) { rc = fetch.FETCH_ERR_SPACE; }
     }
     if (rc == 0 && cast(i64, f.req_body) != 0) {
-        if (f.req_type[0] != 0 && http.req_header(&req, "Content-Type", f.req_type) < 0) { rc = fetch.FETCH_ERR_SPACE; }
-        if (rc == 0 && http.req_header_int(&req, "Content-Length", f.req_body_n) < 0) { rc = fetch.FETCH_ERR_SPACE; }
+        if (f.req_type[0] != 0 && http.req_header(req, "Content-Type", f.req_type) < 0) { rc = fetch.FETCH_ERR_SPACE; }
+        if (rc == 0 && http.req_header_int(req, "Content-Length", f.req_body_n) < 0) { rc = fetch.FETCH_ERR_SPACE; }
+        if (rc == 0 && cast(i64, f.req_origin) != 0 && http.req_header(req, "Origin", f.req_origin) < 0) { rc = fetch.FETCH_ERR_SPACE; }
+        if (rc == 0 && cast(i64, f.req_referer) != 0 && http.req_header(req, "Referer", f.req_referer) < 0) { rc = fetch.FETCH_ERR_SPACE; }
     }
-    if (rc == 0 && http.req_end(&req) < 0) { rc = fetch.FETCH_ERR_SPACE; }
+    if (rc == 0 && http.req_end(req) < 0) { rc = fetch.FETCH_ERR_SPACE; }
     if (rc == 0 && cast(i64, f.req_body) != 0 && f.req_body_n > 0) {
-        if (bytes.bytes_append(&req, f.req_body, f.req_body_n) < 0) { rc = fetch.FETCH_ERR_SPACE; }
+        if (bytes.bytes_append(req, f.req_body, f.req_body_n) < 0) { rc = fetch.FETCH_ERR_SPACE; }
     }
-    if (rc != 0) { bytes.bytes_free(&req); return rc; }
+    return rc;
+}
+// The same exchange on a stream of an HTTP/2 connection.
+fn _h2_once(f as *fetch.Fetch, h as *h2.H2, u as *parsed.Url, method as *u8, req as *bytes.Bytes, deadline as i64, redir as *u8, redirmax as i64, r as *Resource) as i64 {
+    let is i64 as rc with mut = 0;
+    let is *h2.Stream as s = h2.start(h, req.ptr, req.len, &r.stop, deadline, &rc);
+    if (s == null) { return rc; }
+    rc = h2.wait_head(s, &r.stop, deadline, &f.r, f.hdrbuf, fetch.MAX_HEAD);
+    if (rc < 0) { h2.finish(s); return rc; }
+    f.status = f.r.status;
+    if (cast(i64, f.jar) != 0) {
+        sync.mutex_lock(&fetch._jar_lock);
+        cookie.jar_set(f.jar, &f.r, u, time.unix_time());
+        sync.mutex_unlock(&fetch._jar_lock);
+    }
+    if (http.resp_is_redirect(&f.r) == 1 && http.resp_location(&f.r, redir, redirmax) > 0) {
+        h2.finish(s);
+        return 1;
+    }
+    let is i64 as sinking = cast(i64, r.sink != 0);
+    if (sinking == 1) {
+        _head_known(f, r);
+        if (call(r.sink, r.sink_arg, 0, 0, 0) == 0) { h2.finish(s); return 0; }
+    }
+    let is i64 as enc = decode.response_encoding(&f.r);
+    if (enc < 0) { h2.finish(s); return enc; }
+    let is i64 as whole = cast(i64, sinking == 0 || (enc != decode.ENC_NONE && enc != decode.ENC_IDENTITY));
+    let is i64 as lim with mut = f.limit;
+    if (lim <= 0) { lim = fetch.DEFAULT_LIMIT; }
+    bytes.bytes_reset(&f.body);
+    let is *u8 as piece = mem.core.mmap_anon(PIECE);
+    while (1 == 1) {
+        let is i64 as n = h2.read(s, piece, PIECE, &r.stop);
+        if (n < 0) { rc = n; break; }
+        if (n == 0) { break; }
+        if (whole == 1) {
+            if (sinking == 0 && f.body.len + n > lim) { rc = fetch.FETCH_ERR_LIMIT; break; }
+            if (bytes.bytes_append(&f.body, piece, n) < 0) { rc = fetch.FETCH_ERR_LIMIT; break; }
+        }
+        else if (call(r.sink, r.sink_arg, 1, cast(i64, piece), n) == 0) { rc = ERR_STOPPED; break; }
+    }
+    mem.core.munmap(piece, PIECE);
+    h2.finish(s);
+    if (rc != 0) { return rc; }
+    if (sinking == 0) { return _keep_plain(f); }
+    if (whole == 1) {
+        let is bytes.Bytes as plain with mut = bytes.bytes_new(16384);
+        if (cast(i64, plain.ptr) == 0) { return fetch.FETCH_ERR_ALLOC; }
+        sync.mutex_lock(&fetch._decode_lock);
+        let is i64 as dn = decode.decode_body(enc, f.body.ptr, f.body.len, &plain, 1 << 32);
+        sync.mutex_unlock(&fetch._decode_lock);
+        if (dn < 0) { bytes.bytes_free(&plain); return dn; }
+        if (plain.len > 0) { call(r.sink, r.sink_arg, 1, cast(i64, plain.ptr), plain.len); }
+        bytes.bytes_free(&plain);
+    }
+    return 0;
+}
+// One exchange of a request. Unlike fetch._once it sends no type a script did not give, can be
+// stopped at any time, and hands the answer over as it arrives if there is a sink to give it to.
+// A compressed answer can only be handed over whole.
+fn _script_once(f as *fetch.Fetch, u as *parsed.Url, method as *u8, deadline as i64, redir as *u8, redirmax as i64, r as *Resource) as i64 {
+    redir[0] = cast(u8, 0);
+    if (cast(i64, f.c) != 0) { conn.conn_free(f.c); f.c = cast(*conn.Conn, 0); }
+    f.tls_err = 0;
+    f.conn_err = 0;
+    let is i64 as https = parsed.url_scheme_is(u, "https");
+    let is *h2.H2 as hc with mut = cast(*h2.H2, 0);
+    if (https == 1) {
+        let is [256]u8 as host with mut;
+        if (parsed.url_host(u, cast(*u8, &host), 256) < 0) { return fetch.FETCH_ERR_URL; }
+        let is i64 as port with mut = u.port;
+        if (port <= 0) { port = 443; }
+        let is *conn.Conn as plain_c with mut = cast(*conn.Conn, 0);
+        hc = h2.acquire(cast(*u8, &host), port, &_store, deadline, &plain_c, &f.reused, &f.conn_err, &f.tls_err);
+        if (f.tls_err != 0) { return fetch.FETCH_ERR_TLS; }
+        if (f.conn_err != 0) { return fetch.FETCH_ERR_CONNECT; }
+        f.c = plain_c;
+    }
+    if (hc == null) {
+        if (cast(i64, f.c) == 0) { f.c = fetch._connect(f, u, deadline); }
+        if (cast(i64, f.c) == 0) {
+            if (f.tls_err != 0) { return fetch.FETCH_ERR_TLS; }
+            return fetch.FETCH_ERR_CONNECT;
+        }
+        // Reads only follow a wait, so this bounds a read that started and then stalled.
+        if (https == 1) { tp.set_recv_timeout(cast(*tlsc.TlsCtx, f.c.ctx).inner, 300); }
+        else { tp.set_recv_timeout(f.c, 300); }
+    }
+    let is bytes.Bytes as req with mut = bytes.bytes_new(1024);
+    if (cast(i64, req.ptr) == 0) {
+        if (hc != null) { h2.release(hc); }
+        return fetch.FETCH_ERR_ALLOC;
+    }
+    let is i64 as rc with mut = _build_request(f, u, method, &req, r);
+    if (rc != 0) {
+        bytes.bytes_free(&req);
+        if (hc != null) { h2.release(hc); }
+        return rc;
+    }
+    if (hc != null) {
+        rc = _h2_once(f, hc, u, method, &req, deadline, redir, redirmax, r);
+        bytes.bytes_free(&req);
+        h2.release(hc);
+        return rc;
+    }
     let is i64 as sent = http.req_send(f.c, &req);
     let is i64 as want = req.len;
     bytes.bytes_free(&req);
@@ -605,6 +712,20 @@ fn _script_once(f as *fetch.Fetch, u as *parsed.Url, method as *u8, deadline as 
         http.body_drain(&bd);
         fetch._recycle(f, u, &bd);
         return 1;
+    }
+    let is i64 as sinking = cast(i64, r.sink != 0);
+    if (sinking == 0) {
+        let is i64 as lim with mut = f.limit;
+        if (lim <= 0) { lim = fetch.DEFAULT_LIMIT; }
+        bufread.br_set_deadline(&br, deadline);
+        bytes.bytes_reset(&f.body);
+        let is i64 as got = http.body_read_all(&bd, &f.body, lim);
+        if (got < 0) {
+            if (got == http.HTTP_ERR_SPACE) { return fetch.FETCH_ERR_LIMIT; }
+            return got;
+        }
+        fetch._recycle(f, u, &bd);
+        return _keep_plain(f);
     }
     _head_known(f, r);
     if (call(r.sink, r.sink_arg, 0, 0, 0) == 0) { return 0; }
@@ -653,7 +774,9 @@ fn _follow(f as *fetch.Fetch, method as *u8, target as *u8, deadline as i64, r a
     let is [MAX_URL]u8 as loc with mut;
     let is [16]u8 as m with mut;
     fetch._copy_str(cast(*u8, &m), 16, method);
-    let is i64 as same_all with mut = _same_origin(cast(*u8, &cur), r.req_from);
+    let is i64 as asked = cast(i64, cast(i64, r.req_from) != 0);
+    let is i64 as same_all with mut = 0;
+    if (asked == 1) { same_all = _same_origin(cast(*u8, &cur), r.req_from); }
     while (1 == 1) {
         f.u = parsed.url_parse(cast(*u8, &cur));
         if (f.u.ok != 0) { return fetch.FETCH_ERR_URL; }
@@ -662,12 +785,14 @@ fn _follow(f as *fetch.Fetch, method as *u8, target as *u8, deadline as i64, r a
         }
         if (fetch._seen_before(f, cast(*u8, &cur)) == 1) { return fetch.FETCH_ERR_REDIRECTS; }
         fetch._copy_str(cast(*u8, &f.final_url), MAX_URL, cast(*u8, &cur));
-        let is i64 as here = _same_origin(cast(*u8, &cur), r.req_from);
-        if (here == 0) { same_all = 0; }
-        // Cookies follow the asker's say: all the way, or only while it has not left its own origin.
-        fetch.fetch_set_jar(f, cast(*cookie.Jar, 0));
-        if (r.req_creds == 2 || (r.req_creds == 1 && same_all == 1)) { fetch.fetch_set_jar(f, &_jar); }
-        if (same_all == 0 && cast(i64, r.req_extra_away) != 0) { f.req_extra = r.req_extra_away; }
+        if (asked == 1) {
+            let is i64 as here = _same_origin(cast(*u8, &cur), r.req_from);
+            if (here == 0) { same_all = 0; }
+            // Cookies follow the asker's say: all the way, or only while it has not left its own origin.
+            fetch.fetch_set_jar(f, cast(*cookie.Jar, 0));
+            if (r.req_creds == 2 || (r.req_creds == 1 && same_all == 1)) { fetch.fetch_set_jar(f, &_jar); }
+            if (same_all == 0 && cast(i64, r.req_extra_away) != 0) { f.req_extra = r.req_extra_away; }
+        }
         let is i64 as rc with mut = _script_once(f, &f.u, cast(*u8, &m), deadline, cast(*u8, &loc), MAX_URL, r);
         if (rc < 0 && f.reused == 1 && r.head_sent == 0 && rc != ERR_STOPPED) {
             if (fetch._retryable(f, rc) == 1) {
@@ -753,11 +878,20 @@ fn _exchange(f as *fetch.Fetch, u as *u8, ctype as *u8, body as *u8, n0 as i64, 
             f.req_referer = cast(*u8, 0);
         }
         if (cast(i64, r.req_from) != 0) { rc = _follow(f, r.req_method, u, conn.deadline_in(SCRIPT_WAIT_MS), r); }
-        else { rc = fetch.fetch_method(f, r.req_method, u, conn.deadline_in(DEADLINE_MS)); }
+        else { rc = _follow(f, r.req_method, u, conn.deadline_in(DEADLINE_MS), r); }
         f.req_body = cast(*u8, 0);
     }
-    else if (cast(i64, ctype) != 0) { rc = fetch.fetch_post(f, u, ctype, body, n0, origin, referer, conn.deadline_in(DEADLINE_MS)); }
-    else { rc = fetch.fetch_get(f, u, conn.deadline_in(DEADLINE_MS)); }
+    else if (cast(i64, ctype) != 0) {
+        f.req_body = body;
+        if (cast(i64, body) == 0) { f.req_body = ""; }
+        f.req_body_n = n0;
+        f.req_type = ctype;
+        f.req_origin = origin;
+        f.req_referer = referer;
+        rc = _follow(f, "POST", u, conn.deadline_in(DEADLINE_MS), r);
+        f.req_body = cast(*u8, 0);
+    }
+    else { rc = _follow(f, "GET", u, conn.deadline_in(DEADLINE_MS), r); }
     if (rc != 0) {
         _note_failure(rc);
         r.error = fetch.fetch_err_name(rc);

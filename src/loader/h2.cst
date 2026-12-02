@@ -1,0 +1,1442 @@
+// loader/h2.cst — HTTP/2: one connection to a server, many requests on it at once.
+//
+// Each request keeps the thread it had, waiting on its own stream. One more thread to a connection
+// does all its reading and writing, because TLS has one state for both directions: a request only
+// leaves its frames in a queue. Headers are written without the dynamic table, which is allowed and
+// costs some bytes; those that come back use it, and the Huffman code, as a server pleases.
+
+use "std/mem.cst" as mem;
+use "std/sync.cst" as sync;
+use "std/thread.cst" as thread;
+use "std/time.cst" as time;
+use "caustic-net/core/conn.cst" as conn;
+use "caustic-net/core/errno.cst" as errno;
+use "caustic-net/core/bufread.cst" as bufread;
+use "caustic-net/proto/http1.cst" as http;
+use "caustic-net/transport/transport.cst" as tp;
+use "caustic-net/transport/tcp_conn.cst" as tcpc;
+use "caustic-net/tls/client.cst" as tlsc;
+use "caustic-net/tls/trust.cst" as trust;
+
+let is i64 as F_DATA with imut = 0;
+let is i64 as F_HEADERS with imut = 1;
+let is i64 as F_RST with imut = 3;
+let is i64 as F_SETTINGS with imut = 4;
+let is i64 as F_PUSH with imut = 5;
+let is i64 as F_PING with imut = 6;
+let is i64 as F_GOAWAY with imut = 7;
+let is i64 as F_WINDOW with imut = 8;
+let is i64 as F_CONT with imut = 9;
+let is i64 as MY_WINDOW with imut = 6291456;
+let is i64 as CONN_WINDOW with imut = 15728640;
+let is i64 as IDLE_MS with imut = 90000;
+let is i64 as DYN_BYTES with imut = 65536;
+let is i64 as DYN_MAX with imut = 1024;
+let is i64 as MAX_HEADER_BLOCK with imut = 1048576;
+let is i64 as ERR_STOPPED with imut = 0 - 7777;
+
+struct Stream {
+    id     as i64;
+    h      as *H2;
+    send_w as i64;
+    // What came, under the connection's lock.
+    head   as *u8;     // name: value, NUL after each
+    head_n as i64;
+    head_cap as i64;
+    nhead  as i64;
+    status as i64;
+    head_done as i64;
+    data   as *u8;
+    data_n as i64;
+    data_at as i64;
+    data_cap as i64;
+    ended  as i64;
+    err    as i64;
+    unacked as i64;
+    sig    as u32;
+    next   as *Stream;
+}
+struct DynEntry { off as i64; nn as i64; vn as i64; }
+struct H2 {
+    host   as [256]u8;
+    port   as i64;
+    c      as *conn.Conn;
+    t      as thread.Thread;
+    wake_r as i64;
+    wake_w as i64;
+    lock   as sync.Mutex;
+    out    as *u8;
+    out_n  as i64;
+    out_cap as i64;
+    next_id as i64;
+    streams as *Stream;
+    nstreams as i64;
+    refs   as i64;
+    send_w as i64;
+    peer_win as i64;
+    peer_frame as i64;
+    peer_max as i64;
+    goaway as i64;
+    dead   as i64;
+    gone   as i64;    // its thread has ended
+    recv_unacked as i64;
+    last_used as i64;
+    sig    as u32;
+    // Reading: the thread's own.
+    rb     as *u8;
+    rb_n   as i64;
+    rb_cap as i64;
+    block  as *u8;
+    block_n as i64;
+    block_cap as i64;
+    block_id as i64;
+    block_flags as i64;
+    // The decoder's table: entries oldest first from dyn_first; dyn_size in HPACK's counting.
+    dyn    as [DYN_MAX]DynEntry;
+    dyn_first as i64;
+    dyn_n  as i64;
+    dyn_size as i64;
+    dyn_limit as i64;
+    dbuf   as *u8;
+    dbuf_n as i64;
+    next   as *H2;
+}
+
+let is sync.Mutex as _reg with mut;
+let is *H2 as _conns with mut = cast(*H2, 0);
+// Who is known to answer HTTP/1.1 only, by hash; and who is being dialled, so that the second
+// request to a server waits to share the connection the first one is making.
+let is [4096]i64 as _h1_only with mut;
+let is [64]i64 as _dialing with mut;
+let is u32 as _reg_sig with mut = cast(u32, 0);
+
+let is [257]i64 as _hc with mut;
+let is [257]i64 as _hl with mut;
+let is *i32 as _ht with mut = cast(*i32, 0);
+let is i64 as _ht_n with mut = 0;
+let is sync.Mutex as _ht_lock with mut;
+let is i64 as _ht_ready with mut = 0;
+fn _huff_codes() as void {
+    _hc[0] = 8184; _hl[0] = 13;
+    _hc[1] = 8388568; _hl[1] = 23;
+    _hc[2] = 268435426; _hl[2] = 28;
+    _hc[3] = 268435427; _hl[3] = 28;
+    _hc[4] = 268435428; _hl[4] = 28;
+    _hc[5] = 268435429; _hl[5] = 28;
+    _hc[6] = 268435430; _hl[6] = 28;
+    _hc[7] = 268435431; _hl[7] = 28;
+    _hc[8] = 268435432; _hl[8] = 28;
+    _hc[9] = 16777194; _hl[9] = 24;
+    _hc[10] = 1073741820; _hl[10] = 30;
+    _hc[11] = 268435433; _hl[11] = 28;
+    _hc[12] = 268435434; _hl[12] = 28;
+    _hc[13] = 1073741821; _hl[13] = 30;
+    _hc[14] = 268435435; _hl[14] = 28;
+    _hc[15] = 268435436; _hl[15] = 28;
+    _hc[16] = 268435437; _hl[16] = 28;
+    _hc[17] = 268435438; _hl[17] = 28;
+    _hc[18] = 268435439; _hl[18] = 28;
+    _hc[19] = 268435440; _hl[19] = 28;
+    _hc[20] = 268435441; _hl[20] = 28;
+    _hc[21] = 268435442; _hl[21] = 28;
+    _hc[22] = 1073741822; _hl[22] = 30;
+    _hc[23] = 268435443; _hl[23] = 28;
+    _hc[24] = 268435444; _hl[24] = 28;
+    _hc[25] = 268435445; _hl[25] = 28;
+    _hc[26] = 268435446; _hl[26] = 28;
+    _hc[27] = 268435447; _hl[27] = 28;
+    _hc[28] = 268435448; _hl[28] = 28;
+    _hc[29] = 268435449; _hl[29] = 28;
+    _hc[30] = 268435450; _hl[30] = 28;
+    _hc[31] = 268435451; _hl[31] = 28;
+    _hc[32] = 20; _hl[32] = 6;
+    _hc[33] = 1016; _hl[33] = 10;
+    _hc[34] = 1017; _hl[34] = 10;
+    _hc[35] = 4090; _hl[35] = 12;
+    _hc[36] = 8185; _hl[36] = 13;
+    _hc[37] = 21; _hl[37] = 6;
+    _hc[38] = 248; _hl[38] = 8;
+    _hc[39] = 2042; _hl[39] = 11;
+    _hc[40] = 1018; _hl[40] = 10;
+    _hc[41] = 1019; _hl[41] = 10;
+    _hc[42] = 249; _hl[42] = 8;
+    _hc[43] = 2043; _hl[43] = 11;
+    _hc[44] = 250; _hl[44] = 8;
+    _hc[45] = 22; _hl[45] = 6;
+    _hc[46] = 23; _hl[46] = 6;
+    _hc[47] = 24; _hl[47] = 6;
+    _hc[48] = 0; _hl[48] = 5;
+    _hc[49] = 1; _hl[49] = 5;
+    _hc[50] = 2; _hl[50] = 5;
+    _hc[51] = 25; _hl[51] = 6;
+    _hc[52] = 26; _hl[52] = 6;
+    _hc[53] = 27; _hl[53] = 6;
+    _hc[54] = 28; _hl[54] = 6;
+    _hc[55] = 29; _hl[55] = 6;
+    _hc[56] = 30; _hl[56] = 6;
+    _hc[57] = 31; _hl[57] = 6;
+    _hc[58] = 92; _hl[58] = 7;
+    _hc[59] = 251; _hl[59] = 8;
+    _hc[60] = 32764; _hl[60] = 15;
+    _hc[61] = 32; _hl[61] = 6;
+    _hc[62] = 4091; _hl[62] = 12;
+    _hc[63] = 1020; _hl[63] = 10;
+    _hc[64] = 8186; _hl[64] = 13;
+    _hc[65] = 33; _hl[65] = 6;
+    _hc[66] = 93; _hl[66] = 7;
+    _hc[67] = 94; _hl[67] = 7;
+    _hc[68] = 95; _hl[68] = 7;
+    _hc[69] = 96; _hl[69] = 7;
+    _hc[70] = 97; _hl[70] = 7;
+    _hc[71] = 98; _hl[71] = 7;
+    _hc[72] = 99; _hl[72] = 7;
+    _hc[73] = 100; _hl[73] = 7;
+    _hc[74] = 101; _hl[74] = 7;
+    _hc[75] = 102; _hl[75] = 7;
+    _hc[76] = 103; _hl[76] = 7;
+    _hc[77] = 104; _hl[77] = 7;
+    _hc[78] = 105; _hl[78] = 7;
+    _hc[79] = 106; _hl[79] = 7;
+    _hc[80] = 107; _hl[80] = 7;
+    _hc[81] = 108; _hl[81] = 7;
+    _hc[82] = 109; _hl[82] = 7;
+    _hc[83] = 110; _hl[83] = 7;
+    _hc[84] = 111; _hl[84] = 7;
+    _hc[85] = 112; _hl[85] = 7;
+    _hc[86] = 113; _hl[86] = 7;
+    _hc[87] = 114; _hl[87] = 7;
+    _hc[88] = 252; _hl[88] = 8;
+    _hc[89] = 115; _hl[89] = 7;
+    _hc[90] = 253; _hl[90] = 8;
+    _hc[91] = 8187; _hl[91] = 13;
+    _hc[92] = 524272; _hl[92] = 19;
+    _hc[93] = 8188; _hl[93] = 13;
+    _hc[94] = 16380; _hl[94] = 14;
+    _hc[95] = 34; _hl[95] = 6;
+    _hc[96] = 32765; _hl[96] = 15;
+    _hc[97] = 3; _hl[97] = 5;
+    _hc[98] = 35; _hl[98] = 6;
+    _hc[99] = 4; _hl[99] = 5;
+    _hc[100] = 36; _hl[100] = 6;
+    _hc[101] = 5; _hl[101] = 5;
+    _hc[102] = 37; _hl[102] = 6;
+    _hc[103] = 38; _hl[103] = 6;
+    _hc[104] = 39; _hl[104] = 6;
+    _hc[105] = 6; _hl[105] = 5;
+    _hc[106] = 116; _hl[106] = 7;
+    _hc[107] = 117; _hl[107] = 7;
+    _hc[108] = 40; _hl[108] = 6;
+    _hc[109] = 41; _hl[109] = 6;
+    _hc[110] = 42; _hl[110] = 6;
+    _hc[111] = 7; _hl[111] = 5;
+    _hc[112] = 43; _hl[112] = 6;
+    _hc[113] = 118; _hl[113] = 7;
+    _hc[114] = 44; _hl[114] = 6;
+    _hc[115] = 8; _hl[115] = 5;
+    _hc[116] = 9; _hl[116] = 5;
+    _hc[117] = 45; _hl[117] = 6;
+    _hc[118] = 119; _hl[118] = 7;
+    _hc[119] = 120; _hl[119] = 7;
+    _hc[120] = 121; _hl[120] = 7;
+    _hc[121] = 122; _hl[121] = 7;
+    _hc[122] = 123; _hl[122] = 7;
+    _hc[123] = 32766; _hl[123] = 15;
+    _hc[124] = 2044; _hl[124] = 11;
+    _hc[125] = 16381; _hl[125] = 14;
+    _hc[126] = 8189; _hl[126] = 13;
+    _hc[127] = 268435452; _hl[127] = 28;
+    _hc[128] = 1048550; _hl[128] = 20;
+    _hc[129] = 4194258; _hl[129] = 22;
+    _hc[130] = 1048551; _hl[130] = 20;
+    _hc[131] = 1048552; _hl[131] = 20;
+    _hc[132] = 4194259; _hl[132] = 22;
+    _hc[133] = 4194260; _hl[133] = 22;
+    _hc[134] = 4194261; _hl[134] = 22;
+    _hc[135] = 8388569; _hl[135] = 23;
+    _hc[136] = 4194262; _hl[136] = 22;
+    _hc[137] = 8388570; _hl[137] = 23;
+    _hc[138] = 8388571; _hl[138] = 23;
+    _hc[139] = 8388572; _hl[139] = 23;
+    _hc[140] = 8388573; _hl[140] = 23;
+    _hc[141] = 8388574; _hl[141] = 23;
+    _hc[142] = 16777195; _hl[142] = 24;
+    _hc[143] = 8388575; _hl[143] = 23;
+    _hc[144] = 16777196; _hl[144] = 24;
+    _hc[145] = 16777197; _hl[145] = 24;
+    _hc[146] = 4194263; _hl[146] = 22;
+    _hc[147] = 8388576; _hl[147] = 23;
+    _hc[148] = 16777198; _hl[148] = 24;
+    _hc[149] = 8388577; _hl[149] = 23;
+    _hc[150] = 8388578; _hl[150] = 23;
+    _hc[151] = 8388579; _hl[151] = 23;
+    _hc[152] = 8388580; _hl[152] = 23;
+    _hc[153] = 2097116; _hl[153] = 21;
+    _hc[154] = 4194264; _hl[154] = 22;
+    _hc[155] = 8388581; _hl[155] = 23;
+    _hc[156] = 4194265; _hl[156] = 22;
+    _hc[157] = 8388582; _hl[157] = 23;
+    _hc[158] = 8388583; _hl[158] = 23;
+    _hc[159] = 16777199; _hl[159] = 24;
+    _hc[160] = 4194266; _hl[160] = 22;
+    _hc[161] = 2097117; _hl[161] = 21;
+    _hc[162] = 1048553; _hl[162] = 20;
+    _hc[163] = 4194267; _hl[163] = 22;
+    _hc[164] = 4194268; _hl[164] = 22;
+    _hc[165] = 8388584; _hl[165] = 23;
+    _hc[166] = 8388585; _hl[166] = 23;
+    _hc[167] = 2097118; _hl[167] = 21;
+    _hc[168] = 8388586; _hl[168] = 23;
+    _hc[169] = 4194269; _hl[169] = 22;
+    _hc[170] = 4194270; _hl[170] = 22;
+    _hc[171] = 16777200; _hl[171] = 24;
+    _hc[172] = 2097119; _hl[172] = 21;
+    _hc[173] = 4194271; _hl[173] = 22;
+    _hc[174] = 8388587; _hl[174] = 23;
+    _hc[175] = 8388588; _hl[175] = 23;
+    _hc[176] = 2097120; _hl[176] = 21;
+    _hc[177] = 2097121; _hl[177] = 21;
+    _hc[178] = 4194272; _hl[178] = 22;
+    _hc[179] = 2097122; _hl[179] = 21;
+    _hc[180] = 8388589; _hl[180] = 23;
+    _hc[181] = 4194273; _hl[181] = 22;
+    _hc[182] = 8388590; _hl[182] = 23;
+    _hc[183] = 8388591; _hl[183] = 23;
+    _hc[184] = 1048554; _hl[184] = 20;
+    _hc[185] = 4194274; _hl[185] = 22;
+    _hc[186] = 4194275; _hl[186] = 22;
+    _hc[187] = 4194276; _hl[187] = 22;
+    _hc[188] = 8388592; _hl[188] = 23;
+    _hc[189] = 4194277; _hl[189] = 22;
+    _hc[190] = 4194278; _hl[190] = 22;
+    _hc[191] = 8388593; _hl[191] = 23;
+    _hc[192] = 67108832; _hl[192] = 26;
+    _hc[193] = 67108833; _hl[193] = 26;
+    _hc[194] = 1048555; _hl[194] = 20;
+    _hc[195] = 524273; _hl[195] = 19;
+    _hc[196] = 4194279; _hl[196] = 22;
+    _hc[197] = 8388594; _hl[197] = 23;
+    _hc[198] = 4194280; _hl[198] = 22;
+    _hc[199] = 33554412; _hl[199] = 25;
+    _hc[200] = 67108834; _hl[200] = 26;
+    _hc[201] = 67108835; _hl[201] = 26;
+    _hc[202] = 67108836; _hl[202] = 26;
+    _hc[203] = 134217694; _hl[203] = 27;
+    _hc[204] = 134217695; _hl[204] = 27;
+    _hc[205] = 67108837; _hl[205] = 26;
+    _hc[206] = 16777201; _hl[206] = 24;
+    _hc[207] = 33554413; _hl[207] = 25;
+    _hc[208] = 524274; _hl[208] = 19;
+    _hc[209] = 2097123; _hl[209] = 21;
+    _hc[210] = 67108838; _hl[210] = 26;
+    _hc[211] = 134217696; _hl[211] = 27;
+    _hc[212] = 134217697; _hl[212] = 27;
+    _hc[213] = 67108839; _hl[213] = 26;
+    _hc[214] = 134217698; _hl[214] = 27;
+    _hc[215] = 16777202; _hl[215] = 24;
+    _hc[216] = 2097124; _hl[216] = 21;
+    _hc[217] = 2097125; _hl[217] = 21;
+    _hc[218] = 67108840; _hl[218] = 26;
+    _hc[219] = 67108841; _hl[219] = 26;
+    _hc[220] = 268435453; _hl[220] = 28;
+    _hc[221] = 134217699; _hl[221] = 27;
+    _hc[222] = 134217700; _hl[222] = 27;
+    _hc[223] = 134217701; _hl[223] = 27;
+    _hc[224] = 1048556; _hl[224] = 20;
+    _hc[225] = 16777203; _hl[225] = 24;
+    _hc[226] = 1048557; _hl[226] = 20;
+    _hc[227] = 2097126; _hl[227] = 21;
+    _hc[228] = 4194281; _hl[228] = 22;
+    _hc[229] = 2097127; _hl[229] = 21;
+    _hc[230] = 2097128; _hl[230] = 21;
+    _hc[231] = 8388595; _hl[231] = 23;
+    _hc[232] = 4194282; _hl[232] = 22;
+    _hc[233] = 4194283; _hl[233] = 22;
+    _hc[234] = 33554414; _hl[234] = 25;
+    _hc[235] = 33554415; _hl[235] = 25;
+    _hc[236] = 16777204; _hl[236] = 24;
+    _hc[237] = 16777205; _hl[237] = 24;
+    _hc[238] = 67108842; _hl[238] = 26;
+    _hc[239] = 8388596; _hl[239] = 23;
+    _hc[240] = 67108843; _hl[240] = 26;
+    _hc[241] = 134217702; _hl[241] = 27;
+    _hc[242] = 67108844; _hl[242] = 26;
+    _hc[243] = 67108845; _hl[243] = 26;
+    _hc[244] = 134217703; _hl[244] = 27;
+    _hc[245] = 134217704; _hl[245] = 27;
+    _hc[246] = 134217705; _hl[246] = 27;
+    _hc[247] = 134217706; _hl[247] = 27;
+    _hc[248] = 134217707; _hl[248] = 27;
+    _hc[249] = 268435454; _hl[249] = 28;
+    _hc[250] = 134217708; _hl[250] = 27;
+    _hc[251] = 134217709; _hl[251] = 27;
+    _hc[252] = 134217710; _hl[252] = 27;
+    _hc[253] = 134217711; _hl[253] = 27;
+    _hc[254] = 134217712; _hl[254] = 27;
+    _hc[255] = 67108846; _hl[255] = 26;
+    _hc[256] = 1073741823; _hl[256] = 30;
+}
+// A tree, as two children to a node: below 0 is a leaf, its symbol as -1 - s.
+fn _huff_ready() as void {
+    if (_ht_ready == 1) { return; }
+    sync.mutex_lock(&_ht_lock);
+    if (_ht_ready == 0) {
+        _huff_codes();
+        let is *i32 as t = cast(*i32, mem.core.mmap_anon(1024 * 8 * 2));
+        let is i64 as n with mut = 1;
+        let is i64 as s with mut = 0;
+        while (s < 257) {
+            let is i64 as at with mut = 0;
+            let is i64 as b with mut = _hl[s] - 1;
+            while (b >= 0) {
+                let is i64 as bit = (_hc[s] >> b) & 1;
+                if (b == 0) { t[at * 2 + bit] = cast(i32, 0 - 1 - s); }
+                else {
+                    if (cast(i64, t[at * 2 + bit]) == 0) { t[at * 2 + bit] = cast(i32, n); n = n + 1; }
+                    at = cast(i64, t[at * 2 + bit]);
+                }
+                b = b - 1;
+            }
+            s = s + 1;
+        }
+        _ht = t;
+        _ht_ready = 1;
+    }
+    sync.mutex_unlock(&_ht_lock);
+}
+// Decoded into out. -1 if it is not a proper code.
+fn _huff_decode(p as *u8, n as i64, out as *u8, cap as i64) as i64 {
+    _huff_ready();
+    let is i64 as at with mut = 0;
+    let is i64 as w with mut = 0;
+    let is i64 as depth with mut = 0;
+    let is i64 as ones with mut = 1;
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        let is i64 as c = cast(i64, p[i]);
+        let is i64 as b with mut = 7;
+        while (b >= 0) {
+            let is i64 as bit = (c >> b) & 1;
+            let is i64 as x = cast(i64, _ht[at * 2 + bit]);
+            if (bit == 0) { ones = 0; }
+            if (x < 0) {
+                let is i64 as sym = 0 - 1 - x;
+                if (sym == 256 || w >= cap) { return -1; }
+                out[w] = cast(u8, sym);
+                w = w + 1;
+                at = 0;
+                depth = 0;
+                ones = 1;
+            } else {
+                if (x == 0) { return -1; }
+                at = x;
+                depth = depth + 1;
+            }
+            b = b - 1;
+        }
+        i = i + 1;
+    }
+    // What is left over has to be the start of the end-of-string code: ones, fewer than a byte.
+    if (depth >= 8 || ones == 0) { return -1; }
+    return w;
+}
+
+// --- HPACK, static table ------------------------------------------------------
+let is *u8 as _STATIC with imut = ":authority||:method|GET|:method|POST|:path|/|:path|/index.html|:scheme|http|:scheme|https|:status|200|:status|204|:status|206|:status|304|:status|400|:status|404|:status|500|accept-charset||accept-encoding|gzip, deflate|accept-language||accept-ranges||accept||access-control-allow-origin||age||allow||authorization||cache-control||content-disposition||content-encoding||content-language||content-length||content-location||content-range||content-type||cookie||date||etag||expect||expires||from||host||if-match||if-modified-since||if-none-match||if-range||if-unmodified-since||last-modified||link||location||max-forwards||proxy-authenticate||proxy-authorization||range||referer||refresh||retry-after||server||set-cookie||strict-transport-security||transfer-encoding||user-agent||vary||via||www-authenticate||";
+let is [62]*u8 as _st_name with mut;
+let is [62]*u8 as _st_val with mut;
+let is i64 as _st_ready with mut = 0;
+fn _strlen(s as *u8) as i64 {
+    let is i64 as n with mut = 0;
+    while (s[n] != 0) { n = n + 1; }
+    return n;
+}
+fn _static_ready() as void {
+    if (_st_ready == 1) { return; }
+    sync.mutex_lock(&_ht_lock);
+    if (_st_ready == 0) {
+        // Written with | in the source, since \0 before a digit reads as an octal number.
+        let is i64 as len = _strlen(_STATIC);
+        let is *u8 as p with mut = mem.core.mmap_anon(len + 1);
+        let is i64 as k with mut = 0;
+        while (k < len) {
+            if (_STATIC[k] == 124) { p[k] = cast(u8, 0); } else { p[k] = _STATIC[k]; }
+            k = k + 1;
+        }
+        let is i64 as i with mut = 1;
+        while (i <= 61) {
+            _st_name[i] = p;
+            p = cast(*u8, cast(i64, p) + _strlen(p) + 1);
+            _st_val[i] = p;
+            p = cast(*u8, cast(i64, p) + _strlen(p) + 1);
+            i = i + 1;
+        }
+        _st_ready = 1;
+    }
+    sync.mutex_unlock(&_ht_lock);
+}
+// --- Decoding a header block -----------------------------------------------------
+fn _dyn_evict(h as *H2) as void {
+    while (h.dyn_n > 0 && h.dyn_size > h.dyn_limit) {
+        let is *DynEntry as e = &h.dyn[h.dyn_first];
+        h.dyn_size = h.dyn_size - (e.nn + e.vn + 32);
+        h.dyn_first = (h.dyn_first + 1) % DYN_MAX;
+        h.dyn_n = h.dyn_n - 1;
+    }
+}
+fn _dyn_add(h as *H2, name as *u8, nn as i64, val as *u8, vn as i64) as void {
+    h.dyn_size = h.dyn_size + nn + vn + 32;
+    _dyn_evict(h);
+    // Too big for the table: the table ends up empty, and that is all.
+    if (nn + vn + 32 > h.dyn_limit || h.dyn_n >= DYN_MAX) {
+        h.dyn_size = 0;
+        h.dyn_n = 0;
+        h.dyn_first = 0;
+        h.dbuf_n = 0;
+        return;
+    }
+    if (h.dbuf_n + nn + vn > DYN_BYTES) {
+        // Move what is live to the start. name and val may point into it: copy them out first.
+        let is *u8 as tmp = mem.core.mmap_anon(DYN_BYTES);
+        let is i64 as w with mut = 0;
+        let is i64 as at with mut = h.dyn_first;
+        let is i64 as k with mut = 0;
+        // The new entry was counted; those about to be kept do not include it.
+        while (k < h.dyn_n) {
+            let is *DynEntry as e = &h.dyn[at];
+            mem.core.memcpy(cast(*u8, cast(i64, tmp) + w), cast(*u8, cast(i64, h.dbuf) + e.off), e.nn + e.vn);
+            e.off = w;
+            w = w + e.nn + e.vn;
+            at = (at + 1) % DYN_MAX;
+            k = k + 1;
+        }
+        let is i64 as new_at = w;
+        mem.core.memcpy(cast(*u8, cast(i64, tmp) + w), name, nn);
+        mem.core.memcpy(cast(*u8, cast(i64, tmp) + w + nn), val, vn);
+        mem.core.memcpy(h.dbuf, tmp, w + nn + vn);
+        mem.core.munmap(tmp, DYN_BYTES);
+        h.dbuf_n = new_at;
+        let is *DynEntry as ne = &h.dyn[(h.dyn_first + h.dyn_n) % DYN_MAX];
+        ne.off = new_at;
+        ne.nn = nn;
+        ne.vn = vn;
+        h.dyn_n = h.dyn_n + 1;
+        h.dbuf_n = new_at + nn + vn;
+        return;
+    }
+    // Into a scratch copy first: name may be an older entry in the same buffer, which is not moved.
+    let is *DynEntry as e = &h.dyn[(h.dyn_first + h.dyn_n) % DYN_MAX];
+    e.off = h.dbuf_n;
+    e.nn = nn;
+    e.vn = vn;
+    mem.core.memmove(cast(*u8, cast(i64, h.dbuf) + h.dbuf_n), name, nn);
+    mem.core.memmove(cast(*u8, cast(i64, h.dbuf) + h.dbuf_n + nn), val, vn);
+    h.dbuf_n = h.dbuf_n + nn + vn;
+    h.dyn_n = h.dyn_n + 1;
+}
+fn _name_at(h as *H2, i as i64, out_n as *i64) as *u8 {
+    if (i <= 61) {
+        *out_n = _strlen(_st_name[i]);
+        return _st_name[i];
+    }
+    let is i64 as back = i - 62;
+    if (back >= h.dyn_n) { return cast(*u8, 0); }
+    let is *DynEntry as e = &h.dyn[(h.dyn_first + h.dyn_n - 1 - back) % DYN_MAX];
+    *out_n = e.nn;
+    return cast(*u8, cast(i64, h.dbuf) + e.off);
+}
+fn _val_at(h as *H2, i as i64, out_n as *i64) as *u8 {
+    if (i <= 61) {
+        *out_n = _strlen(_st_val[i]);
+        return _st_val[i];
+    }
+    let is *DynEntry as e = &h.dyn[(h.dyn_first + h.dyn_n - 1 - (i - 62)) % DYN_MAX];
+    *out_n = e.vn;
+    return cast(*u8, cast(i64, h.dbuf) + e.off + e.nn);
+}
+// An integer with this many prefix bits. -1 if it does not finish.
+fn _hint(p as *u8, n as i64, at as *i64, bits as i64) as i64 {
+    if (*at >= n) { return -1; }
+    let is i64 as mask = (1 << bits) - 1;
+    let is i64 as v with mut = cast(i64, p[*at]) & mask;
+    *at = *at + 1;
+    if (v < mask) { return v; }
+    let is i64 as m with mut = 0;
+    while (*at < n) {
+        let is i64 as b = cast(i64, p[*at]);
+        *at = *at + 1;
+        v = v + ((b & 127) << m);
+        m = m + 7;
+        if ((b & 128) == 0) { return v; }
+        if (m > 56) { return -1; }
+    }
+    return -1;
+}
+// A string, into scratch at *sw if it had to be decoded. -1 if it is malformed.
+fn _hstr(p as *u8, n as i64, at as *i64, scratch as *u8, sw as *i64, cap as i64, out as **u8) as i64 {
+    if (*at >= n) { return -1; }
+    let is i64 as huff = (cast(i64, p[*at]) >> 7) & 1;
+    let is i64 as len = _hint(p, n, at, 7);
+    if (len < 0 || *at + len > n) { return -1; }
+    let is *u8 as src = cast(*u8, cast(i64, p) + *at);
+    *at = *at + len;
+    if (huff == 0) { *out = src; return len; }
+    let is *u8 as to = cast(*u8, cast(i64, scratch) + *sw);
+    let is i64 as w = _huff_decode(src, len, to, cap - *sw);
+    if (w < 0) { return -1; }
+    *sw = *sw + w;
+    *out = to;
+    return w;
+}
+fn _emit_header(s as *Stream, name as *u8, nn as i64, val as *u8, vn as i64) as void {
+    if (s == null) { return; }
+    if (nn == 7 && name[0] == 58 && name[1] == 115 && name[2] == 116) {
+        // :status
+        let is i64 as v with mut = 0;
+        let is i64 as i with mut = 0;
+        while (i < vn) { v = v * 10 + cast(i64, val[i]) - 48; i = i + 1; }
+        s.status = v;
+        return;
+    }
+    if (nn > 0 && name[0] == 58) { return; }
+    let is i64 as need = nn + vn + 3;
+    if (s.head_n + need > s.head_cap) {
+        let is i64 as cap with mut = 8192;
+        while (cap < (s.head_n + need) * 2) { cap = cap * 2; }
+        let is *u8 as b = mem.core.mmap_anon(cap);
+        if (s.head_n > 0) { mem.core.memcpy(b, s.head, s.head_n); }
+        if (s.head_cap > 0) { mem.core.munmap(s.head, s.head_cap); }
+        s.head = b;
+        s.head_cap = cap;
+    }
+    let is *u8 as to = cast(*u8, cast(i64, s.head) + s.head_n);
+    mem.core.memcpy(to, name, nn);
+    to[nn] = cast(u8, 58);
+    to[nn + 1] = cast(u8, 32);
+    mem.core.memcpy(cast(*u8, cast(i64, to) + nn + 2), val, vn);
+    to[nn + 2 + vn] = cast(u8, 0);
+    s.head_n = s.head_n + need;
+    s.nhead = s.nhead + 1;
+}
+// 0, or a connection error: the table cannot be trusted from here on.
+fn _decode_block(h as *H2, s as *Stream, p as *u8, n as i64) as i64 {
+    _static_ready();
+    // A Huffman string gets at most 8/5 longer.
+    let is i64 as cap = n * 2 + 64;
+    let is *u8 as scratch = mem.core.mmap_anon(cap);
+    let is i64 as at with mut = 0;
+    let is i64 as rc with mut = 0;
+    while (at < n && rc == 0) {
+        let is i64 as sw with mut = 0;
+        let is i64 as c = cast(i64, p[at]);
+        if ((c & 128) != 0) {
+            let is i64 as i = _hint(p, n, &at, 7);
+            if (i <= 0) { rc = -1; break; }
+            let is i64 as nn with mut = 0;
+            let is i64 as vn with mut = 0;
+            let is *u8 as nm = _name_at(h, i, &nn);
+            if (cast(i64, nm) == 0) { rc = -1; break; }
+            let is *u8 as vl = _val_at(h, i, &vn);
+            _emit_header(s, nm, nn, vl, vn);
+        } else if ((c & 224) == 32) {
+            let is i64 as size = _hint(p, n, &at, 5);
+            if (size < 0 || size > 4096) { rc = -1; break; }
+            h.dyn_limit = size;
+            _dyn_evict(h);
+        } else {
+            let is i64 as add = cast(i64, (c & 192) == 64);
+            let is i64 as bits with mut = 4;
+            if (add == 1) { bits = 6; }
+            let is i64 as i = _hint(p, n, &at, bits);
+            if (i < 0) { rc = -1; break; }
+            let is *u8 as nm with mut = cast(*u8, 0);
+            let is i64 as nn with mut = 0;
+            if (i == 0) {
+                nn = _hstr(p, n, &at, scratch, &sw, cap, &nm);
+                if (nn < 0) { rc = -1; break; }
+            } else {
+                nm = _name_at(h, i, &nn);
+                if (cast(i64, nm) == 0) { rc = -1; break; }
+            }
+            let is *u8 as vl with mut = cast(*u8, 0);
+            let is i64 as vn = _hstr(p, n, &at, scratch, &sw, cap, &vl);
+            if (vn < 0) { rc = -1; break; }
+            _emit_header(s, nm, nn, vl, vn);
+            if (add == 1) { _dyn_add(h, nm, nn, vl, vn); }
+        }
+    }
+    mem.core.munmap(scratch, cap);
+    return rc;
+}
+// --- Writing ---------------------------------------------------------------------
+fn _out_room(h as *H2, n as i64) as void {
+    if (h.out_n + n <= h.out_cap) { return; }
+    let is i64 as cap with mut = 65536;
+    while (cap < (h.out_n + n) * 2) { cap = cap * 2; }
+    let is *u8 as b = mem.core.mmap_anon(cap);
+    if (h.out_n > 0) { mem.core.memcpy(b, h.out, h.out_n); }
+    if (h.out_cap > 0) { mem.core.munmap(h.out, h.out_cap); }
+    h.out = b;
+    h.out_cap = cap;
+}
+// With the lock held. Then _wake.
+fn _frame(h as *H2, ftype as i64, flags as i64, id as i64, p as *u8, n as i64) as void {
+    _out_room(h, n + 9);
+    let is *u8 as o = cast(*u8, cast(i64, h.out) + h.out_n);
+    o[0] = cast(u8, (n >> 16) & 255);
+    o[1] = cast(u8, (n >> 8) & 255);
+    o[2] = cast(u8, n & 255);
+    o[3] = cast(u8, ftype);
+    o[4] = cast(u8, flags);
+    o[5] = cast(u8, (id >> 24) & 127);
+    o[6] = cast(u8, (id >> 16) & 255);
+    o[7] = cast(u8, (id >> 8) & 255);
+    o[8] = cast(u8, id & 255);
+    if (n > 0) { mem.core.memcpy(cast(*u8, cast(i64, o) + 9), p, n); }
+    h.out_n = h.out_n + n + 9;
+}
+fn _wake(h as *H2) as void {
+    let is u8 as one = cast(u8, 1);
+    syscall(1, h.wake_w, cast(i64, &one), 1);
+}
+fn _be32(p as *u8, v as i64) as void {
+    p[0] = cast(u8, (v >> 24) & 255);
+    p[1] = cast(u8, (v >> 16) & 255);
+    p[2] = cast(u8, (v >> 8) & 255);
+    p[3] = cast(u8, v & 255);
+}
+fn _window(h as *H2, id as i64, n as i64) as void {
+    let is [4]u8 as b with mut;
+    _be32(cast(*u8, &b), n);
+    _frame(h, F_WINDOW, 0, id, cast(*u8, &b), 4);
+}
+fn _flush(h as *H2) as i64 {
+    sync.mutex_lock(&h.lock);
+    let is *u8 as p = h.out;
+    let is i64 as n = h.out_n;
+    let is i64 as cap = h.out_cap;
+    h.out = cast(*u8, 0);
+    h.out_n = 0;
+    h.out_cap = 0;
+    sync.mutex_unlock(&h.lock);
+    if (n > 0) {
+        let is i64 as rc = conn.conn_write_all(h.c, p, n);
+        mem.core.munmap(p, cap);
+        if (rc < 0) { return rc; }
+    } else if (cap > 0) { mem.core.munmap(p, cap); }
+    return 0;
+}
+// --- Reading ---------------------------------------------------------------------
+fn _find(h as *H2, id as i64) as *Stream {
+    let is *Stream as s with mut = h.streams;
+    while (s != null) {
+        if (s.id == id) { return s; }
+        s = s.next;
+    }
+    return cast(*Stream, 0);
+}
+fn _tell(s as *Stream) as void {
+    s.sig = s.sig + cast(u32, 1);
+    thread.futex_wake_all(&s.sig);
+}
+fn _tell_conn(h as *H2) as void {
+    h.sig = h.sig + cast(u32, 1);
+    thread.futex_wake_all(&h.sig);
+}
+fn _fail_all(h as *H2, above as i64, rc as i64) as void {
+    let is *Stream as s with mut = h.streams;
+    while (s != null) {
+        if (s.id > above && s.ended == 0) {
+            s.err = rc;
+            _tell(s);
+        }
+        s = s.next;
+    }
+}
+fn _got_block(h as *H2, id as i64, flags as i64) as i64 {
+    let is *Stream as s with mut = _find(h, id);
+    if (s != null) {
+        // A 1xx is a head before the head, and only says to wait. Trailers are of no use here.
+        if (s.head_done == 1) { s = cast(*Stream, 0); }
+    }
+    let is i64 as rc = _decode_block(h, s, h.block, h.block_n);
+    h.block_n = 0;
+    if (rc != 0) { return rc; }
+    let is *Stream as st = _find(h, id);
+    if (st != null) {
+        if (st.head_done == 0) {
+            if (st.status >= 100 && st.status < 200 && st.status != 101) {
+                st.status = 0;
+                st.head_n = 0;
+                st.nhead = 0;
+            }
+            else if (st.status != 0) { st.head_done = 1; }
+            else { st.err = 0 - 1; }
+        }
+        if ((flags & 1) != 0) { st.ended = 1; }
+        _tell(st);
+    }
+    return 0;
+}
+fn _block_add(h as *H2, p as *u8, n as i64) as i64 {
+    if (h.block_n + n > MAX_HEADER_BLOCK) { return -1; }
+    if (h.block_n + n > h.block_cap) {
+        let is i64 as cap with mut = 65536;
+        while (cap < (h.block_n + n) * 2) { cap = cap * 2; }
+        let is *u8 as b = mem.core.mmap_anon(cap);
+        if (h.block_n > 0) { mem.core.memcpy(b, h.block, h.block_n); }
+        if (h.block_cap > 0) { mem.core.munmap(h.block, h.block_cap); }
+        h.block = b;
+        h.block_cap = cap;
+    }
+    mem.core.memcpy(cast(*u8, cast(i64, h.block) + h.block_n), p, n);
+    h.block_n = h.block_n + n;
+    return 0;
+}
+fn _rd32(p as *u8) as i64 {
+    return (cast(i64, p[0]) << 24) | (cast(i64, p[1]) << 16) | (cast(i64, p[2]) << 8) | cast(i64, p[3]);
+}
+fn _got_settings(h as *H2, p as *u8, n as i64) as void {
+    let is i64 as i with mut = 0;
+    while (i + 6 <= n) {
+        let is i64 as k = (cast(i64, p[i]) << 8) | cast(i64, p[i + 1]);
+        let is i64 as v = _rd32(cast(*u8, cast(i64, p) + i + 2));
+        if (k == 3) { h.peer_max = v; }
+        if (k == 4) {
+            let is i64 as d = v - h.peer_win;
+            h.peer_win = v;
+            let is *Stream as s with mut = h.streams;
+            while (s != null) { s.send_w = s.send_w + d; s = s.next; }
+        }
+        if (k == 5) { h.peer_frame = v; }
+        i = i + 6;
+    }
+    _frame(h, F_SETTINGS, 1, 0, cast(*u8, 0), 0);
+    _tell_conn(h);
+}
+// One frame, with the lock held. 0, or the connection is no good.
+fn _got_frame(h as *H2, ft as i64, flags as i64, id as i64, p0 as *u8, n0 as i64) as i64 {
+    let is *u8 as p with mut = p0;
+    let is i64 as n with mut = n0;
+    if (h.block_id != 0 && ft != F_CONT) { return -1; }
+    if (ft == F_DATA) {
+        h.recv_unacked = h.recv_unacked + n;
+        if ((flags & 8) != 0) {
+            if (n < 1) { return -1; }
+            let is i64 as pad = cast(i64, p[0]);
+            if (pad + 1 > n) { return -1; }
+            p = cast(*u8, cast(i64, p) + 1);
+            n = n - 1 - pad;
+        }
+        let is *Stream as s = _find(h, id);
+        if (s != null) {
+            if (n > 0) {
+                if (s.data_n + n > s.data_cap) {
+                    let is i64 as live = s.data_n - s.data_at;
+                    let is i64 as cap with mut = 65536;
+                    while (cap < (live + n) * 2) { cap = cap * 2; }
+                    let is *u8 as b = mem.core.mmap_anon(cap);
+                    if (live > 0) { mem.core.memcpy(b, cast(*u8, cast(i64, s.data) + s.data_at), live); }
+                    if (s.data_cap > 0) { mem.core.munmap(s.data, s.data_cap); }
+                    s.data = b;
+                    s.data_cap = cap;
+                    s.data_at = 0;
+                    s.data_n = live;
+                }
+                mem.core.memcpy(cast(*u8, cast(i64, s.data) + s.data_n), p, n);
+                s.data_n = s.data_n + n;
+            }
+            // The stream's window opens as its bytes are taken, so one nobody reads stops at
+            // the window. Padding is nobody's to take.
+            s.unacked = s.unacked + n0 - n;
+            if ((flags & 1) != 0) { s.ended = 1; }
+            _tell(s);
+        }
+        if (h.recv_unacked > CONN_WINDOW / 4) {
+            _window(h, 0, h.recv_unacked);
+            h.recv_unacked = 0;
+        }
+        return 0;
+    }
+    if (ft == F_HEADERS) {
+        if ((flags & 8) != 0) {
+            if (n < 1) { return -1; }
+            let is i64 as pad = cast(i64, p[0]);
+            if (pad + 1 > n) { return -1; }
+            p = cast(*u8, cast(i64, p) + 1);
+            n = n - 1 - pad;
+        }
+        if ((flags & 32) != 0) {
+            if (n < 5) { return -1; }
+            p = cast(*u8, cast(i64, p) + 5);
+            n = n - 5;
+        }
+        if (_block_add(h, p, n) != 0) { return -1; }
+        if ((flags & 4) != 0) { return _got_block(h, id, flags); }
+        h.block_id = id;
+        h.block_flags = flags;
+        return 0;
+    }
+    if (ft == F_CONT) {
+        if (h.block_id != id || id == 0) { return -1; }
+        if (_block_add(h, p, n) != 0) { return -1; }
+        if ((flags & 4) != 0) {
+            h.block_id = 0;
+            return _got_block(h, id, h.block_flags);
+        }
+        return 0;
+    }
+    if (ft == F_RST) {
+        let is *Stream as s = _find(h, id);
+        if (s != null && s.ended == 0) {
+            // NO_ERROR after the whole answer means "no need to finish sending"; what came stands.
+            if (s.head_done == 1 && n == 4 && _rd32(p) == 0) { s.ended = 1; }
+            else { s.err = 0 - errno.ECONNRESET; }
+            _tell(s);
+        }
+        return 0;
+    }
+    if (ft == F_SETTINGS) {
+        if ((flags & 1) == 0) { _got_settings(h, p, n); }
+        return 0;
+    }
+    if (ft == F_PING) {
+        if ((flags & 1) == 0 && n == 8) { _frame(h, F_PING, 1, 0, p, 8); }
+        return 0;
+    }
+    if (ft == F_GOAWAY) {
+        if (n < 8) { return -1; }
+        h.goaway = 1;
+        _fail_all(h, _rd32(p) & 2147483647, 0 - errno.ECONNRESET);
+        return 0;
+    }
+    if (ft == F_WINDOW) {
+        if (n != 4) { return -1; }
+        let is i64 as d = _rd32(p) & 2147483647;
+        if (id == 0) { h.send_w = h.send_w + d; }
+        else {
+            let is *Stream as s = _find(h, id);
+            if (s != null) { s.send_w = s.send_w + d; _tell(s); }
+        }
+        _tell_conn(h);
+        return 0;
+    }
+    if (ft == F_PUSH) { return -1; }
+    return 0;
+}
+fn _frames(h as *H2) as i64 {
+    let is i64 as at with mut = 0;
+    sync.mutex_lock(&h.lock);
+    let is i64 as rc with mut = 0;
+    while (rc == 0 && h.rb_n - at >= 9) {
+        let is *u8 as f = cast(*u8, cast(i64, h.rb) + at);
+        let is i64 as n = (cast(i64, f[0]) << 16) | (cast(i64, f[1]) << 8) | cast(i64, f[2]);
+        if (n > 1048576) { rc = -1; break; }
+        if (h.rb_n - at < 9 + n) {
+            if (9 + n > h.rb_cap) {
+                let is i64 as cap with mut = h.rb_cap * 2;
+                while (cap < 9 + n) { cap = cap * 2; }
+                let is *u8 as b = mem.core.mmap_anon(cap);
+                mem.core.memcpy(b, f, h.rb_n - at);
+                mem.core.munmap(h.rb, h.rb_cap);
+                h.rb = b;
+                h.rb_cap = cap;
+                h.rb_n = h.rb_n - at;
+                at = 0;
+            }
+            break;
+        }
+        let is i64 as id = _rd32(cast(*u8, cast(i64, f) + 5)) & 2147483647;
+        rc = _got_frame(h, cast(i64, f[3]), cast(i64, f[4]), id, cast(*u8, cast(i64, f) + 9), n);
+        at = at + 9 + n;
+    }
+    sync.mutex_unlock(&h.lock);
+    if (at > 0) {
+        let is i64 as left = h.rb_n - at;
+        if (left > 0) { mem.core.memmove(h.rb, cast(*u8, cast(i64, h.rb) + at), left); }
+        h.rb_n = left;
+    }
+    return rc;
+}
+fn _thread(arg as i64) as i64 {
+    let is *H2 as h = cast(*H2, arg);
+    let is *tlsc.TlsCtx as t = cast(*tlsc.TlsCtx, h.c.ctx);
+    let is i64 as fd = tcpc.conn_fd(t.inner);
+    h.rb_cap = 262144;
+    h.rb = mem.core.mmap_anon(h.rb_cap);
+    while (1 == 1) {
+        if (_flush(h) < 0) { break; }
+        let is i64 as can with mut = cast(i64, t.rpos < t.rlen || t.saw_close == 1 || bufread.br_buffered(&t.br) > 0);
+        if (can == 0) {
+            let is [2]i64 as pf with mut;
+            pf[0] = fd | (1 << 32);
+            pf[1] = h.wake_r | (1 << 32);
+            let is i64 as pr = syscall(7, cast(i64, &pf), 2, 1000);
+            if (pr > 0) {
+                if (((pf[1] >> 48) & 65535) != 0) {
+                    let is [64]u8 as junk with mut;
+                    syscall(0, h.wake_r, cast(i64, &junk), 64);
+                }
+                if (((pf[0] >> 48) & 65535) != 0) { can = 1; }
+            }
+            // Nothing asked of it for a while: it goes, and the next request makes another.
+            if (h.nstreams == 0 && time.now_ms() - h.last_used > IDLE_MS) { break; }
+            if (h.goaway == 1 && h.nstreams == 0) { break; }
+        }
+        if (can == 0) { continue; }
+        if (h.rb_n == h.rb_cap) { break; }
+        let is i64 as n = conn.conn_read(h.c, cast(*u8, cast(i64, h.rb) + h.rb_n), h.rb_cap - h.rb_n);
+        if (n == 0 - errno.EINTR) { continue; }
+        if (n <= 0) { break; }
+        h.rb_n = h.rb_n + n;
+        if (_frames(h) != 0) { break; }
+    }
+    sync.mutex_lock(&h.lock);
+    h.dead = 1;
+    _fail_all(h, 0, 0 - errno.ECONNRESET);
+    _tell_conn(h);
+    sync.mutex_unlock(&h.lock);
+    conn.conn_free(h.c);
+    mem.core.munmap(h.rb, h.rb_cap);
+    if (h.block_cap > 0) { mem.core.munmap(h.block, h.block_cap); }
+    mem.core.munmap(h.dbuf, DYN_BYTES);
+    h.gone = 1;
+    return 0;
+}
+// --- For the requests ---------------------------------------------------------------
+fn _key(host as *u8, port as i64) as i64 {
+    let is i64 as k with mut = 1469598103934665603;
+    let is i64 as i with mut = 0;
+    while (host[i] != 0) { k = (k ^ cast(i64, host[i])) * 1099511628211; i = i + 1; }
+    k = (k ^ port) * 1099511628211;
+    if (k == 0) { k = 1; }
+    return k;
+}
+fn _same_host(a as *u8, b as *u8) as i64 {
+    let is i64 as i with mut = 0;
+    while (a[i] != 0 && a[i] == b[i]) { i = i + 1; }
+    return cast(i64, a[i] == b[i]);
+}
+// Lets go of the connections that have ended and that nobody holds. With _reg held.
+fn _sweep() as void {
+    let is **H2 as at with mut = &_conns;
+    while (*at != null) {
+        let is *H2 as h = *at;
+        if (h.gone == 1 && h.refs == 0) {
+            *at = h.next;
+            thread.join(&h.t);
+            syscall(3, h.wake_r);
+            syscall(3, h.wake_w);
+            if (h.out_cap > 0) { mem.core.munmap(h.out, h.out_cap); }
+            mem.core.munmap(cast(*u8, h), sizeof(H2));
+        } else {
+            at = &h.next;
+        }
+    }
+}
+fn _new(host as *u8, port as i64, c as *conn.Conn) as *H2 {
+    let is *H2 as h = cast(*H2, mem.core.mmap_anon(sizeof(H2)));
+    let is i64 as i with mut = 0;
+    while (i < 255 && host[i] != 0) { h.host[i] = host[i]; i = i + 1; }
+    h.port = port;
+    h.c = c;
+    h.next_id = 1;
+    h.send_w = 65535;
+    h.peer_win = 65535;
+    h.peer_frame = 16384;
+    h.peer_max = 100;
+    h.dyn_limit = 4096;
+    h.dbuf = mem.core.mmap_anon(DYN_BYTES);
+    h.last_used = time.now_ms();
+    let is [2]i32 as p with mut;
+    syscall(293, cast(i64, &p), 2048 | 524288);
+    h.wake_r = cast(i64, p[0]);
+    h.wake_w = cast(i64, p[1]);
+    // The opening: its magic, then what this end wants.
+    let is *u8 as magic = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    _out_room(h, 256);
+    mem.core.memcpy(h.out, magic, 24);
+    h.out_n = 24;
+    let is [18]u8 as st with mut;
+    st[0] = cast(u8, 0); st[1] = cast(u8, 2); _be32(cast(*u8, &st[2]), 0);
+    st[6] = cast(u8, 0); st[7] = cast(u8, 3); _be32(cast(*u8, &st[8]), 256);
+    st[12] = cast(u8, 0); st[13] = cast(u8, 4); _be32(cast(*u8, &st[14]), MY_WINDOW);
+    _frame(h, F_SETTINGS, 0, 0, cast(*u8, &st), 18);
+    _window(h, 0, CONN_WINDOW - 65535);
+    return h;
+}
+// The connection to this server, or null with *use set to a plain connection to speak HTTP/1.1 on,
+// or with neither when it is known to speak only that. *err when it could not be reached.
+fn acquire(host as *u8, port as i64, store as *trust.TrustStore, deadline as i64, use_c as **conn.Conn, reused as *i64, conn_err as *i64, tls_err as *i64) as *H2 {
+    *use_c = cast(*conn.Conn, 0);
+    *reused = 0;
+    let is i64 as k = _key(host, port);
+    let is i64 as slot = (k >> 7) & 4095;
+    while (1 == 1) {
+        sync.mutex_lock(&_reg);
+        _sweep();
+        if (_h1_only[slot] == k) {
+            sync.mutex_unlock(&_reg);
+            return cast(*H2, 0);
+        }
+        let is *H2 as h with mut = _conns;
+        while (h != null) {
+            if (h.dead == 0 && h.goaway == 0 && h.port == port && _same_host(cast(*u8, &h.host), host) == 1) {
+                h.refs = h.refs + 1;
+                sync.mutex_unlock(&_reg);
+                *reused = 1;
+                return h;
+            }
+            h = h.next;
+        }
+        let is i64 as i with mut = 0;
+        let is i64 as dialling with mut = 0;
+        let is i64 as free with mut = 0 - 1;
+        while (i < 64) {
+            if (_dialing[i] == k) { dialling = 1; }
+            if (_dialing[i] == 0 && free < 0) { free = i; }
+            i = i + 1;
+        }
+        if (dialling == 0 && free >= 0) {
+            _dialing[free] = k;
+            sync.mutex_unlock(&_reg);
+            let is *conn.Conn as raw = tp.dial_host(host, port);
+            let is *conn.Conn as sec with mut = cast(*conn.Conn, 0);
+            if (cast(i64, raw) == 0) { *conn_err = tp.dial_host_err(); }
+            else {
+                let is i64 as secs with mut = 30;
+                let is i64 as left = conn.deadline_remaining(deadline);
+                if (deadline > 0) {
+                    secs = (left + 999) / 1000;
+                    if (secs < 1) { secs = 1; }
+                    if (secs > 300) { secs = 300; }
+                }
+                tp.set_recv_timeout(raw, secs);
+                tp.set_send_timeout(raw, secs);
+                tp.set_nodelay(raw);
+                sec = tlsc.tls_client_h2(raw, host, store);
+                if (cast(i64, sec) == 0) { *tls_err = tlsc.tls_last_err(); }
+                else {
+                    // A read starts only when there is something to read: this bounds one that then stalls.
+                    let is *tlsc.TlsCtx as tc = cast(*tlsc.TlsCtx, sec.ctx);
+                    tp.set_recv_timeout(tc.inner, 60);
+                    tp.set_send_timeout(tc.inner, 60);
+                }
+            }
+            sync.mutex_lock(&_reg);
+            _dialing[free] = 0;
+            let is *H2 as made with mut = cast(*H2, 0);
+            if (cast(i64, sec) != 0) {
+                let is *u8 as alpn = tlsc.tls_alpn(sec);
+                if (alpn[0] == 104 && alpn[1] == 50 && alpn[2] == 0) {
+                    made = _new(host, port, sec);
+                    made.refs = 1;
+                    made.next = _conns;
+                    _conns = made;
+                    thread.spawn(&made.t, cast(*u8, fn_ptr(_thread)), cast(i64, made));
+                } else {
+                    _h1_only[slot] = k;
+                    *use_c = sec;
+                }
+            }
+            _reg_sig = _reg_sig + cast(u32, 1);
+            sync.mutex_unlock(&_reg);
+            thread.futex_wake_all(&_reg_sig);
+            return made;
+        }
+        let is u32 as seen = _reg_sig;
+        sync.mutex_unlock(&_reg);
+        if (deadline > 0 && conn.deadline_expired(deadline) == 1) { *conn_err = 0 - errno.ETIMEDOUT; return cast(*H2, 0); }
+        _wait_u32(&_reg_sig, seen, 200);
+    }
+    return cast(*H2, 0);
+}
+fn release(h as *H2) as void {
+    sync.mutex_lock(&_reg);
+    h.refs = h.refs - 1;
+    sync.mutex_unlock(&_reg);
+}
+fn _wait_u32(addr as *u32, seen as u32, ms as i64) as void {
+    let is [2]i64 as ts with mut;
+    ts[0] = ms / 1000;
+    ts[1] = (ms % 1000) * 1000000;
+    // FUTEX_WAIT_PRIVATE, which returns early on a change or at the time given.
+    syscall(202, cast(i64, addr), 128, cast(i64, seen), cast(i64, &ts), 0, 0);
+}
+fn _hpack_int(o as *u8, at as i64, prefix as i64, bits as i64, v as i64) as i64 {
+    let is i64 as mask = (1 << bits) - 1;
+    if (v < mask) { o[at] = cast(u8, prefix | v); return at + 1; }
+    o[at] = cast(u8, prefix | mask);
+    let is i64 as w with mut = at + 1;
+    let is i64 as left with mut = v - mask;
+    while (left >= 128) {
+        o[w] = cast(u8, (left & 127) | 128);
+        w = w + 1;
+        left = left >> 7;
+    }
+    o[w] = cast(u8, left);
+    return w + 1;
+}
+// A literal not to be kept in any table: name lower case, as HTTP/2 requires.
+fn _hpack_lit(o as *u8, at0 as i64, name as *u8, nn as i64, val as *u8, vn as i64) as i64 {
+    let is i64 as at with mut = at0;
+    o[at] = cast(u8, 0);
+    at = at + 1;
+    at = _hpack_int(o, at, 0, 7, nn);
+    let is i64 as i with mut = 0;
+    while (i < nn) {
+        let is i64 as c = cast(i64, name[i]);
+        if (c >= 65 && c <= 90) { o[at] = cast(u8, c + 32); }
+        else { o[at] = name[i]; }
+        at = at + 1;
+        i = i + 1;
+    }
+    at = _hpack_int(o, at, 0, 7, vn);
+    if (vn > 0) { mem.core.memcpy(cast(*u8, cast(i64, o) + at), val, vn); }
+    return at + vn;
+}
+fn _name_is(n as *u8, len as i64, w as *u8) as i64 {
+    let is i64 as i with mut = 0;
+    while (i < len) {
+        let is i64 as c with mut = cast(i64, n[i]);
+        if (c >= 65 && c <= 90) { c = c + 32; }
+        if (w[i] == 0 || c != cast(i64, w[i])) { return 0; }
+        i = i + 1;
+    }
+    return cast(i64, w[len] == 0);
+}
+// A request written for HTTP/1.1, sent as this: its first line and its headers become a block,
+// what follows its blank line is the body. *rc when it could not be.
+fn start(h as *H2, req as *u8, n as i64, r_stop as *i64, deadline as i64, rc as *i64) as *Stream {
+    let is i64 as cap = n * 2 + 256;
+    let is *u8 as o = mem.core.mmap_anon(cap);
+    let is i64 as sp1 with mut = 0;
+    while (sp1 < n && req[sp1] != 32) { sp1 = sp1 + 1; }
+    let is i64 as sp2 with mut = sp1 + 1;
+    while (sp2 < n && req[sp2] != 32) { sp2 = sp2 + 1; }
+    let is i64 as eol with mut = sp2;
+    while (eol < n && req[eol] != 13) { eol = eol + 1; }
+    // The fields the block starts with have to come first, so the host is found ahead of them.
+    let is i64 as at with mut = eol + 2;
+    let is *u8 as auth with mut = cast(*u8, "");
+    let is i64 as auth_n with mut = 0;
+    while (at < n && req[at] != 13) {
+        let is i64 as c with mut = at;
+        while (req[c] != 58) { c = c + 1; }
+        let is i64 as v with mut = c + 1;
+        while (req[v] == 32) { v = v + 1; }
+        let is i64 as e with mut = v;
+        while (req[e] != 13) { e = e + 1; }
+        if (_name_is(cast(*u8, cast(i64, req) + at), c - at, "host") == 1) {
+            auth = cast(*u8, cast(i64, req) + v);
+            auth_n = e - v;
+        }
+        at = e + 2;
+    }
+    let is i64 as body_at = at + 2;
+    let is i64 as w with mut = 0;
+    w = _hpack_lit(o, w, ":method", 7, req, sp1);
+    w = _hpack_lit(o, w, ":scheme", 7, "https", 5);
+    w = _hpack_lit(o, w, ":authority", 10, auth, auth_n);
+    w = _hpack_lit(o, w, ":path", 5, cast(*u8, cast(i64, req) + sp1 + 1), sp2 - sp1 - 1);
+    at = eol + 2;
+    while (at < n && req[at] != 13) {
+        let is i64 as c with mut = at;
+        while (req[c] != 58) { c = c + 1; }
+        let is i64 as v with mut = c + 1;
+        while (req[v] == 32) { v = v + 1; }
+        let is i64 as e with mut = v;
+        while (req[e] != 13) { e = e + 1; }
+        let is *u8 as nm = cast(*u8, cast(i64, req) + at);
+        let is i64 as nl = c - at;
+        if (_name_is(nm, nl, "host") == 0 && _name_is(nm, nl, "connection") == 0 && _name_is(nm, nl, "keep-alive") == 0 && _name_is(nm, nl, "proxy-connection") == 0 && _name_is(nm, nl, "transfer-encoding") == 0 && _name_is(nm, nl, "upgrade") == 0 && _name_is(nm, nl, "te") == 0) {
+            w = _hpack_lit(o, w, nm, nl, cast(*u8, cast(i64, req) + v), e - v);
+        }
+        at = e + 2;
+    }
+    let is i64 as body_n = n - body_at;
+    let is *Stream as s = cast(*Stream, mem.core.mmap_anon(sizeof(Stream)));
+    s.h = h;
+    sync.mutex_lock(&h.lock);
+    // No more at once than the server allows.
+    while (h.nstreams >= h.peer_max && h.dead == 0 && h.goaway == 0) {
+        let is u32 as seen = h.sig;
+        sync.mutex_unlock(&h.lock);
+        if ((deadline > 0 && conn.deadline_expired(deadline) == 1) || *r_stop != 0) {
+            mem.core.munmap(o, cap);
+            mem.core.munmap(cast(*u8, s), sizeof(Stream));
+            *rc = 0 - errno.ETIMEDOUT;
+            return cast(*Stream, 0);
+        }
+        _wait_u32(&h.sig, seen, 100);
+        sync.mutex_lock(&h.lock);
+    }
+    if (h.dead == 1 || h.goaway == 1) {
+        sync.mutex_unlock(&h.lock);
+        mem.core.munmap(o, cap);
+        mem.core.munmap(cast(*u8, s), sizeof(Stream));
+        *rc = 0 - errno.ECONNRESET;
+        return cast(*Stream, 0);
+    }
+    s.id = h.next_id;
+    h.next_id = h.next_id + 2;
+    s.send_w = h.peer_win;
+    s.next = h.streams;
+    h.streams = s;
+    h.nstreams = h.nstreams + 1;
+    h.last_used = time.now_ms();
+    // Headers: as one block, split only by the size of a frame.
+    let is i64 as first with mut = 1;
+    let is i64 as off with mut = 0;
+    let is i64 as fmax = h.peer_frame;
+    while (first == 1 || off < w) {
+        let is i64 as piece with mut = w - off;
+        if (piece > fmax) { piece = fmax; }
+        let is i64 as flags with mut = 0;
+        if (off + piece == w) { flags = 4; }
+        if (first == 1) {
+            if (body_n == 0) { flags = flags | 1; }
+            _frame(h, F_HEADERS, flags, s.id, cast(*u8, cast(i64, o) + off), piece);
+        }
+        else { _frame(h, F_CONT, flags, s.id, cast(*u8, cast(i64, o) + off), piece); }
+        off = off + piece;
+        first = 0;
+    }
+    sync.mutex_unlock(&h.lock);
+    _wake(h);
+    mem.core.munmap(o, cap);
+    // The body, as the windows let it.
+    let is i64 as sent with mut = 0;
+    while (sent < body_n) {
+        sync.mutex_lock(&h.lock);
+        let is i64 as room with mut = h.send_w;
+        if (s.send_w < room) { room = s.send_w; }
+        if (room > h.peer_frame) { room = h.peer_frame; }
+        if (room > body_n - sent) { room = body_n - sent; }
+        if (s.err != 0 || h.dead == 1 || s.ended == 1) {
+            sync.mutex_unlock(&h.lock);
+            break;
+        }
+        if (room <= 0) {
+            let is u32 as seen = h.sig;
+            sync.mutex_unlock(&h.lock);
+            if (*r_stop != 0) { *rc = ERR_STOPPED; finish(s); return cast(*Stream, 0); }
+            _wait_u32(&h.sig, seen, 100);
+            continue;
+        }
+        let is i64 as fl with mut = 0;
+        if (sent + room == body_n) { fl = 1; }
+        _frame(h, F_DATA, fl, s.id, cast(*u8, cast(i64, req) + body_at + sent), room);
+        h.send_w = h.send_w - room;
+        s.send_w = s.send_w - room;
+        sent = sent + room;
+        sync.mutex_unlock(&h.lock);
+        _wake(h);
+    }
+    *rc = 0;
+    return s;
+}
+// Waits for the head, and fills a Response as if it had been read from HTTP/1.1.
+fn wait_head(s as *Stream, r_stop as *i64, deadline as i64, resp as *http.Response, hdrbuf as *u8, hdrmax as i64) as i64 {
+    let is *H2 as h = s.h;
+    sync.mutex_lock(&h.lock);
+    while (s.head_done == 0) {
+        if (s.err != 0) {
+            let is i64 as e = s.err;
+            sync.mutex_unlock(&h.lock);
+            return e;
+        }
+        let is u32 as seen = s.sig;
+        sync.mutex_unlock(&h.lock);
+        if (*r_stop != 0) { return ERR_STOPPED; }
+        if (deadline > 0 && conn.deadline_expired(deadline) == 1) { return 0 - errno.ETIMEDOUT; }
+        _wait_u32(&s.sig, seen, 100);
+        sync.mutex_lock(&h.lock);
+    }
+    resp.ok = 0;
+    resp.status = s.status;
+    resp.minor = 1;
+    resp.hdr = hdrbuf;
+    resp.chunked = 0;
+    resp.close = 0;
+    resp.content_length = 0 - 1;
+    let is i64 as n with mut = s.head_n;
+    let is i64 as lines with mut = s.nhead;
+    if (n > hdrmax) {
+        // More than anyone can use: whole lines, up to what fits.
+        let is i64 as at with mut = 0;
+        lines = 0;
+        while (at < s.head_n) {
+            let is i64 as l with mut = at;
+            while (s.head[l] != 0) { l = l + 1; }
+            if (l + 1 > hdrmax) { break; }
+            at = l + 1;
+            lines = lines + 1;
+        }
+        n = at;
+    }
+    if (n > 0) { mem.core.memcpy(hdrbuf, s.head, n); }
+    resp.hdr_len = n;
+    resp.nhdr = lines;
+    sync.mutex_unlock(&h.lock);
+    return 0;
+}
+// >0 that many bytes, 0 the end, <0 what went wrong. Waits for them.
+fn read(s as *Stream, out as *u8, cap as i64, r_stop as *i64) as i64 {
+    let is *H2 as h = s.h;
+    sync.mutex_lock(&h.lock);
+    while (1 == 1) {
+        let is i64 as live = s.data_n - s.data_at;
+        if (live > 0) {
+            let is i64 as n with mut = live;
+            if (n > cap) { n = cap; }
+            mem.core.memcpy(out, cast(*u8, cast(i64, s.data) + s.data_at), n);
+            s.data_at = s.data_at + n;
+            if (s.data_at == s.data_n) { s.data_at = 0; s.data_n = 0; }
+            s.unacked = s.unacked + n;
+            if (s.unacked > MY_WINDOW / 4 && s.ended == 0) {
+                _window(h, s.id, s.unacked);
+                s.unacked = 0;
+                sync.mutex_unlock(&h.lock);
+                _wake(h);
+                return n;
+            }
+            sync.mutex_unlock(&h.lock);
+            return n;
+        }
+        if (s.ended == 1) { sync.mutex_unlock(&h.lock); return 0; }
+        if (s.err != 0) {
+            let is i64 as e = s.err;
+            sync.mutex_unlock(&h.lock);
+            return e;
+        }
+        let is u32 as seen = s.sig;
+        sync.mutex_unlock(&h.lock);
+        if (*r_stop != 0) { return ERR_STOPPED; }
+        _wait_u32(&s.sig, seen, 100);
+        sync.mutex_lock(&h.lock);
+    }
+    return 0;
+}
+fn finish(s as *Stream) as void {
+    let is *H2 as h = s.h;
+    sync.mutex_lock(&h.lock);
+    let is **Stream as at with mut = &h.streams;
+    while (*at != null && *at != s) {
+        let is *Stream as cur = *at;
+        at = &cur.next;
+    }
+    if (*at != null) { *at = s.next; }
+    h.nstreams = h.nstreams - 1;
+    h.last_used = time.now_ms();
+    if (s.ended == 0 && s.err == 0 && h.dead == 0) {
+        let is [4]u8 as code with mut;
+        _be32(cast(*u8, &code), 8);
+        _frame(h, F_RST, 0, s.id, cast(*u8, &code), 4);
+    }
+    _tell_conn(h);
+    sync.mutex_unlock(&h.lock);
+    _wake(h);
+    if (s.head_cap > 0) { mem.core.munmap(s.head, s.head_cap); }
+    if (s.data_cap > 0) { mem.core.munmap(s.data, s.data_cap); }
+    mem.core.munmap(cast(*u8, s), sizeof(Stream));
+}
