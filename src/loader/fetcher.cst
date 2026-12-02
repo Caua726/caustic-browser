@@ -14,6 +14,8 @@ use "./net.cst" as net;
 
 let is i64 as MAX_URL with imut = 4096;
 let is i64 as WORKERS with imut = 4;
+// More as they are needed: a stream or a long poll holds its thread for as long as it lasts.
+let is i64 as MAX_WORKERS with imut = 32;
 let is i64 as MAX_TYPE with imut = 128;
 
 type NotifyFn = fn(*u8) as void;
@@ -52,6 +54,20 @@ struct Job {
     has_body as i64;
     opaque  as i64;     // came, and the script may know nothing of it
     head_at as i64;
+    cross   as i64;     // decided before it went: not the asker's own origin
+    cookies as i64;
+    denied  as i64;     // came, and the script may not read it
+    sync_now as i64;    // somebody is waiting on this very thread
+    long_lived as i64;  // no one should wait for this to end before calling a page finished
+    head_told as i64;   // the page knows the head, on the page's thread
+    // What has come and has not been handed over, under the lock.
+    s_queued as i64;
+    s_head   as i64;
+    sbuf     as *u8;
+    sn       as i64;
+    scap     as i64;
+    s_next   as *Job;
+    a_next   as *Job;
     r  as net.Resource;
     ok as i64;
     next as *Job;
@@ -362,7 +378,7 @@ fn _more_headers(j as *Job, origin as *u8, add_origin as i64) as i64 {
 // it go to another origin without asking first.
 fn _is_simple(j as *Job) as i64 {
     if (_simple_method(cast(*u8, &j.method)) == 0) { return 0; }
-    if (j.has_body == 1 && _simple_type(cast(*u8, &j.ctype)) == 0) { return 0; }
+    if (j.has_body == 1 && j.ctype[0] != 0 && _simple_type(cast(*u8, &j.ctype)) == 0) { return 0; }
     let is i64 as at with mut = 0;
     while (at < j.xhead_n) {
         let is *u8 as n = cast(*u8, cast(i64, j.xhead) + at);
@@ -439,6 +455,63 @@ fn _preflight(f as *u8, j as *Job, origin as *u8, cookies as i64) as i64 {
     net.free(&j.r);
     return ok;
 }
+// The head has come: may the script see this? 0 if it ends here.
+fn _at_head(j as *Job) as i64 {
+    let is *u8 as from = cast(*u8, &j.from);
+    let is [MAX_URL]u8 as origin with mut;
+    _origin_of(j, cast(*u8, &origin));
+    let is i64 as crossed = cast(i64, j.cross == 1 || _relation(cast(*u8, &j.r.final), from) != 3);
+    if (crossed == 0) { return 1; }
+    if (j.mode == MODE_SAME_ORIGIN) { j.denied = 1; return 0; }
+    if (j.mode == MODE_NO_CORS) {
+        // It went, and came back, and that is all the page gets to know.
+        j.opaque = 1;
+        return 0;
+    }
+    // A request that left its origin without being told to take cookies did not take them.
+    let is i64 as cookies with mut = j.cookies;
+    if (j.creds != CRED_INCLUDE) { cookies = 0; }
+    if (_may_read(j, cast(*u8, &origin), cookies) == 0) { j.denied = 1; return 0; }
+    _keep_headers(&j.r);
+    return 1;
+}
+// Bytes for the page's thread to take, held until it does.
+fn _hold(j as *Job, p as *u8, n as i64) as void {
+    if (j.sn + n > j.scap) {
+        let is i64 as cap with mut = 65536;
+        while (cap < (j.sn + n) * 2) { cap = cap * 2; }
+        let is *u8 as bigger = mem.core.mmap_anon(cap);
+        if (j.sn > 0) { mem.core.memcpy(bigger, j.sbuf, j.sn); }
+        if (j.scap > 0) { mem.core.munmap(j.sbuf, j.scap); }
+        j.sbuf = bigger;
+        j.scap = cap;
+    }
+    mem.core.memcpy(cast(*u8, cast(i64, j.sbuf) + j.sn), p, n);
+    j.sn = j.sn + n;
+}
+fn _sink(arg as *u8, kind as i64, p as *u8, n as i64) as i64 {
+    let is *Job as j = cast(*Job, arg);
+    if (kind == 0 && _at_head(j) == 0) { return 0; }
+    if (j.sync_now == 1) {
+        if (kind == 1) { _hold(j, p, n); }
+        return 1;
+    }
+    sync.mutex_lock(&_lock);
+    if (kind == 0) { j.s_head = 1; }
+    else { _hold(j, p, n); }
+    if (j.s_queued == 0) {
+        j.s_queued = 1;
+        j.s_next = cast(*Job, 0);
+        if (_sq_tail == null) { _sq = j; }
+        else { _sq_tail.s_next = j; }
+        _sq_tail = j;
+    }
+    let is i64 as tell = cast(i64, _told == 0);
+    _told = 1;
+    sync.mutex_unlock(&_lock);
+    if (tell == 1) { call(_notify, _notify_user); }
+    return cast(i64, j.r.stop == 0);
+}
 fn _script_request(f as *u8, j as *Job) as void {
     let is *u8 as u = cast(*u8, &j.url);
     let is *u8 as from = cast(*u8, &j.from);
@@ -455,7 +528,7 @@ fn _script_request(f as *u8, j as *Job) as void {
     if (cross == 1 && j.mode == MODE_NO_CORS && _simple_method(cast(*u8, &j.method)) == 0) { return; }
     let is i64 as cookies with mut = 0;
     if (j.creds == CRED_INCLUDE || (j.creds == CRED_SAME_ORIGIN && cross == 0)) { cookies = 1; }
-    if (cross == 1 && j.mode == MODE_CORS && _is_simple(j) == 0) {
+    if (cross == 1 && j.mode == MODE_CORS && j.long_lived == 0 && _is_simple(j) == 0) {
         if (_preflight(f, j, og, cookies) == 0) { return; }
     }
     _headers(j);
@@ -490,25 +563,18 @@ fn _script_request(f as *u8, j as *Job) as void {
     j.r.req_method = cast(*u8, &j.method);
     j.r.req_nojar = 1 - cookies;
     j.r.want_head = 1;
+    j.cross = cross;
+    j.cookies = cookies;
+    j.r.head_sent = 0;
+    j.r.req_plain = j.long_lived;
+    j.r.sink = cast(*u8, fn_ptr(_sink));
+    j.r.sink_arg = cast(*u8, j);
     let is *u8 as ct with mut = cast(*u8, 0);
     if (j.has_body == 1) { ct = cast(*u8, &j.ctype); }
     if (net.request(f, u, ct, j.body, j.body_n, &j.r) != 0) { return; }
     if (is_data == 1 || is_file == 1) { j.ok = 1; return; }
-    let is i64 as crossed = cast(i64, cross == 1 || _relation(cast(*u8, &j.r.final), from) != 3);
-    if (crossed == 1) {
-        if (j.mode == MODE_SAME_ORIGIN) { net.free(&j.r); return; }
-        if (j.mode == MODE_NO_CORS) {
-            // It went, and came back, and that is all the page gets to know.
-            net.free(&j.r);
-            j.opaque = 1;
-            j.ok = 1;
-            return;
-        }
-        // A request that left its origin without being told to take cookies did not take them.
-        if (j.creds != CRED_INCLUDE) { cookies = 0; }
-        if (_may_read(j, og, cookies) == 0) { net.free(&j.r); return; }
-        _keep_headers(&j.r);
-    }
+    if (j.denied == 1) { net.free(&j.r); return; }
+    if (j.opaque == 1) { net.free(&j.r); }
     j.ok = 1;
 }
 
@@ -520,7 +586,13 @@ let is *Job as _done_tail with mut = cast(*Job, 0);
 let is u32 as _waiting with mut = cast(u32, 0);
 let is i64 as _told with mut = 0;
 let is i64 as _started with mut = 0;
-let is [WORKERS]thread.Thread as _threads with mut;
+let is [MAX_WORKERS]thread.Thread as _threads with mut;
+let is i64 as _nthreads with mut = 0;
+let is i64 as _idle with mut = 0;
+let is i64 as _queued with mut = 0;
+let is *Job as _active with mut = cast(*Job, 0);
+let is *Job as _sq with mut = cast(*Job, 0);
+let is *Job as _sq_tail with mut = cast(*Job, 0);
 let is NotifyFn as _notify with mut;
 let is *u8 as _notify_user with mut = cast(*u8, 0);
 
@@ -544,15 +616,23 @@ fn _worker(arg as i64) as i64 {
         if (j != null) {
             _head = j.next;
             if (_head == null) { _tail = cast(*Job, 0); }
-        }
+            _queued = _queued - 1;
+            j.a_next = _active;
+            _active = j;
+        } else { _idle = _idle + 1; }
         sync.mutex_unlock(&_lock);
         if (j == null) {
             thread.futex_wait(&_waiting, seen);
+            sync.mutex_lock(&_lock);
+            _idle = _idle - 1;
+            sync.mutex_unlock(&_lock);
             continue;
         }
         j.next = cast(*Job, 0);
         let is *u8 as u = cast(*u8, &j.url);
-        if (j.script == 1) { _script_request(f, j); }
+        if (j.script == 1) {
+            if (j.r.stop == 0) { _script_request(f, j); }
+        }
         else { _headers(j); }
         if (j.script == 1) { }
         else if (j.posting == 1) {
@@ -564,6 +644,12 @@ fn _worker(arg as i64) as i64 {
             if (j.ok == 1 && j.is_font == 1) { net.unwrap_font(&j.r); }
         }
         sync.mutex_lock(&_lock);
+        if (_active == j) { _active = j.a_next; }
+        else {
+            let is *Job as w with mut = _active;
+            while (w.a_next != j) { w = w.a_next; }
+            w.a_next = j.a_next;
+        }
         if (_done_tail == null) { _done = j; }
         else { _done_tail.next = j; }
         _done_tail = j;
@@ -583,10 +669,13 @@ fn start(notify as NotifyFn, user as *u8) as void {
     _notify_user = user;
     net.prepare();
     let is i64 as i with mut = 0;
+    sync.mutex_lock(&_lock);
     while (i < WORKERS) {
         thread.spawn(&_threads[i], cast(*u8, fn_ptr(_worker)), i);
         i = i + 1;
     }
+    _nthreads = WORKERS;
+    sync.mutex_unlock(&_lock);
 }
 
 fn _make(owner as *u8, era as i64, tag as i64, data as *u8, u as *u8) as *Job {
@@ -617,6 +706,11 @@ fn _give(j as *Job, front as i64) as void {
         _tail = j;
     }
     _waiting = _waiting + cast(u32, 1);
+    _queued = _queued + 1;
+    if (_queued > _idle && _nthreads < MAX_WORKERS) {
+        thread.spawn(&_threads[_nthreads], cast(*u8, fn_ptr(_worker)), _nthreads);
+        _nthreads = _nthreads + 1;
+    }
     sync.mutex_unlock(&_lock);
     thread.futex_wake_one(&_waiting);
 }
@@ -653,7 +747,7 @@ fn post(owner as *u8, era as i64, tag as i64, data as *u8, u as *u8, ctype as *u
 
 // A job that has been taken, and all it holds.
 // What a page's script asked for. Everything is copied: the page may be gone before it comes back.
-fn script(owner as *u8, era as i64, tag as i64, data as *u8, u as *u8, method as *u8, ctype as *u8, has_body as i64, body as *u8, n as i64, xhead as *u8, xn as i64, creds as i64, mode as i64) as void {
+fn _script_job(owner as *u8, era as i64, tag as i64, data as *u8, u as *u8, method as *u8, ctype as *u8, has_body as i64, body as *u8, n as i64, xhead as *u8, xn as i64, creds as i64, mode as i64) as *Job {
     let is *Job as j = _make(owner, era, tag, data, u);
     j.script = 1;
     _copy(cast(*u8, &j.method), 16, method);
@@ -672,15 +766,79 @@ fn script(owner as *u8, era as i64, tag as i64, data as *u8, u as *u8, method as
     }
     j.creds = creds;
     j.mode = mode;
+    return j;
+}
+fn script(owner as *u8, era as i64, tag as i64, data as *u8, u as *u8, method as *u8, ctype as *u8, has_body as i64, body as *u8, n as i64, xhead as *u8, xn as i64, creds as i64, mode as i64, long_lived as i64) as void {
+    let is *Job as j = _script_job(owner, era, tag, data, u, method, ctype, has_body, body, n, xhead, xn, creds, mode);
+    j.long_lived = long_lived;
     _give(j, 1);
 }
+// The same, here and now, for a script that has asked to stop until it is answered.
+let is *u8 as _now_fetch with mut = cast(*u8, 0);
+fn script_now(owner as *u8, era as i64, tag as i64, data as *u8, u as *u8, method as *u8, ctype as *u8, has_body as i64, body as *u8, n as i64, xhead as *u8, xn as i64, creds as i64, mode as i64) as *Job {
+    let is *Job as j = _script_job(owner, era, tag, data, u, method, ctype, has_body, body, n, xhead, xn, creds, mode);
+    j.sync_now = 1;
+    if (cast(i64, _now_fetch) == 0) { _now_fetch = mem.core.mmap_anon(net.fetch_size()); }
+    _script_request(_now_fetch, j);
+    return j;
+}
+// A request of an owner's, no longer wanted. It still comes back through take, with nothing on it.
+fn stop(owner as *u8, data as *u8) as void {
+    sync.mutex_lock(&_lock);
+    let is *Job as q with mut = _head;
+    while (q != null) {
+        if (q.owner == owner && q.data == data) { q.r.stop = 1; }
+        q = q.next;
+    }
+    q = _active;
+    while (q != null) {
+        if (q.owner == owner && q.data == data) { q.r.stop = 1; }
+        q = q.a_next;
+    }
+    sync.mutex_unlock(&_lock);
+}
+// What has come of the requests still going, through .s_next. Read that before part_of.
+fn take_parts() as *Job {
+    sync.mutex_lock(&_lock);
+    let is *Job as j = _sq;
+    _sq = cast(*Job, 0);
+    _sq_tail = cast(*Job, 0);
+    sync.mutex_unlock(&_lock);
+    return j;
+}
+fn part_free(p as *u8, cap as i64) as void {
+    if (cap > 0) { mem.core.munmap(p, cap); }
+}
+fn part_of(j as *Job, head as *i64, n as *i64, cap as *i64) as *u8 {
+    sync.mutex_lock(&_lock);
+    j.s_queued = 0;
+    *head = j.s_head;
+    j.s_head = 0;
+    let is *u8 as p = j.sbuf;
+    *n = j.sn;
+    *cap = j.scap;
+    j.sbuf = cast(*u8, 0);
+    j.sn = 0;
+    j.scap = 0;
+    sync.mutex_unlock(&_lock);
+    return p;
+}
 fn free(j as *Job) as void {
+    if (j.scap > 0) { mem.core.munmap(j.sbuf, j.scap); }
     if (j.xhead_cap > 0) { mem.core.munmap(j.xhead, j.xhead_cap); }
     net.free(&j.r);
     if (j.body_n > 0) { mem.core.munmap(j.body, j.body_n); }
     mem.core.munmap(cast(*u8, j), sizeof(Job));
 }
 
+// Someone else has something for the page's thread: it comes round the same way.
+fn nudge() as void {
+    sync.mutex_lock(&_lock);
+    let is i64 as tell = cast(i64, _told == 0);
+    _told = 1;
+    sync.mutex_unlock(&_lock);
+    if (tell == 1) { call(_notify, _notify_user); }
+}
 // What an owner still has waiting no longer wanted. What a worker has started comes back,
 // and whoever takes it can tell by its era.
 fn cancel(owner as *u8) as void {
@@ -704,6 +862,15 @@ fn cancel(owner as *u8) as void {
     }
     _head = keep;
     _tail = last;
+    _queued = 0;
+    let is *Job as left with mut = keep;
+    while (left != null) { _queued = _queued + 1; left = left.next; }
+    // What is under way stops at its next chance; a stream would otherwise go on forever.
+    let is *Job as w with mut = _active;
+    while (w != null) {
+        if (w.owner == owner) { w.r.stop = 1; }
+        w = w.a_next;
+    }
     sync.mutex_unlock(&_lock);
     while (drop != null) {
         let is *Job as next = drop.next;

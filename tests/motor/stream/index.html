@@ -1,0 +1,167 @@
+<!doctype html><meta charset=utf-8><title>wait</title><pre id=out></pre><script>
+var lines=[];function p(){lines.push([].map.call(arguments,String).join(" "));document.getElementById("out").textContent=lines.join("\n")}
+var U=new TextDecoder();
+async function t(n,f){try{await f()}catch(e){p(n,"THROW",e&&e.name,e&&e.message)}}
+function read(r){return r.read().then(function(x){return x.done?null:U.decode(x.value)})}
+async function all(r){var s="",x;while((x=await read(r))!==null)s+=x;return s}
+var hold=setInterval(function(){},50);
+(async function(){
+await t("gate",async function(){
+  var r=await fetch("/gate?a");p("gate head",r.status,r.ok,r.bodyUsed,r.headers.get("content-type"));
+  var rd=r.body.getReader();p("gate first",await read(rd));p("gate used",r.bodyUsed);
+  await (await fetch("/release?a")).text();
+  p("gate rest",await all(rd));
+});
+await t("text",async function(){
+  var r=await fetch("/gate?b");var w=r.text();
+  var seen=false;w.then(function(){seen=true});
+  await new Promise(function(k){setTimeout(k,50)});p("text early",seen,r.bodyUsed);
+  await (await fetch("/release?b")).text();p("text",await w);
+});
+await t("clone",async function(){
+  var r=await fetch("/gate?c"),c=r.clone();
+  await (await fetch("/release?c")).text();
+  p("clone",await r.text(),"/",await c.text());
+});
+await t("abort",async function(){
+  var a=new AbortController,r=await fetch("/watch?ab",{signal:a.signal}),rd=r.body.getReader();
+  p("abort first",await read(rd));a.abort();
+  try{await rd.read();p("abort no")}catch(e){p("abort read",e.name)}
+  p("abort closed",await (await fetch("/closed?ab")).text());
+});
+await t("cancel",async function(){
+  var r=await fetch("/watch?ca"),rd=r.body.getReader();
+  p("cancel first",await read(rd));await rd.cancel();
+  p("cancel closed",await (await fetch("/closed?ca")).text());
+});
+await t("aborthead",async function(){
+  var a=new AbortController,w=fetch("/heldwatch?ah",{signal:a.signal});
+  setTimeout(function(){a.abort()},30);
+  try{await w;p("aborthead no")}catch(e){p("aborthead",e.name)}
+  p("aborthead closed",await (await fetch("/closed?ah")).text());
+});
+await t("many",async function(){
+  var ws=[],i;for(i=0;i<5;i++)ws.push(fetch("/gate?m"+i));
+  var rs=await Promise.all(ws);p("many heads",rs.length);
+  var ps=rs.map(function(r){return r.text()});
+  for(i=0;i<5;i++)await (await fetch("/release?m"+i)).text();
+  var ts=await Promise.all(ps);p("many",ts.filter(function(x){return x==="first second third"}).length);
+});
+await t("poll",async function(){
+  var ws=[],i;for(i=0;i<5;i++)ws.push(fetch("/held?h"+i).then(function(r){return r.text()}));
+  await (await fetch("/release?h4")).text();p("poll last",await ws[4]);
+  for(i=0;i<4;i++)await (await fetch("/release?h"+i)).text();
+  p("poll",(await Promise.all(ws)).join());
+});
+await t("bin",async function(){
+  var u=new Uint8Array(await (await fetch("/bin")).arrayBuffer()),ok=u.length===256;for(var i=0;i<256;i++)if(u[i]!==i)ok=false;p("bin",u.length,ok);
+  var b=await (await fetch("/bin")).blob();p("blob",b.size,b.type);
+  var n=await (await fetch("/bin")).bytes();p("bytes",n.length,n[255]);
+  var s=await (await fetch("/bin")).text();p("bintext",s.length,s.charCodeAt(200));
+  var big=await (await fetch("/big")).arrayBuffer();p("big",big.byteLength);
+});
+await t("latin",async function(){
+  p("latin fetch",(await (await fetch("/latin1")).text()).charCodeAt(0));
+  var x=new XMLHttpRequest;x.open("GET","/latin1");x.send();await new Promise(function(k){x.onload=k});p("latin xhr",x.responseText.charCodeAt(0));
+  x=new XMLHttpRequest;x.open("GET","/latin1");x.overrideMimeType("text/plain; charset=utf-8");x.send();await new Promise(function(k){x.onload=k});p("latin override",x.responseText.charCodeAt(0));
+});
+await t("types",async function(){
+  p("type bytes",await (await fetch("/echohead",{method:"POST",body:new Uint8Array([1,2,3])})).text());
+  p("type ab",await (await fetch("/echohead",{method:"POST",body:new ArrayBuffer(4)})).text());
+  p("type str",await (await fetch("/echohead",{method:"POST",body:"abc"})).text());
+  p("type blob",await (await fetch("/echohead",{method:"POST",body:new Blob(["ab"])})).text());
+  p("type blob2",await (await fetch("/echohead",{method:"POST",body:new Blob(["ab"],{type:"x/y"})})).text());
+  p("type form",(await (await fetch("/echohead",{method:"POST",body:new URLSearchParams("a=1")})).text()));
+  var x=new XMLHttpRequest;x.open("POST","/echohead");x.send(new Uint8Array(2));await new Promise(function(k){x.onload=k});p("type xhr",x.responseText);
+});
+await t("empty",async function(){
+  var r=await fetch("/204");p("204",r.status,r.body,await r.text());
+  r=await fetch("/empty");p("empty",r.status,r.body!==null,await r.text());
+  r=await fetch("/404");p("404",r.ok,r.status,await r.text());
+  r=await fetch("/echohead",{method:"HEAD"});p("head",r.status,r.body,await r.text());
+});
+await t("xhr",async function(){
+  var x=new XMLHttpRequest,log=[];x.onreadystatechange=function(){log.push("rs"+x.readyState)};x.onloadstart=function(){log.push("start")};x.onload=function(){log.push("load")};x.onloadend=function(){log.push("end")};
+  x.open("GET","/gatebig?x");x.send();
+  await new Promise(function(k){var f=function(){if(x.readyState===3){x.removeEventListener("readystatechange",f);k()}};x.addEventListener("readystatechange",f)});
+  p("xhr partial",x.status,x.responseText.length);
+  var xd=new Promise(function(k){x.addEventListener("loadend",k)});
+  await (await fetch("/release?x")).text();
+  await xd;
+  p("xhr",x.status,x.responseText.length,x.responseText.slice(-5),x.readyState);
+  p("xhr log",log.filter(function(v,i){return v!==log[i-1]}).join());
+  var e=new XMLHttpRequest,el=[];["readystatechange","loadstart","progress","load","loadend"].forEach(function(n){e.addEventListener(n,function(ev){el.push(n+(n==="readystatechange"?e.readyState:""))})});e.open("GET","/empty");e.send();await new Promise(function(k){e.addEventListener("loadend",k)});p("xhr empty",el.join());
+  var b=new XMLHttpRequest;b.open("GET","/bin");b.responseType="arraybuffer";b.send();await new Promise(function(k){b.onload=k});var bu=new Uint8Array(b.response);p("xhr bin",bu.length,bu[255]);
+  var a=new XMLHttpRequest,al=[];["abort","error","loadend","readystatechange"].forEach(function(n){a.addEventListener(n,function(){al.push(n+a.readyState)})});a.open("GET","/watch?xabig");a.send();await new Promise(function(k){var f=function(){if(a.readyState>=3){a.removeEventListener("readystatechange",f);k()}};a.addEventListener("readystatechange",f)});a.abort();p("xhr abort",a.status,a.readyState,JSON.stringify(a.responseText),al.join());
+  p("xhr abort closed",await (await fetch("/closed?xabig")).text());
+});
+await t("sync",async function(){
+  var x=new XMLHttpRequest,log=[];["readystatechange","loadstart","progress","load","loadend"].forEach(function(n){x.addEventListener(n,function(ev){log.push(n+x.readyState)})});
+  x.open("GET","/echohead",false);p("sync opened",x.readyState);x.send();
+  p("sync",x.status,x.statusText,x.responseText,x.readyState,x.getResponseHeader("content-type"));p("sync log",log.join());
+  x=new XMLHttpRequest;x.open("POST","/echohead",false);x.setRequestHeader("Content-Type","a/b");x.send("hello");p("sync post",x.responseText);
+  x=new XMLHttpRequest;x.open("GET","/bin",false);x.overrideMimeType("text/plain; charset=x-user-defined");x.send();p("sync bin",x.responseText.length);
+  x=new XMLHttpRequest;x.open("GET","http://127.0.0.1:1/",false);try{x.send();p("sync bad no")}catch(e){p("sync bad",e.name,x.readyState,x.status)}
+  x=new XMLHttpRequest;x.open("GET","/bin",false);try{x.responseType="json";p("sync rt no")}catch(e){p("sync rt",e.name)}
+  x=new XMLHttpRequest;x.responseType="json";try{x.open("GET","/bin",false);p("sync rt2 no")}catch(e){p("sync rt2",e.name)}
+  x=new XMLHttpRequest;x.open("GET","/bin",false);try{x.timeout=5;p("sync to no")}catch(e){p("sync to",e.name)}
+  var before=0;Promise.resolve().then(function(){before=1});x=new XMLHttpRequest;x.open("GET","/empty",false);x.send();p("sync micro",before);
+});
+await t("sse",async function(){
+  var s=new EventSource("/sse?a"),got=[];p("sse state",s.readyState,s.url.slice(-6),s.withCredentials,EventSource.OPEN,typeof s.close);
+  s.onopen=function(e){got.push("open"+s.readyState+e.type)};
+  s.onmessage=function(e){got.push("m:"+e.data+":"+e.lastEventId+":"+(e.origin===location.origin)+":"+(e instanceof MessageEvent))};
+  s.addEventListener("named",function(e){got.push("n:"+e.data+":"+e.lastEventId+":"+e.type)});
+  await new Promise(function(k){var c=setInterval(function(){if(got.length>=3){clearInterval(c);k()}},10)});
+  p("sse got",got.join("|"));got.length=0;
+  await new Promise(function(k){s.onerror=function(){got.push("err"+s.readyState);k()};fetch("/release?ssea")});
+  p("sse end",got.join("|"));s.close();p("sse closed",s.readyState);
+  var c=new EventSource("/sse2");var l=[];
+  await new Promise(function(k){c.onmessage=function(e){l.push(e.data+"/"+e.lastEventId);if(l.length===2){c.close();k()}}});p("sse retry",l.join("|"));
+  var b=new EventSource("/ssetype");await new Promise(function(k){b.onerror=k});p("sse type",b.readyState);
+  b=new EventSource("/sse204");await new Promise(function(k){b.onerror=k});p("sse 204",b.readyState);
+  try{new EventSource("http://[bad")}catch(e){p("sse url",e.name)}
+  p("sse proto",Object.prototype.toString.call(c),c instanceof EventTarget);
+});
+var W="ws://"+location.host;
+function ws(u,pr){return new WebSocket(W+u,pr)}
+function ev(s,n){return new Promise(function(k){s.addEventListener(n,k,{once:true})})}
+await t("ws",async function(){
+  var s=ws("/ws");p("ws state",s.readyState,s.url===W+"/ws",s.protocol==="",s.extensions==="",s.binaryType,s.bufferedAmount,WebSocket.CLOSING,s.CLOSED);
+  try{s.send("x");p("ws early no")}catch(e){p("ws early",e.name)}
+  var e=await ev(s,"open");p("ws open",s.readyState,e.type);
+  s.send("héllo");var m=await ev(s,"message");p("ws text",m.data,m.origin===W,m instanceof MessageEvent,m.lastEventId==="");
+  s.binaryType="arraybuffer";s.send(new Uint8Array([1,2,255]));m=await ev(s,"message");p("ws ab",m.data instanceof ArrayBuffer,[].slice.call(new Uint8Array(m.data)).join());
+  s.send(new Uint8Array([9,8]).buffer);m=await ev(s,"message");p("ws ab2",m.data.byteLength);
+  s.binaryType="blob";s.send(new Blob(["blobby"]));m=await ev(s,"message");p("ws blob",m.data instanceof Blob,await m.data.text());
+  var big="x".repeat(70000);s.send(big);m=await ev(s,"message");p("ws big",m.data.length===70000);
+  s.send("");m=await ev(s,"message");p("ws zero",JSON.stringify(m.data));
+  s.binaryType="x";p("ws bt",s.binaryType);
+  s.send("a");p("ws buffered",s.bufferedAmount);await ev(s,"message");p("ws buffered after",s.bufferedAmount);
+  try{s.close(1)}catch(x){p("ws bad code",x.name)}
+  try{s.close(1000,"x".repeat(200))}catch(x){p("ws bad reason",x.name)}
+  s.close(3005,"até");p("ws closing",s.readyState);
+  var c=await ev(s,"close");p("ws close",c.code,c.reason,c.wasClean,s.readyState,c instanceof CloseEvent);
+  s.send("late");p("ws late",s.bufferedAmount);
+});
+await t("wsframes",async function(){
+  var s=ws("/ws?sayhi");var m=await ev(s,"message");p("ws frag",m.data);
+  await new Promise(function(k){s.send("after");s.addEventListener("message",k,{once:true})});
+  s.close();var c=await ev(s,"close");p("ws plain close",c.code,JSON.stringify(c.reason),c.wasClean);
+  s=ws("/ws?serverclose");c=await ev(s,"close");p("ws server close",c.code,c.reason,c.wasClean,s.readyState);
+  s=ws("/ws?drop");var er=0;s.onerror=function(){er++};c=await ev(s,"close");p("ws drop",c.code,c.wasClean,er);
+  s=ws("/ws?badframe");er=0;s.onerror=function(){er++};c=await ev(s,"close");p("ws badframe",c.code,c.wasClean,er);
+  s=ws("/ws?badutf8");er=0;s.onerror=function(){er++};c=await ev(s,"close");p("ws badutf8",c.code,c.wasClean,er);
+  s=ws("/ws?badaccept");er=0;var op=0;s.onopen=function(){op++};s.onerror=function(){er++};c=await ev(s,"close");p("ws badaccept",c.code,c.wasClean,er,op);
+  s=new WebSocket("ws://127.0.0.1:1/");er=0;s.onerror=function(e){er++;p("ws refused err",e.type,s.readyState)};c=await ev(s,"close");p("ws refused",c.code,c.wasClean,er);
+  s=ws("/ws",["a1","b2"]);await ev(s,"open");p("ws proto",s.protocol);s.close();await ev(s,"close");
+  s=ws("/ws","zed");await ev(s,"open");p("ws proto1",s.protocol);s.close();await ev(s,"close");
+  s=ws("/ws");s.close();p("ws close early",s.readyState);er=0;s.onerror=function(){er++};c=await ev(s,"close");p("ws closed early",c.code,c.wasClean,er);
+  [["http://"+location.host+"/ws","ok"],["ftp://x/","SyntaxError"],["ws://x/#f","SyntaxError"],["/ws","rel"],["nope:","SyntaxError"]].forEach(function(a){try{var q=new WebSocket(a[0]);p("ws url",a[1],q.url.replace(location.host,"H"));q.close()}catch(e){p("ws url",a[1],e.name)}});
+  [["a","a"],["a b"],[""],["é"]].forEach(function(a){try{new WebSocket(W+"/ws",a).close();p("ws bad proto no")}catch(e){p("ws bad proto",e.name,e.message.slice(0,50))}});
+  p("ws tag",Object.prototype.toString.call(s),s instanceof EventTarget);
+  p("ws ce",new CloseEvent("close",{code:5,reason:"r",wasClean:true}).code,new CloseEvent("x").reason==="");
+});
+document.getElementById("out").textContent=lines.join("\n");document.title="done";clearInterval(hold);
+})();
+</script>

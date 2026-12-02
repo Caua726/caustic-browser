@@ -1,21 +1,20 @@
-// dom/shadow.cst — declarative shadow roots, put where a page without scripts leaves them.
+// dom/shadow.cst — shadow trees: a root kept beside a host's children, and what slots hold.
 //
-// Nothing can ever attach, move or look into one here, so the tree layout walks can simply
-// be the flat one: a host's children become its shadow's, and each <slot> takes the light
-// children assigned to it. What stays of the boundary is the scope on each element, which
-// keeps a shadow's rules to its own elements and the document's rules out of them.
+// The DOM's first and next go through the tree a script sees, which never enters a shadow. What
+// gets styled and laid out walks flat_first and flat_next instead. A root is a FRAGMENT whose
+// parent is its host, so that climbing from anywhere inside reaches the document; only a script
+// is told it has no parent.
 //
-// Roots with the same styles share a scope and one copy of those styles: a page repeats
-// its components, and their sheets, many times over.
+// Roots with the same styles share a scope and one copy of those styles: a page repeats its
+// components, and their sheets, many times over.
 
 use "./dom.cst" as dom;
 use "./tags.cst" as tg;
 
 let is i64 as MAX_DEPTH with imut = 256;
-let is i64 as MAX_SCOPES with imut = 256;
-
-let is [MAX_SCOPES]i64 as _hashes with mut;
-let is i64 as _nscopes with mut = 0;
+let is i64 as MAX_SCOPES with imut = 4096;
+let is i64 as MAX_SLOTS with imut = 1024;
+let is i64 as MAX_NEWS with imut = 1024;
 
 fn _is_name(n as *dom.Node, s as *u8, len as i64) as i64 {
     if (n.name_len != len) { return 0; }
@@ -75,36 +74,79 @@ fn _styles_hash(first as *dom.Node, h0 as i64, depth as i64) as i64 {
     return h;
 }
 
-// Takes out what another root of these styles has already brought.
-fn _drop_sheets(parent as *dom.Node, depth as i64) as void {
+// Marks what another root of these styles has already brought.
+fn _mark_dup(n as *dom.Node, depth as i64) as void {
     if (depth > MAX_DEPTH) { return; }
-    let is *dom.Node as c with mut = parent.first;
+    let is *dom.Node as c with mut = n.first;
     while (c != null) {
-        let is *dom.Node as next = c.next;
-        if (_is_sheet(c) == 1) { dom.remove(c); }
-        else if (c.kind == dom.ELEMENT) { _drop_sheets(c, depth + 1); }
-        c = next;
+        if (_is_sheet(c) == 1) { c.dup_sheet = 1; }
+        else if (c.kind == dom.ELEMENT) { _mark_dup(c, depth + 1); }
+        c = c.next;
     }
 }
-
-// The scope for a root with these contents, and they lose their sheets if it is not new.
-fn _scope_for(frag as *dom.Node) as i64 {
-    let is i64 as h = _styles_hash(frag.first, 1469598103934665603, 0);
+// The scope for a root with these styles. *fresh is 1 if nobody has brought them yet.
+fn _scope_of(d as *dom.Document, frag as *dom.Node, fresh as *i64) as i64 {
+    if (d.scope_hash == cast(*i64, 0)) { d.scope_hash = cast(*i64, dom.alloc(d, MAX_SCOPES * 8)); }
+    let is i64 as h = _styles_hash(frag.first, _mix(1469598103934665603, frag.text, frag.text_len), 0);
     let is i64 as i with mut = 0;
-    while (i < _nscopes) {
-        if (_hashes[i] == h) {
-            _drop_sheets(frag, 0);
-            return i + 1;
-        }
+    while (i < d.nscopes) {
+        if (d.scope_hash[i] == h) { *fresh = 0; return i + 1; }
         i = i + 1;
     }
-    if (_nscopes < MAX_SCOPES) {
-        _hashes[_nscopes] = h;
-        _nscopes = _nscopes + 1;
-        return _nscopes;
+    *fresh = 1;
+    if (d.nscopes < MAX_SCOPES) {
+        d.scope_hash[d.nscopes] = h;
+        d.nscopes = d.nscopes + 1;
+        return d.nscopes;
     }
     // Out of room: still a scope of its own, only not one the next root can find.
-    return MAX_SCOPES + 1 + _nscopes;
+    d.nscopes = d.nscopes + 1;
+    return d.nscopes;
+}
+fn set_scope(n as *dom.Node, scope as i64, depth as i64) as void {
+    if (depth > MAX_DEPTH) { return; }
+    if (n.kind == dom.ELEMENT) { n.scope = scope; }
+    let is *dom.Node as c with mut = n.first;
+    while (c != null) {
+        set_scope(c, scope, depth + 1);
+        c = c.next;
+    }
+}
+// Its tree's root: a shadow root, or what is at the top of a tree that is no shadow.
+fn root_of(n as *dom.Node) as *dom.Node {
+    let is *dom.Node as x with mut = n;
+    while (x.root_mode == 0 && x.parent != null) { x = x.parent; }
+    return x;
+}
+// Its styles have changed, or it is new: they decide its scope. 1 if they need bringing.
+fn rescope(d as *dom.Document, root as *dom.Node) as i64 {
+    let is i64 as fresh with mut = 0;
+    let is i64 as scope = _scope_of(d, root, &fresh);
+    if (root.scope != scope) {
+        root.scope = scope;
+        root.parent.host_scope = scope;
+        let is *dom.Node as c with mut = root.first;
+        while (c != null) {
+            set_scope(c, scope, 0);
+            c = c.next;
+        }
+    }
+    return fresh;
+}
+fn _add_host(d as *dom.Document, host as *dom.Node, root as *dom.Node, mode as i64) as void {
+    root.parent = host;
+    root.root_mode = mode;
+    host.shadow = root;
+    host.host_next = d.hosts;
+    d.hosts = host;
+}
+// A script's. Empty, so its scope is that of every root with no styles until it has some.
+fn attach(d as *dom.Document, host as *dom.Node, mode as i64) as *dom.Node {
+    let is *dom.Node as root = dom.fragment(d, cast(*dom.Node, 0));
+    _add_host(d, host, root, mode);
+    rescope(d, root);
+    dom.tree_gen = dom.tree_gen + 1;
+    return root;
 }
 
 // Whether a node goes in the slot of this name. Text has no slot attribute, so it goes in
@@ -125,39 +167,104 @@ fn _wants(n as *dom.Node, name as *u8, len as i64) as i64 {
     return 1;
 }
 
-// Light children into the first slot of their name. What is in a slot that gets something
-// was only there for when it got nothing.
-fn _fill(slot as *dom.Node, light as *dom.Node) as void {
-    let is *u8 as name with mut = cast(*u8, "");
-    let is i64 as len with mut = 0;
+fn _slot_name(slot as *dom.Node, out as *i64) as *u8 {
     let is *dom.Attr as a = dom.find_attr(slot, "name", 4);
-    if (a != null) { name = a.value; len = a.value_len; }
-    let is i64 as filled with mut = 0;
-    let is *dom.Node as c with mut = light.first;
-    while (c != null) {
-        let is *dom.Node as next = c.next;
-        if ((c.kind == dom.ELEMENT || c.kind == dom.TEXT) && _wants(c, name, len) == 1) {
-            if (filled == 0) {
-                filled = 1;
-                while (slot.first != null) { dom.remove(slot.first); }
-            }
-            dom.remove(c);
-            dom.append(slot, c);
-        }
-        c = next;
-    }
+    if (a == null) { *out = 0; return cast(*u8, ""); }
+    *out = a.value_len;
+    return a.value;
 }
-
-fn _slots(n as *dom.Node, scope as i64, light as *dom.Node, depth as i64) as void {
+fn _collect_slots(n as *dom.Node, slots as *i64, count as *i64, depth as i64) as void {
     if (depth > MAX_DEPTH) { return; }
     let is *dom.Node as c with mut = n.first;
     while (c != null) {
-        let is *dom.Node as next = c.next;
         if (c.kind == dom.ELEMENT) {
-            if (c.scope == scope && _is_name(c, "slot", 4) == 1) { _fill(c, light); }
-            else { _slots(c, scope, light, depth + 1); }
+            if (c.ns == dom.NS_HTML && _is_name(c, "slot", 4) == 1 && *count < MAX_SLOTS) {
+                slots[*count] = cast(i64, c);
+                *count = *count + 1;
+            }
+            _collect_slots(c, slots, count, depth + 1);
         }
-        c = next;
+        c = c.next;
+    }
+}
+let is [MAX_SLOTS]i64 as _slots with mut;
+fn _fill_host(d as *dom.Document, host as *dom.Node) as void {
+    let is i64 as ns with mut = 0;
+    let is *dom.Node as root = host.shadow;
+    _collect_slots(root, cast(*i64, &_slots), &ns, 0);
+    let is i64 as i with mut = 0;
+    let is [MAX_SLOTS]i64 as was with mut;
+    while (i < ns) {
+        let is *dom.Node as sl = cast(*dom.Node, _slots[i]);
+        let is *dom.Node as c with mut = sl.slot_first;
+        while (c != null) {
+            let is *dom.Node as nx = c.slot_next;
+            c.in_slot = cast(*dom.Node, 0);
+            c.slot_next = cast(*dom.Node, 0);
+            c = nx;
+        }
+        sl.slot_first = cast(*dom.Node, 0);
+        was[i] = sl.slot_hash;
+        sl.slot_hash = 0;
+        i = i + 1;
+    }
+    let is [MAX_SLOTS]i64 as tails with mut;
+    i = 0;
+    while (i < ns) { tails[i] = 0; i = i + 1; }
+    let is *dom.Node as c with mut = host.first;
+    while (c != null) {
+        if (c.kind == dom.ELEMENT || c.kind == dom.TEXT) {
+            i = 0;
+            while (i < ns) {
+                let is *dom.Node as sl = cast(*dom.Node, _slots[i]);
+                let is i64 as nl with mut = 0;
+                let is *u8 as name = _slot_name(sl, &nl);
+                if (_wants(c, name, nl) == 1) {
+                    c.in_slot = sl;
+                    c.slot_next = cast(*dom.Node, 0);
+                    if (tails[i] == 0) { sl.slot_first = c; }
+                    else { cast(*dom.Node, tails[i]).slot_next = c; }
+                    tails[i] = cast(i64, c);
+                    sl.slot_hash = (sl.slot_hash ^ cast(i64, c)) * 1099511628211;
+                    break;
+                }
+                i = i + 1;
+            }
+        }
+        c = c.next;
+    }
+    i = 0;
+    while (i < ns) {
+        let is *dom.Node as sl = cast(*dom.Node, _slots[i]);
+        if (sl.slot_hash != was[i] && d.nslot_news < MAX_NEWS) {
+            if (d.slot_news == cast(*i64, 0)) { d.slot_news = cast(*i64, dom.alloc(d, MAX_NEWS * 8)); }
+            d.slot_news[d.nslot_news] = cast(i64, sl);
+            d.nslot_news = d.nslot_news + 1;
+        }
+        i = i + 1;
+    }
+}
+// What a script put under a root may not have had its scope yet, nor is it told where it went.
+fn _keep_scope(n as *dom.Node, scope as i64, depth as i64) as void {
+    if (depth > MAX_DEPTH) { return; }
+    let is *dom.Node as c with mut = n.first;
+    while (c != null) {
+        if (c.kind == dom.ELEMENT) {
+            if (c.scope != scope) { c.scope = scope; }
+            _keep_scope(c, scope, depth + 1);
+        }
+        c = c.next;
+    }
+}
+// Slots hold what they should, as of now.
+fn slots_refresh(d as *dom.Document) as void {
+    if (d.hosts == null || d.slots_gen == dom.tree_gen) { return; }
+    d.slots_gen = dom.tree_gen;
+    let is *dom.Node as h with mut = d.hosts;
+    while (h != null) {
+        _keep_scope(h.shadow, h.shadow.scope, 0);
+        _fill_host(d, h);
+        h = h.host_next;
     }
 }
 
@@ -166,25 +273,22 @@ fn _attach(d as *dom.Document, host as *dom.Node, depth as i64) as void {
     if (t == null) { return; }
     dom.remove(t);
     let is *dom.Node as frag = t.content;
-    let is i64 as scope = _scope_for(frag);
-    host.host_scope = scope;
-    _visit(d, frag, scope, depth + 1);
-
-    // A fragment to hold the light children while the shadow's come in.
-    let is *dom.Node as light = dom.fragment(d, host);
-    dom.move_children(host, light);
-    _slots(frag, scope, light, 0);
-    dom.move_children(frag, host);
+    frag.content = cast(*dom.Node, 0);
+    _visit(d, frag, depth + 1);
+    let is i64 as mode with mut = 1;
+    let is *dom.Attr as m = dom.find_attr(t, "shadowrootmode", 14);
+    if (m != null && m.value_len == 6 && m.value[0] == 99) { mode = 2; }
+    _add_host(d, host, frag, mode);
+    if (rescope(d, frag) == 0) { _mark_dup(frag, 0); }
 }
 
-fn _visit(d as *dom.Document, n as *dom.Node, scope as i64, depth as i64) as void {
+fn _visit(d as *dom.Document, n as *dom.Node, depth as i64) as void {
     if (depth > MAX_DEPTH) { return; }
     let is *dom.Node as c with mut = n.first;
     while (c != null) {
         let is *dom.Node as next = c.next;
         if (c.kind == dom.ELEMENT) {
-            c.scope = scope;
-            _visit(d, c, scope, depth + 1);
+            _visit(d, c, depth + 1);
             _attach(d, c, depth);
         }
         c = next;
@@ -204,9 +308,8 @@ fn _any(n as *dom.Node, depth as i64) as i64 {
     return 0;
 }
 
-// Makes a parsed document flat. A page with no shadow root is left as it is.
+// Roots a parsed document declared, put where they belong. A page with none is left as it is.
 fn flatten(d as *dom.Document) as void {
-    _nscopes = 0;
     if (_any(d.node, 0) == 0) { return; }
-    _visit(d, d.node, 0, 0);
+    _visit(d, d.node, 0);
 }

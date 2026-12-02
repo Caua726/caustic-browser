@@ -4,7 +4,7 @@ var V=function(o,k,v){Object.defineProperty(o,k,{value:v,writable:true,configura
 var acc=function(o,k,g){Object.defineProperty(o,k,{get:g,configurable:true,enumerable:true})};
 var labels={"utf-8":"utf-8","utf8":"utf-8","unicode-1-1-utf-8":"utf-8","unicode11utf8":"utf-8","unicode20utf8":"utf-8","x-unicode20utf8":"utf-8",
 "utf-16le":"utf-16le","utf-16":"utf-16le","ucs-2":"utf-16le","iso-10646-ucs-2":"utf-16le","csunicode":"utf-16le","unicode":"utf-16le","unicodefeff":"utf-16le","utf-16be":"utf-16be","unicodefffe":"utf-16be",
-"iso-8859-1":"windows-1252","latin1":"windows-1252","ascii":"windows-1252","us-ascii":"windows-1252","windows-1252":"windows-1252","cp1252":"windows-1252","x-cp1252":"windows-1252","l1":"windows-1252","iso8859-1":"windows-1252","iso88591":"windows-1252","ansi_x3.4-1968":"windows-1252","cp819":"windows-1252","csisolatin1":"windows-1252","ibm819":"windows-1252","iso-ir-100":"windows-1252","iso_8859-1":"windows-1252"};
+"x-user-defined":"x-user-defined","iso-8859-1":"windows-1252","latin1":"windows-1252","ascii":"windows-1252","us-ascii":"windows-1252","windows-1252":"windows-1252","cp1252":"windows-1252","x-cp1252":"windows-1252","l1":"windows-1252","iso8859-1":"windows-1252","iso88591":"windows-1252","ansi_x3.4-1968":"windows-1252","cp819":"windows-1252","csisolatin1":"windows-1252","ibm819":"windows-1252","iso-ir-100":"windows-1252","iso_8859-1":"windows-1252"};
 var w1252="\u20ac\u0081\u201a\u0192\u201e\u2026\u2020\u2021\u02c6\u2030\u0160\u2039\u0152\u008d\u017d\u008f\u0090\u2018\u2019\u201c\u201d\u2022\u2013\u2014\u02dc\u2122\u0161\u203a\u0153\u009d\u017e\u0178";
 var bytesOf=function(b){
   if(b===undefined)return new Uint8Array(0);
@@ -72,9 +72,10 @@ V(TD.prototype,"decode",function(b,o){
   if(this._e==="utf-8")s=decodeUtf8(u,this._f,stream,out);
   else if(this._e==="utf-16le")s=decode16(u,false,this._f,stream,out);
   else if(this._e==="utf-16be")s=decode16(u,true,this._f,stream,out);
+  else if(this._e==="x-user-defined"){var cu=new Array(u.length);for(var iu=0;iu<u.length;iu++)cu[iu]=u[iu]<128?u[iu]:0xF700+u[iu];s=chunks(cu)}
   else{var cs=new Array(u.length);for(var i=0;i<u.length;i++){var c=u[i];cs[i]=c>=128&&c<160?w1252.charCodeAt(c-128):c}s=chunks(cs)}
   this._r=out.rest?out.rest.slice():null;
-  if(!this._b&&s.length){if(!this._i&&this._e!=="windows-1252"&&s.charCodeAt(0)===0xFEFF)s=s.slice(1);this._b=true}
+  if(!this._b&&s.length){if(!this._i&&this._e!=="windows-1252"&&this._e!=="x-user-defined"&&s.charCodeAt(0)===0xFEFF)s=s.slice(1);this._b=true}
   if(!stream)this._b=false;
   return s;
 });

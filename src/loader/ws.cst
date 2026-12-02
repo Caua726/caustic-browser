@@ -1,0 +1,680 @@
+// loader/ws.cst — WebSocket, RFC 6455, a thread to each socket.
+//
+// The thread alone touches the connection, reading and writing both: TLS has one state for the two
+// directions, and a lock around a read that waits would make a send wait with it. What a script
+// sends is framed here on its own thread, left in a queue, and a byte down a pipe wakes the socket's.
+
+use "std/mem.cst" as mem;
+use "std/sync.cst" as sync;
+use "std/thread.cst" as thread;
+use "caustic-net/core/conn.cst" as conn;
+use "caustic-net/core/bufread.cst" as bufread;
+use "caustic-net/core/bytes.cst" as bytes;
+use "caustic-net/core/entropy.cst" as entropy;
+use "caustic-net/proto/http1.cst" as http;
+use "caustic-net/proto/url.cst" as parsed;
+use "caustic-net/transport/transport.cst" as tp;
+use "caustic-net/transport/tcp_conn.cst" as tcpc;
+use "caustic-net/tls/client.cst" as tlsc;
+use "./net.cst" as net;
+
+let is i64 as MAX_URL with imut = 4096;
+let is i64 as MAX_PROTO with imut = 1024;
+let is i64 as MAX_MESSAGE with imut = 268435456;
+let is i64 as CLOSE_WAIT_MS with imut = 10000;
+
+let is i64 as EV_OPEN with imut = 0;
+let is i64 as EV_TEXT with imut = 1;
+let is i64 as EV_BINARY with imut = 2;
+let is i64 as EV_CLOSE with imut = 3;
+let is i64 as EV_ERROR with imut = 4;
+let is i64 as EV_GONE with imut = 5;     // the thread has ended and the socket can be let go of
+
+struct Ws {
+    owner as *u8;
+    era   as i64;
+    id    as i64;
+    t     as thread.Thread;
+    url   as [MAX_URL]u8;
+    protos as [MAX_PROTO]u8;
+    origin as [MAX_URL]u8;
+    chosen as [MAX_PROTO]u8;
+    wake_r as i64;
+    wake_w as i64;
+    out    as *u8;
+    out_n  as i64;
+    out_cap as i64;
+    close_sent as i64;
+    closing_at as i64;
+    abort  as i64;
+    // The thread's own.
+    c      as *conn.Conn;
+    tls    as i64;
+    br     as bufread.BufReader;
+    brbuf  as [16384]u8;
+    rb     as *u8;
+    rb_n   as i64;
+    rb_cap as i64;
+    msg    as *u8;
+    msg_n  as i64;
+    msg_cap as i64;
+    msg_op as i64;
+    next   as *Ws;
+}
+struct Event {
+    w     as *Ws;
+    kind  as i64;
+    code  as i64;
+    clean as i64;
+    n     as i64;
+    size  as i64;
+    next  as *Event;
+    data  as [1]u8;
+}
+
+let is sync.Mutex as _lock with mut;
+let is *Ws as _all with mut = cast(*Ws, 0);
+let is *Event as _ev with mut = cast(*Event, 0);
+let is *Event as _ev_tail with mut = cast(*Event, 0);
+let is *u8 as _notify with mut = cast(*u8, 0);
+
+// Called when there is something to take, from any thread.
+fn on_event(notify as *u8) as void { _notify = notify; }
+
+fn _emit(w as *Ws, kind as i64, code as i64, clean as i64, p as *u8, n as i64) as void {
+    let is i64 as size = sizeof(Event) + n + 1;
+    let is *Event as e = cast(*Event, mem.core.mmap_anon(size));
+    e.w = w;
+    e.kind = kind;
+    e.code = code;
+    e.clean = clean;
+    e.n = n;
+    e.size = size;
+    if (n > 0) { mem.core.memcpy(cast(*u8, &e.data), p, n); }
+    sync.mutex_lock(&_lock);
+    if (_ev_tail == null) { _ev = e; }
+    else { _ev_tail.next = e; }
+    _ev_tail = e;
+    sync.mutex_unlock(&_lock);
+    if (cast(i64, _notify) != 0) { call(_notify); }
+}
+fn take() as *Event {
+    sync.mutex_lock(&_lock);
+    let is *Event as e = _ev;
+    _ev = cast(*Event, 0);
+    _ev_tail = cast(*Event, 0);
+    sync.mutex_unlock(&_lock);
+    return e;
+}
+fn free_event(e as *Event) as void {
+    if (e.kind == EV_GONE) {
+        let is *Ws as w = e.w;
+        thread.join(&w.t);
+        sync.mutex_lock(&_lock);
+        if (_all == w) { _all = w.next; }
+        else {
+            let is *Ws as q with mut = _all;
+            while (q != null && q.next != w) { q = q.next; }
+            if (q != null) { q.next = w.next; }
+        }
+        sync.mutex_unlock(&_lock);
+        syscall(3, w.wake_r);
+        syscall(3, w.wake_w);
+        if (w.out_cap > 0) { mem.core.munmap(w.out, w.out_cap); }
+        mem.core.munmap(cast(*u8, w), sizeof(Ws));
+    }
+    mem.core.munmap(cast(*u8, e), e.size);
+}
+
+fn _rotl(x as u32, n as i64) as u32 {
+    return cast(u32, ((cast(i64, x) << n) | (cast(i64, x) >> (32 - n))) & 4294967295);
+}
+fn _sha1(p as *u8, n as i64, out as *u8) as void {
+    let is [5]u32 as h with mut;
+    h[0] = cast(u32, 1732584193); h[1] = cast(u32, 4023233417); h[2] = cast(u32, 2562383102);
+    h[3] = cast(u32, 271733878); h[4] = cast(u32, 3285377520);
+    let is [128]u8 as tail with mut;
+    let is i64 as tn with mut = n & 63;
+    let is i64 as i with mut = 0;
+    while (i < 128) { tail[i] = cast(u8, 0); i = i + 1; }
+    i = 0;
+    while (i < tn) { tail[i] = p[n - tn + i]; i = i + 1; }
+    tail[tn] = cast(u8, 128);
+    let is i64 as tlen with mut = 64;
+    if (tn >= 56) { tlen = 128; }
+    let is i64 as bits = n * 8;
+    i = 0;
+    while (i < 8) { tail[tlen - 1 - i] = cast(u8, (bits >> (i * 8)) & 255); i = i + 1; }
+    let is i64 as off with mut = 0;
+    let is i64 as total = n - tn + tlen;
+    while (off < total) {
+        let is *u8 as b with mut = cast(*u8, cast(i64, p) + off);
+        if (off >= n - tn) { b = cast(*u8, cast(i64, &tail) + off - (n - tn)); }
+        let is [80]u32 as w with mut;
+        let is i64 as t with mut = 0;
+        while (t < 16) {
+            w[t] = cast(u32, (cast(i64, b[t * 4]) << 24) | (cast(i64, b[t * 4 + 1]) << 16) | (cast(i64, b[t * 4 + 2]) << 8) | cast(i64, b[t * 4 + 3]));
+            t = t + 1;
+        }
+        while (t < 80) { w[t] = _rotl(w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16], 1); t = t + 1; }
+        let is u32 as a with mut = h[0];
+        let is u32 as bb with mut = h[1];
+        let is u32 as c with mut = h[2];
+        let is u32 as d with mut = h[3];
+        let is u32 as e with mut = h[4];
+        t = 0;
+        while (t < 80) {
+            let is u32 as f with mut = cast(u32, 0);
+            let is u32 as k with mut = cast(u32, 0);
+            if (t < 20) { f = (bb & c) | ((bb ^ cast(u32, 4294967295)) & d); k = cast(u32, 1518500249); }
+            else if (t < 40) { f = bb ^ c ^ d; k = cast(u32, 1859775393); }
+            else if (t < 60) { f = (bb & c) | (bb & d) | (c & d); k = cast(u32, 2400959708); }
+            else { f = bb ^ c ^ d; k = cast(u32, 3395469782); }
+            let is i64 as sum = cast(i64, _rotl(a, 5)) + cast(i64, f) + cast(i64, e) + cast(i64, k) + cast(i64, w[t]);
+            e = d;
+            d = c;
+            c = _rotl(bb, 30);
+            bb = a;
+            a = cast(u32, sum & 4294967295);
+            t = t + 1;
+        }
+        h[0] = cast(u32, (cast(i64, h[0]) + cast(i64, a)) & 4294967295);
+        h[1] = cast(u32, (cast(i64, h[1]) + cast(i64, bb)) & 4294967295);
+        h[2] = cast(u32, (cast(i64, h[2]) + cast(i64, c)) & 4294967295);
+        h[3] = cast(u32, (cast(i64, h[3]) + cast(i64, d)) & 4294967295);
+        h[4] = cast(u32, (cast(i64, h[4]) + cast(i64, e)) & 4294967295);
+        off = off + 64;
+    }
+    let is i64 as q with mut = 0;
+    while (q < 5) {
+        let is i64 as v = cast(i64, h[q]);
+        out[q * 4] = cast(u8, (v >> 24) & 255);
+        out[q * 4 + 1] = cast(u8, (v >> 16) & 255);
+        out[q * 4 + 2] = cast(u8, (v >> 8) & 255);
+        out[q * 4 + 3] = cast(u8, v & 255);
+        q = q + 1;
+    }
+}
+fn _b64(p as *u8, n as i64, out as *u8) as i64 {
+    let is *u8 as t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let is i64 as i with mut = 0;
+    let is i64 as w with mut = 0;
+    while (i < n) {
+        let is i64 as a = cast(i64, p[i]);
+        let is i64 as b with mut = 0;
+        let is i64 as c with mut = 0;
+        if (i + 1 < n) { b = cast(i64, p[i + 1]); }
+        if (i + 2 < n) { c = cast(i64, p[i + 2]); }
+        out[w] = t[a >> 2];
+        out[w + 1] = t[((a & 3) << 4) | (b >> 4)];
+        if (i + 1 < n) { out[w + 2] = t[((b & 15) << 2) | (c >> 6)]; } else { out[w + 2] = cast(u8, 61); }
+        if (i + 2 < n) { out[w + 3] = t[c & 63]; } else { out[w + 3] = cast(u8, 61); }
+        w = w + 4;
+        i = i + 3;
+    }
+    out[w] = cast(u8, 0);
+    return w;
+}
+fn _strlen(s as *u8) as i64 {
+    let is i64 as n with mut = 0;
+    while (s[n] != 0) { n = n + 1; }
+    return n;
+}
+fn _low(c as u8) as i64 {
+    if (c >= 65 && c <= 90) { return cast(i64, c) + 32; }
+    return cast(i64, c);
+}
+fn _same_word(a as *u8, b as *u8) as i64 {
+    let is i64 as i with mut = 0;
+    while (a[i] != 0 && b[i] != 0) {
+        if (_low(a[i]) != _low(b[i])) { return 0; }
+        i = i + 1;
+    }
+    return cast(i64, a[i] == 0 && b[i] == 0);
+}
+// Whether a comma list has the word, whatever the case.
+fn _has_token(list as *u8, w as *u8) as i64 {
+    let is i64 as n = _strlen(w);
+    let is i64 as i with mut = 0;
+    while (list[i] != 0) {
+        while (list[i] == 32 || list[i] == 9 || list[i] == 44) { i = i + 1; }
+        let is i64 as k with mut = 0;
+        while (k < n && list[i + k] != 0 && _low(list[i + k]) == _low(w[k])) { k = k + 1; }
+        if (k == n && (list[i + k] == 0 || list[i + k] == 44 || list[i + k] == 32 || list[i + k] == 9)) { return 1; }
+        while (list[i] != 0 && list[i] != 44) { i = i + 1; }
+    }
+    return 0;
+}
+fn _utf8_ok(p as *u8, n as i64) as i64 {
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        let is i64 as c = cast(i64, p[i]);
+        if (c < 128) { i = i + 1; continue; }
+        let is i64 as need with mut = 0;
+        let is i64 as lo with mut = 128;
+        let is i64 as hi with mut = 191;
+        if (c >= 194 && c <= 223) { need = 1; }
+        else if (c >= 224 && c <= 239) { need = 2; if (c == 224) { lo = 160; } if (c == 237) { hi = 159; } }
+        else if (c >= 240 && c <= 244) { need = 3; if (c == 240) { lo = 144; } if (c == 244) { hi = 143; } }
+        else { return 0; }
+        i = i + 1;
+        while (need > 0) {
+            if (i >= n) { return 0; }
+            let is i64 as x = cast(i64, p[i]);
+            if (x < lo || x > hi) { return 0; }
+            lo = 128;
+            hi = 191;
+            i = i + 1;
+            need = need - 1;
+        }
+    }
+    return 1;
+}
+fn _queue_raw(w as *Ws, p as *u8, n as i64) as void {
+    sync.mutex_lock(&_lock);
+    if (w.out_n + n > w.out_cap) {
+        let is i64 as cap with mut = 65536;
+        while (cap < (w.out_n + n) * 2) { cap = cap * 2; }
+        let is *u8 as bigger = mem.core.mmap_anon(cap);
+        if (w.out_n > 0) { mem.core.memcpy(bigger, w.out, w.out_n); }
+        if (w.out_cap > 0) { mem.core.munmap(w.out, w.out_cap); }
+        w.out = bigger;
+        w.out_cap = cap;
+    }
+    mem.core.memcpy(cast(*u8, cast(i64, w.out) + w.out_n), p, n);
+    w.out_n = w.out_n + n;
+    sync.mutex_unlock(&_lock);
+    let is u8 as one = cast(u8, 1);
+    syscall(1, w.wake_w, cast(i64, &one), 1);
+}
+// A frame from this end is masked, always.
+fn _send_frame(w as *Ws, op as i64, p as *u8, n as i64) as void {
+    let is i64 as size = n + 14;
+    let is *u8 as f = mem.core.mmap_anon(size);
+    let is i64 as at with mut = 0;
+    f[0] = cast(u8, 128 | op);
+    if (n < 126) { f[1] = cast(u8, 128 | n); at = 2; }
+    else if (n < 65536) {
+        f[1] = cast(u8, 128 | 126);
+        f[2] = cast(u8, n >> 8);
+        f[3] = cast(u8, n & 255);
+        at = 4;
+    } else {
+        f[1] = cast(u8, 128 | 127);
+        let is i64 as s with mut = 0;
+        while (s < 8) { f[2 + s] = cast(u8, (n >> ((7 - s) * 8)) & 255); s = s + 1; }
+        at = 10;
+    }
+    let is [4]u8 as mask with mut;
+    entropy.entropy_fill(cast(*u8, &mask), 4);
+    let is i64 as m with mut = 0;
+    while (m < 4) { f[at + m] = mask[m]; m = m + 1; }
+    at = at + 4;
+    let is i64 as i with mut = 0;
+    while (i < n) { f[at + i] = p[i] ^ mask[i & 3]; i = i + 1; }
+    _queue_raw(w, f, at + n);
+    mem.core.munmap(f, size);
+}
+fn _send_close(w as *Ws, code as i64, why as *u8, n as i64) as void {
+    if (w.close_sent != 0) { return; }
+    w.close_sent = 1;
+    w.closing_at = conn.deadline_in(CLOSE_WAIT_MS);
+    let is [128]u8 as b with mut;
+    let is i64 as at with mut = 0;
+    if (code != 0) {
+        b[0] = cast(u8, code >> 8);
+        b[1] = cast(u8, code & 255);
+        at = 2;
+        let is i64 as i with mut = 0;
+        while (i < n && i < 123) { b[at] = why[i]; at = at + 1; i = i + 1; }
+    }
+    _send_frame(w, 8, cast(*u8, &b), at);
+}
+fn _flush(w as *Ws) as i64 {
+    sync.mutex_lock(&_lock);
+    let is *u8 as p = w.out;
+    let is i64 as n = w.out_n;
+    let is i64 as cap = w.out_cap;
+    w.out = cast(*u8, 0);
+    w.out_n = 0;
+    w.out_cap = 0;
+    sync.mutex_unlock(&_lock);
+    if (n == 0) {
+        if (cap > 0) { mem.core.munmap(p, cap); }
+        return 0;
+    }
+    let is i64 as rc = conn.conn_write_all(w.c, p, n);
+    mem.core.munmap(p, cap);
+    if (rc < 0) { return rc; }
+    return 0;
+}
+// Handshake. 0 when it is open.
+fn _shake(w as *Ws) as i64 {
+    let is parsed.Url as u with mut = parsed.url_parse(cast(*u8, &w.url));
+    if (u.ok != 0) { return 0 - 1; }
+    let is [512]u8 as host with mut;
+    if (parsed.url_host(&u, cast(*u8, &host), 512) < 0) { return 0 - 1; }
+    let is i64 as port with mut = u.port;
+    w.tls = u.tls;
+    if (port <= 0) { if (w.tls == 1) { port = 443; } else { port = 80; } }
+    let is *conn.Conn as raw = tp.dial_host(cast(*u8, &host), port);
+    if (cast(i64, raw) == 0) { return 0 - 1; }
+    tp.set_recv_timeout(raw, 30);
+    tp.set_send_timeout(raw, 30);
+    tp.set_nodelay(raw);
+    w.c = raw;
+    if (w.tls == 1) {
+        w.c = tlsc.tls_client(raw, cast(*u8, &host), net.trust_store());
+        if (cast(i64, w.c) == 0) { return 0 - 1; }
+    }
+    let is [16]u8 as nonce with mut;
+    entropy.entropy_fill(cast(*u8, &nonce), 16);
+    let is [32]u8 as key with mut;
+    let is i64 as kn = _b64(cast(*u8, &nonce), 16, cast(*u8, &key));
+    let is [2048]u8 as target with mut;
+    if (parsed.url_request_target(&u, cast(*u8, &target), 2048) < 0) { return 0 - 1; }
+    let is [512]u8 as hosth with mut;
+    if (parsed.url_host_header(&u, cast(*u8, &hosth), 512) < 0) { return 0 - 1; }
+    let is bytes.Bytes as req with mut = bytes.bytes_new(1024);
+    http.req_begin(&req, "GET", cast(*u8, &target));
+    http.req_header(&req, "Host", cast(*u8, &hosth));
+    http.req_header(&req, "User-Agent", net.USER_AGENT);
+    http.req_header(&req, "Connection", "Upgrade");
+    http.req_header(&req, "Upgrade", "websocket");
+    http.req_header(&req, "Origin", cast(*u8, &w.origin));
+    http.req_header(&req, "Sec-WebSocket-Version", "13");
+    http.req_header(&req, "Sec-WebSocket-Key", cast(*u8, &key));
+    if (w.protos[0] != 0) { http.req_header(&req, "Sec-WebSocket-Protocol", cast(*u8, &w.protos)); }
+    let is [4096]u8 as cookies with mut;
+    if (net.ws_cookies(&u, cast(*u8, &cookies), 4096) > 0) { http.req_header(&req, "Cookie", cast(*u8, &cookies)); }
+    http.req_end(&req);
+    let is i64 as sent = http.req_send(w.c, &req);
+    let is i64 as want = req.len;
+    bytes.bytes_free(&req);
+    if (sent != want) { return 0 - 1; }
+    bufread.br_init(&w.br, w.c, cast(*u8, &w.brbuf), 16384);
+    bufread.br_set_deadline(&w.br, conn.deadline_in(30000));
+    let is http.Response as r;
+    let is *u8 as hb = mem.core.mmap_anon(32768);
+    let is i64 as rc = http.resp_read_head(&w.br, &r, hb, 32768);
+    bufread.br_set_deadline(&w.br, 0);
+    let is i64 as ok with mut = cast(i64, rc >= 0 && r.status == 101);
+    if (ok == 1) { net.ws_set_cookies(&r, &u); }
+    let is [256]u8 as v with mut;
+    if (ok == 1) {
+        if (http.resp_header(&r, "upgrade", cast(*u8, &v), 256) <= 0 || _same_word(cast(*u8, &v), "websocket") == 0) { ok = 0; }
+    }
+    if (ok == 1) {
+        if (http.resp_header(&r, "connection", cast(*u8, &v), 256) <= 0 || _has_token(cast(*u8, &v), "upgrade") == 0) { ok = 0; }
+    }
+    if (ok == 1) {
+        // Key and GUID, hashed: that the other end understood what it was asked.
+        let is [128]u8 as joined with mut;
+        let is *u8 as guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+        let is i64 as i with mut = 0;
+        while (i < kn) { joined[i] = key[i]; i = i + 1; }
+        let is i64 as g with mut = 0;
+        while (guid[g] != 0) { joined[i] = guid[g]; i = i + 1; g = g + 1; }
+        let is [20]u8 as dig with mut;
+        _sha1(cast(*u8, &joined), i, cast(*u8, &dig));
+        let is [64]u8 as acc with mut;
+        _b64(cast(*u8, &dig), 20, cast(*u8, &acc));
+        if (http.resp_header(&r, "sec-websocket-accept", cast(*u8, &v), 256) <= 0) { ok = 0; }
+        else {
+            let is i64 as q with mut = 0;
+            while (acc[q] != 0 && v[q] == acc[q]) { q = q + 1; }
+            if (acc[q] != 0 || v[q] != 0) { ok = 0; }
+        }
+    }
+    if (ok == 1) {
+        // Nothing was offered, so no extension can be accepted; and only a protocol that was asked for.
+        if (http.resp_header(&r, "sec-websocket-extensions", cast(*u8, &v), 256) > 0) { ok = 0; }
+        w.chosen[0] = cast(u8, 0);
+        if (ok == 1 && http.resp_header(&r, "sec-websocket-protocol", cast(*u8, &w.chosen), MAX_PROTO) > 0) {
+            if (w.protos[0] == 0 || _has_token(cast(*u8, &w.protos), cast(*u8, &w.chosen)) == 0) { ok = 0; }
+        }
+        else if (ok == 1 && w.protos[0] != 0) { ok = 0; }
+    }
+    mem.core.munmap(hb, 32768);
+    if (ok == 0) { return 0 - 1; }
+    return 0;
+}
+fn _readable_now(w as *Ws) as i64 {
+    if (bufread.br_buffered(&w.br) > 0) { return 1; }
+    if (w.tls == 1) {
+        let is *tlsc.TlsCtx as t = cast(*tlsc.TlsCtx, w.c.ctx);
+        if (t.rpos < t.rlen || t.saw_close == 1 || bufread.br_buffered(&t.br) > 0) { return 1; }
+    }
+    return 0;
+}
+fn _sock_fd(w as *Ws) as i64 {
+    if (w.tls == 1) { return tcpc.conn_fd(cast(*tlsc.TlsCtx, w.c.ctx).inner); }
+    return tcpc.conn_fd(w.c);
+}
+// 2 ended well (the closing handshake is over), 1 go on, <= 0 failed with this code negated.
+fn _frames(w as *Ws) as i64 {
+    while (1 == 1) {
+        if (w.rb_n < 2) { return 1; }
+        let is i64 as b0 = cast(i64, w.rb[0]);
+        let is i64 as b1 = cast(i64, w.rb[1]);
+        if ((b0 & 112) != 0 || (b1 & 128) != 0) { return 0 - 1002; }
+        let is i64 as op = b0 & 15;
+        let is i64 as fin = (b0 >> 7) & 1;
+        let is i64 as n with mut = b1 & 127;
+        let is i64 as at with mut = 2;
+        if (op >= 8) {
+            if (fin == 0 || n > 125) { return 0 - 1002; }
+            if (op > 10) { return 0 - 1002; }
+        } else if (op > 2) { return 0 - 1002; }
+        if (n == 126) {
+            if (w.rb_n < 4) { return 1; }
+            n = (cast(i64, w.rb[2]) << 8) | cast(i64, w.rb[3]);
+            if (n < 126) { return 0 - 1002; }
+            at = 4;
+        } else if (n == 127) {
+            if (w.rb_n < 10) { return 1; }
+            if (w.rb[2] >= 128) { return 0 - 1002; }
+            n = 0;
+            let is i64 as s with mut = 0;
+            while (s < 8) { n = (n << 8) | cast(i64, w.rb[2 + s]); s = s + 1; }
+            if (n < 65536) { return 0 - 1002; }
+            at = 10;
+        }
+        if (n > MAX_MESSAGE) { return 0 - 1009; }
+        if (w.rb_n < at + n) {
+            if (at + n > w.rb_cap) { _room_rb(w, at + n); }
+            return 1;
+        }
+        let is *u8 as p = cast(*u8, cast(i64, w.rb) + at);
+        if (op == 8) {
+            let is i64 as code with mut = 1005;
+            let is *u8 as why with mut = "";
+            let is i64 as wn with mut = 0;
+            if (n == 1) { return 0 - 1002; }
+            if (n >= 2) {
+                code = (cast(i64, p[0]) << 8) | cast(i64, p[1]);
+                if (code < 1000 || code == 1004 || code == 1005 || code == 1006 || code == 1015 || (code > 1014 && code < 3000) || code >= 5000) { return 0 - 1002; }
+                why = cast(*u8, cast(i64, p) + 2);
+                wn = n - 2;
+                if (_utf8_ok(why, wn) == 0) { return 0 - 1007; }
+            }
+            // The other end started it: answer in its words. If this end did, this is the answer.
+            if (w.close_sent == 0) {
+                if (code == 1005) { _send_close(w, 0, "", 0); } else { _send_close(w, code, why, wn); }
+            }
+            _flush(w);
+            _emit(w, EV_CLOSE, code, 1, why, wn);
+            return 2;
+        }
+        if (op == 9) {
+            if (w.close_sent == 0) { _send_frame(w, 10, p, n); }
+        }
+        else if (op != 10) {
+            if (op == 0 && w.msg_op == 0) { return 0 - 1002; }
+            if (op != 0 && w.msg_op != 0) { return 0 - 1002; }
+            if (op != 0) { w.msg_op = op; w.msg_n = 0; }
+            if (fin == 1 && op != 0) {
+                // Whole in one frame, the usual case: no copy on the way.
+                if (op == 1 && _utf8_ok(p, n) == 0) { return 0 - 1007; }
+                if (w.close_sent == 0) { _emit(w, op, 0, 0, p, n); }
+                w.msg_op = 0;
+            } else {
+                if (w.msg_n + n > MAX_MESSAGE) { return 0 - 1009; }
+                if (w.msg_n + n > w.msg_cap) {
+                    let is i64 as cap with mut = 65536;
+                    while (cap < (w.msg_n + n) * 2) { cap = cap * 2; }
+                    let is *u8 as bigger = mem.core.mmap_anon(cap);
+                    if (w.msg_n > 0) { mem.core.memcpy(bigger, w.msg, w.msg_n); }
+                    if (w.msg_cap > 0) { mem.core.munmap(w.msg, w.msg_cap); }
+                    w.msg = bigger;
+                    w.msg_cap = cap;
+                }
+                if (n > 0) { mem.core.memcpy(cast(*u8, cast(i64, w.msg) + w.msg_n), p, n); }
+                w.msg_n = w.msg_n + n;
+                if (fin == 1) {
+                    if (w.msg_op == 1 && _utf8_ok(w.msg, w.msg_n) == 0) { return 0 - 1007; }
+                    if (w.close_sent == 0) { _emit(w, w.msg_op, 0, 0, w.msg, w.msg_n); }
+                    w.msg_op = 0;
+                    w.msg_n = 0;
+                }
+            }
+        }
+        let is i64 as used = at + n;
+        let is i64 as left = w.rb_n - used;
+        if (left > 0) { mem.core.memmove(w.rb, cast(*u8, cast(i64, w.rb) + used), left); }
+        w.rb_n = left;
+    }
+    return 1;
+}
+fn _room_rb(w as *Ws, need as i64) as void {
+    let is i64 as cap with mut = 65536;
+    while (cap < need) { cap = cap * 2; }
+    if (cap <= w.rb_cap) { return; }
+    let is *u8 as bigger = mem.core.mmap_anon(cap);
+    if (w.rb_n > 0) { mem.core.memcpy(bigger, w.rb, w.rb_n); }
+    if (w.rb_cap > 0) { mem.core.munmap(w.rb, w.rb_cap); }
+    w.rb = bigger;
+    w.rb_cap = cap;
+}
+// Until it ends. Tells of its end: clean, or that it failed.
+fn _pump(w as *Ws) as void {
+    let is [2]i64 as fds with mut;
+    _room_rb(w, 65536);
+    let is i64 as ended with mut = 0;
+    while (ended == 0) {
+        if (w.abort != 0) { ended = 3; break; }
+        if (_flush(w) < 0) { ended = 3; break; }
+        if (w.close_sent == 1 && conn.deadline_expired(w.closing_at) == 1) { ended = 3; break; }
+        let is i64 as can_read with mut = _readable_now(w);
+        if (can_read == 0) {
+            // struct pollfd twice: fd as i32, events as i16, revents as i16.
+            let is [2]i64 as pf with mut;
+            pf[0] = _sock_fd(w) | (1 << 32);
+            pf[1] = w.wake_r | (1 << 32);
+            let is i64 as pr = syscall(7, cast(i64, &pf), 2, 1000);
+            if (pr > 0) {
+                if (((pf[1] >> 48) & 65535) != 0) {
+                    let is [64]u8 as junk with mut;
+                    syscall(0, w.wake_r, cast(i64, &junk), 64);
+                }
+                if (((pf[0] >> 48) & 65535) != 0) { can_read = 1; }
+            }
+        }
+        if (can_read == 0) { continue; }
+        if (w.rb_n == w.rb_cap) { _room_rb(w, w.rb_cap * 2); }
+        let is i64 as n = bufread.br_read(&w.br, cast(*u8, cast(i64, w.rb) + w.rb_n), w.rb_cap - w.rb_n);
+        // The socket just ending is no error of anyone's, only not a clean goodbye.
+        if (n == 0) { ended = 4; break; }
+        if (n < 0) { ended = 3; break; }
+        w.rb_n = w.rb_n + n;
+        let is i64 as f = _frames(w);
+        if (f == 2) { ended = 2; break; }
+        if (f <= 0) {
+            _send_close(w, 0 - f, "", 0);
+            _flush(w);
+            _emit(w, EV_ERROR, 0, 0, "", 0);
+            _emit(w, EV_CLOSE, 1006, 0, "", 0);
+            ended = 2;
+            break;
+        }
+    }
+    if (ended >= 3 && w.abort == 0) {
+        if (ended == 3 && w.close_sent == 0) { _emit(w, EV_ERROR, 0, 0, "", 0); }
+        _emit(w, EV_CLOSE, 1006, 0, "", 0);
+    }
+}
+fn _thread(arg as i64) as i64 {
+    let is *Ws as w = cast(*Ws, arg);
+    if (_shake(w) != 0) {
+        if (w.abort == 0) {
+            _emit(w, EV_ERROR, 0, 0, "", 0);
+            _emit(w, EV_CLOSE, 1006, 0, "", 0);
+        }
+    } else {
+        _emit(w, EV_OPEN, 0, 0, cast(*u8, &w.chosen), _strlen(cast(*u8, &w.chosen)));
+        _pump(w);
+    }
+    if (cast(i64, w.c) != 0) { conn.conn_free(w.c); }
+    if (w.rb_cap > 0) { mem.core.munmap(w.rb, w.rb_cap); }
+    if (w.msg_cap > 0) { mem.core.munmap(w.msg, w.msg_cap); }
+    _emit(w, EV_GONE, 0, 0, "", 0);
+    return 0;
+}
+fn _copy(to as *u8, cap as i64, from as *u8, n as i64) as void {
+    let is i64 as i with mut = 0;
+    while (i < n && i < cap - 1) { to[i] = from[i]; i = i + 1; }
+    to[i] = cast(u8, 0);
+}
+fn open(owner as *u8, era as i64, id as i64, u as *u8, un as i64, protos as *u8, pn as i64, origin as *u8, on as i64) as i64 {
+    let is *Ws as w = cast(*Ws, mem.core.mmap_anon(sizeof(Ws)));
+    w.owner = owner;
+    w.era = era;
+    w.id = id;
+    _copy(cast(*u8, &w.url), MAX_URL, u, un);
+    _copy(cast(*u8, &w.protos), MAX_PROTO, protos, pn);
+    _copy(cast(*u8, &w.origin), MAX_URL, origin, on);
+    // pipe2 with O_NONBLOCK | O_CLOEXEC: a full pipe is already a wake-up waiting to happen.
+    let is [2]i32 as p with mut;
+    if (syscall(293, cast(i64, &p), 2048 | 524288) != 0) {
+        mem.core.munmap(cast(*u8, w), sizeof(Ws));
+        return 0;
+    }
+    w.wake_r = cast(i64, p[0]);
+    w.wake_w = cast(i64, p[1]);
+    sync.mutex_lock(&_lock);
+    w.next = _all;
+    _all = w;
+    sync.mutex_unlock(&_lock);
+    thread.spawn(&w.t, cast(*u8, fn_ptr(_thread)), cast(i64, w));
+    return 1;
+}
+fn _find(owner as *u8, id as i64) as *Ws {
+    let is *Ws as w with mut = _all;
+    while (w != null) {
+        if (w.owner == owner && w.id == id && w.abort == 0) { return w; }
+        w = w.next;
+    }
+    return cast(*Ws, 0);
+}
+fn send(owner as *u8, id as i64, binary as i64, p as *u8, n as i64) as void {
+    let is *Ws as w = _find(owner, id);
+    if (w == null || w.close_sent != 0) { return; }
+    if (binary == 1) { _send_frame(w, 2, p, n); } else { _send_frame(w, 1, p, n); }
+}
+fn close(owner as *u8, id as i64, code as i64, why as *u8, n as i64) as void {
+    let is *Ws as w = _find(owner, id);
+    if (w == null) { return; }
+    _send_close(w, code, why, n);
+}
+// Stops without a word: the page is gone, or the script gave up before it opened.
+fn abort(owner as *u8, id as i64) as void {
+    let is *Ws as w with mut = _all;
+    while (w != null) {
+        if (w.owner == owner && (id < 0 || w.id == id)) { 
+            w.abort = 1;
+            let is u8 as one = cast(u8, 1);
+            syscall(1, w.wake_w, cast(i64, &one), 1);
+        }
+        w = w.next;
+    }
+}

@@ -44,6 +44,7 @@ let is i64 as H_MATCHES with imut = 42;
 let is i64 as H_MEDIA with imut = 43;
 let is i64 as H_INJECT with imut = 44;
 let is i64 as H_TREE_GEN with imut = 45;
+let is i64 as H_SHADOW with imut = 46;
 let is i64 as H_COMPUTED with imut = 24;
 fn hc(i as i64) as *u8 { return cast(*u8, host_t[i]); }
 
@@ -151,6 +152,92 @@ fn wrap_grow() as void {
     }
     syscall(11, oldt, olds * 16);
 }
+let is i64 as P_SHADOW with mut = 10;
+// Up one, from a shadow root to its host: where a tree that has them goes on.
+fn up_composed(x as i64) as i64 {
+    let is i64 as p = call(hc(H_PARENT), x);
+    if (p != 0) { return p; }
+    return call(hc(H_SHADOW), 3, x, 0);
+}
+// Whether something in a shadow tree can be seen from here. A wrapper for what a script asks of them.
+fn tree_root(x0 as i64) as i64 {
+    let is i64 as x with mut = x0;
+    while (1 == 1) {
+        let is i64 as p = call(hc(H_PARENT), x);
+        if (p == 0) { return x; }
+        x = p;
+    }
+    return x;
+}
+// Is the tree of root r one that the node c sits in, or under something of?
+fn tree_above(r as i64, c0 as i64) as i64 {
+    let is i64 as c with mut = c0;
+    while (c != 0) {
+        let is i64 as tr = tree_root(c);
+        if (tr == r) { return 1; }
+        c = call(hc(H_SHADOW), 3, tr, 0);
+    }
+    return 0;
+}
+// A node as seen from c: what is hidden in a shadow tree c is not in shows as its host.
+fn retarget(a0 as i64, c as i64) as i64 {
+    let is i64 as a with mut = a0;
+    while (1 == 1) {
+        let is i64 as r = tree_root(a);
+        if (call(hc(H_SHADOW), 2, r, 0) == 0) { return a; }
+        if (c != 0 && tree_above(r, c) == 1) { return a; }
+        a = call(hc(H_SHADOW), 3, r, 0);
+    }
+    return a;
+}
+let is i64 as slots_on with mut = 0;
+let is i64 as slots_seen with mut = 0;
+fn n_shadow(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    let is i64 as op = cast(i64, to_i32(a));
+    if (op == 10) { P_SHADOW = b; return UNDEF; }
+    if (op == 8) {
+        if (call(hc(H_SHADOW), 8, 0, 0) != 0) { slots_on = 1; return TRUEV; }
+        return FALSEV;
+    }
+    if (op == 12) { return wrap(call(hc(H_SHADOW), 9, 0, 0)); }
+    if (op == 7) {
+        let is i64 as r = arr_new(4);
+        while (1 == 1) {
+            let is i64 as s = call(hc(H_SHADOW), 7, 0, 0);
+            if (s == 0) { break; }
+            arr_push(r, wrap(s));
+        }
+        return r;
+    }
+    let is i64 as node = node_of(b);
+    if (op == 0) { slots_on = 1; return wrap(call(hc(H_SHADOW), 0, node, cast(i64, to_i32(c)))); }
+    if (op == 1 || op == 3 || op == 6) { return wrap(call(hc(H_SHADOW), op, node, 0)); }
+    if (op == 2) { return box_i(call(hc(H_SHADOW), 2, node, 0)); }
+    if (op == 4) {
+        let is i64 as r = arr_new(4);
+        let is i64 as x with mut = call(hc(H_SHADOW), 4, node, 0);
+        while (x != 0) { arr_push(r, wrap(x)); x = call(hc(H_SHADOW), 5, x, 0); }
+        return r;
+    }
+    if (op == 11) { return wrap(retarget(node, 0)); }
+    if (op == 13) {
+        let is *Str as txt = str_of(to_str(c));
+        let is [2]i64 as q;
+        q[0] = cast(i64, txt.bytes);
+        q[1] = txt.len;
+        call(hc(H_SHADOW), 13, node, cast(i64, &q));
+        return UNDEF;
+    }
+    return UNDEF;
+}
+// After a task's microtasks: slots that have new contents say so.
+fn slots_after_micro() as i64 {
+    let is i64 as g = call(hc(H_TREE_GEN));
+    if (g == slots_seen) { return 0; }
+    slots_seen = g;
+    rt_fcall(rt_global_or_undef(lit("__slotsFire")), UNDEF, 0, UNDEF, UNDEF, UNDEF, UNDEF);
+    return 1;
+}
 fn wrap(node as i64) as i64 {
     if (node == 0) { return NULLV; }
     if (wrap_n * 2 >= wrap_sz) { wrap_grow(); }
@@ -170,7 +257,10 @@ fn wrap(node as i64) as i64 {
         }
         else if (nk == 3) { pr = P_TEXT; }
         else if (nk == 8) { pr = P_COMMENT; }
-        else if (nk == 11) { pr = P_FRAGMENT; }
+        else if (nk == 11) {
+            pr = P_FRAGMENT;
+            if (P_SHADOW != 10 && call(hc(H_SHADOW), 2, node, 0) != 0) { pr = P_SHADOW; }
+        }
         else if (nk == 9) { pr = P_DOCUMENT; }
         else if (nk != 1) { pr = P_NODE; }
     }
@@ -540,7 +630,7 @@ fn host_get_raw(ov as i64, node as i64, key as i64) as i64 {
     }
     if (w == 24) {                                                     // isConnected
         let is i64 as x with mut = node;
-        while (x != 0) { if (x == doc_node) { return TRUEV; } x = call(hc(H_PARENT), x); }
+        while (x != 0) { if (x == doc_node) { return TRUEV; } x = up_composed(x); }
         return FALSEV;
     }
     if (w == 25) {                                                     // classList
@@ -558,7 +648,10 @@ fn host_get_raw(ov as i64, node as i64, key as i64) as i64 {
         if (w == 30) { return doc_state; }                             // readyState
         if (w == 31) {                                                 // activeElement
             let is i64 as fo = call(hc(H_STATE), 0, 0);
-            if (fo != 0) { return wrap(fo); }
+            if (fo != 0) {
+                if (slots_on == 1) { return wrap(retarget(fo, 0)); }
+                return wrap(fo);
+            }
             return query_one(node, "body");
         }
         if (w == 32) { return V_location; }                            // location
@@ -1061,6 +1154,7 @@ fn n_get_computed(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) a
         let is i64 as out with mut = 0;
         let is i64 as n = call(hc(H_COMPUTED), node, i, cast(i64, &out));
         if (n > 0) { obj_add(cast(*Obj, r), computed_key[i], str_new(out, n)); }
+        else { obj_add(cast(*Obj, r), computed_key[i], lit("")); }
         i = i + 1;
     }
     return r;
@@ -1090,6 +1184,8 @@ fn n_computed_prop(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) 
     if (v == UNDEF) { return lit(""); }
     return v;
 }
+let is i64 as S_orig with mut = 10;
+let is i64 as S_path with mut = 10;
 fn n_fetch_raw(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     // __fetchRaw(url, method, body, {type, headers, creds, mode}): a number, which __fetchDone
     // hears about later. What it may do with those is the fetcher's to decide, not this.
@@ -1121,7 +1217,13 @@ fn n_fetch_raw(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i
         let is i64 as mv = get_slow(d, lit("mode"), NOIC());
         if (mv != UNDEF) { mode = to_i32(mv); }
     }
-    let is [14]i64 as info;
+    let is [26]i64 as info;
+    info[14] = 0;
+    info[25] = 0;
+    if (is_obj(d) == 1) {
+        if (rt_truthy(get_slow(d, lit("sync"), NOIC())) == 1) { info[14] = 1; }
+        if (rt_truthy(get_slow(d, lit("long"), NOIC())) == 1) { info[25] = 1; }
+    }
     fetch_id = fetch_id + 1;
     info[0] = fetch_id; info[1] = cast(i64, u.bytes); info[2] = u.len; info[3] = has_body;
     info[4] = cast(i64, body.bytes); info[5] = body.len; info[6] = cast(i64, ty.bytes); info[7] = ty.len;
@@ -1129,7 +1231,68 @@ fn n_fetch_raw(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i
     info[12] = creds; info[13] = mode;
     if (bin_n >= 0) { info[4] = bin_p; info[5] = bin_n; }
     if (call(hc(H_FETCH), cast(i64, &info)) == 0) { return box_i(-1); }
+    if (info[14] == 1) {
+        // Answered already: [status, type, headers, url, opaque, bytes], or null.
+        if (info[15] == 0) {
+            info[14] = 2;
+            call(hc(H_FETCH), cast(i64, &info));
+            return NULLV;
+        }
+        let is i64 as out = arr_new(6);
+        arr_push(out, box_i(info[16]));
+        arr_push(out, str_new(info[17], cstrlen(cast(*u8, info[17]))));
+        arr_push(out, str_new(info[18], info[19]));
+        arr_push(out, str_new(info[20], cstrlen(cast(*u8, info[20]))));
+        arr_push(out, box_b(cast(i32, info[21] == 1)));
+        arr_push(out, bytes_value(info[22], info[23]));
+        info[14] = 2;
+        call(hc(H_FETCH), cast(i64, &info));
+        return out;
+    }
     return box_i(fetch_id);
+}
+fn bytes_value(p as i64, n as i64) as i64 {
+    let is i64 as u = rt_fcall(rt_global_or_undef(lit("__fetchAlloc")), UNDEF, 1, box_i(n), UNDEF, UNDEF, UNDEF);
+    if (n > 0) { copy_bytes(cast(i64, cast(*Arr, u).data), p, n); }
+    return u;
+}
+let is i64 as ws_id with mut = 0;
+fn n_ws_open(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    let is *Str as u = str_of(to_str(a));
+    let is *Str as pr = str_of(to_str(b));
+    let is *Str as og = str_of(to_str(c));
+    let is [7]i64 as q;
+    ws_id = ws_id + 1;
+    q[0] = ws_id; q[1] = cast(i64, u.bytes); q[2] = u.len; q[3] = cast(i64, pr.bytes); q[4] = pr.len; q[5] = cast(i64, og.bytes); q[6] = og.len;
+    if (call(hc(H_FRAME), 30, cast(i64, &q)) == 0) { return box_i(-1); }
+    return box_i(ws_id);
+}
+fn n_ws_send(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    let is *Arr as u = cast(*Arr, c);
+    let is [4]i64 as q;
+    q[0] = cast(i64, to_i32(a)); q[1] = cast(i64, to_i32(b)); q[2] = cast(i64, u.data); q[3] = u.len;
+    call(hc(H_FRAME), 31, cast(i64, &q));
+    return UNDEF;
+}
+fn n_ws_close(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    let is *Arr as u = cast(*Arr, c);
+    let is [4]i64 as q;
+    q[0] = cast(i64, to_i32(a)); q[1] = cast(i64, to_i32(b)); q[2] = cast(i64, u.data); q[3] = u.len;
+    call(hc(H_FRAME), 32, cast(i64, &q));
+    return UNDEF;
+}
+fn n_ws_abort(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    let is [1]i64 as q;
+    q[0] = cast(i64, to_i32(a));
+    call(hc(H_FRAME), 33, cast(i64, &q));
+    return UNDEF;
+}
+fn n_fetch_stop(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    let is [26]i64 as info;
+    info[0] = cast(i64, to_i32(a));
+    info[14] = 3;
+    call(hc(H_FETCH), cast(i64, &info));
+    return UNDEF;
 }
 let is i64 as fetch_id with mut = 0;
 fn n_inject_text(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
@@ -1144,12 +1307,28 @@ fn n_media_holds(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as
 }
 fn n_event_path(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     let is i64 as r = arr_new(8);
-    let is i64 as w = get_slow(t, S_target, NOIC());
-    if (is_ptr(w) == 1 && kind_of(w) == K_HOST) {
-        let is i64 as node with mut = node_of(w);
-        while (node != 0) { arr_push(r, wrap(node)); node = call(hc(H_PARENT), node); }
+    // Only while it is on its way, and without what a closed shadow keeps to itself.
+    let is i64 as here = get_slow(t, S_currentTarget, NOIC());
+    if (here == NULLV || here == UNDEF) { return r; }
+    let is i64 as path = get_slow(t, S_path, NOIC());
+    if (is_ptr(path) == 0 || kind_of(path) != K_ARR) { return r; }
+    let is *Arr as pa = cast(*Arr, path);
+    let is i64 as hn with mut = 0;
+    if (is_ptr(here) == 1 && kind_of(here) == K_HOST) { hn = node_of(here); }
+    let is i64 as i with mut = 0;
+    while (i < pa.len) {
+        let is i64 as w = pa.data[i];
+        let is i64 as keep with mut = 1;
+        if (slots_on == 1 && is_ptr(w) == 1 && kind_of(w) == K_HOST) {
+            let is i64 as x with mut = tree_root(node_of(w));
+            while (keep == 1 && call(hc(H_SHADOW), 2, x, 0) != 0) {
+                if (call(hc(H_SHADOW), 2, x, 0) == 2 && (hn == 0 || tree_above(x, hn) == 0)) { keep = 0; }
+                else { x = tree_root(call(hc(H_SHADOW), 3, x, 0)); }
+            }
+        }
+        if (keep == 1) { arr_push(r, w); }
+        i = i + 1;
     }
-    arr_push(r, G_global);
     return r;
 }
 fn n_get_selection(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { return NULLV; }
@@ -1193,6 +1372,15 @@ fn call_guarded(f as i64, w as i64, evt as i64) as void {
     if (by_script == 0) { run_micro(); }
 }
 fn listeners_run(w as i64, evt as i64, ty as i64, phase as i64, capture as i64) as i64 {
+    if (slots_on == 1) {
+        // Who it is at, as seen from who is listening.
+        let is i64 as orig = get_slow(evt, S_orig, NOIC());
+        if (orig != UNDEF) {
+            let is i64 as here with mut = 0;
+            if (is_ptr(w) == 1 && kind_of(w) == K_HOST) { here = node_of(w); }
+            set_slow(evt, S_target, wrap(retarget(node_of(orig), here)), NOIC());
+        }
+    }
     let is *Obj as o = cast(*Obj, w);
     if (phase >= 2 && capture == 0) {
         // el.onclick and its kin, when something set one.
@@ -1225,6 +1413,9 @@ fn listeners_run(w as i64, evt as i64, ty as i64, phase as i64, capture as i64) 
 // Capture from the window down, the target, bubbling back up.
 fn fire_event(target_w as i64, evt as i64) as i64 {
     let is i64 as ran = fire_path(target_w, evt);
+    if (slots_on == 1 && get_slow(evt, S_orig, NOIC()) != UNDEF) {
+        set_slow(evt, S_target, wrap(retarget(node_of(get_slow(evt, S_orig, NOIC())), 0)), NOIC());
+    }
     // Once it has gone by, it is at nothing and nowhere.
     set_slow(evt, S_currentTarget, NULLV, NOIC());
     set_slow(evt, S_phase, box_i(0), NOIC());
@@ -1235,13 +1426,61 @@ fn fire_path(target_w as i64, evt as i64) as i64 {
     set_slow(evt, S_target, target_w, NOIC());
     let is i64 as path = arr_new(16);
     let is i64 as node with mut = node_of(target_w);
-    while (node != 0) { arr_push(path, wrap(node)); node = call(hc(H_PARENT), node); }
+    if (slots_on == 1) {
+        // Into the slot a node is assigned to, and out of a shadow to its host, if it may.
+        let is i64 as composed = cast(i64, rt_truthy(get_slow(evt, lit("composed"), NOIC())));
+        let is i64 as first_root = tree_root(node);
+        set_slow(evt, S_orig, target_w, NOIC());
+        while (node != 0) {
+            arr_push(path, wrap(node));
+            let is i64 as sl = call(hc(H_SHADOW), 6, node, 0);
+            if (sl != 0) { node = sl; continue; }
+            if (call(hc(H_SHADOW), 2, node, 0) != 0) {
+                if (composed == 0 && node == first_root) { break; }
+                node = call(hc(H_SHADOW), 3, node, 0);
+                continue;
+            }
+            node = call(hc(H_PARENT), node);
+        }
+    } else {
+        while (node != 0) { arr_push(path, wrap(node)); node = call(hc(H_PARENT), node); }
+    }
     // A picture's or a frame's load is not the window's, not even on the way down.
-    if (ty != stays_key[0]) { arr_push(path, G_global); }
+    if (ty != stays_key[0]) {
+        let is *Arr as sofar = cast(*Arr, path);
+        if (sofar.len > 0 && node_of(sofar.data[sofar.len - 1]) == doc_node) { arr_push(path, G_global); }
+    }
+    set_slow(evt, S_path, path, NOIC());
     let is *Arr as pa = cast(*Arr, path);
     let is i64 as bubbles = cast(i64, rt_truthy(get_slow(evt, S_bubbles, NOIC())));
     let is i64 as ran with mut = 0;
     let is i64 as i with mut = pa.len - 1;
+    let is i64 as orig_node with mut = 0;
+    if (slots_on == 1) { orig_node = node_of(target_w); }
+    if (orig_node != 0) {
+        // A host the event came out of is where it is, seen from there: at-target, bubbling or not.
+        while (i > 0) {
+            let is i64 as here = pa.data[i];
+            let is i64 as at with mut = 1;
+            if (is_ptr(here) == 1 && kind_of(here) == K_HOST && retarget(orig_node, node_of(here)) == node_of(here)) { at = 2; }
+            ran = ran | listeners_run(here, evt, ty, at, 1);
+            if (get_slow(evt, S_stop, NOIC()) == TRUEV) { return ran; }
+            i = i - 1;
+        }
+        ran = ran | listeners_run(pa.data[0], evt, ty, 2, 1);
+        if (get_slow(evt, S_stop_now, NOIC()) != TRUEV) { ran = ran | listeners_run(pa.data[0], evt, ty, 2, 0); }
+        i = 1;
+        while (i < pa.len) {
+            if (get_slow(evt, S_stop, NOIC()) == TRUEV) { return ran; }
+            let is i64 as here = pa.data[i];
+            if (is_ptr(here) == 1 && kind_of(here) == K_HOST && retarget(orig_node, node_of(here)) == node_of(here)) {
+                ran = ran | listeners_run(here, evt, ty, 2, 0);
+            }
+            else if (bubbles == 1) { ran = ran | listeners_run(here, evt, ty, 3, 0); }
+            i = i + 1;
+        }
+        return ran;
+    }
     while (i > 0) {
         ran = ran | listeners_run(pa.data[i], evt, ty, 1, 1);
         if (get_slow(evt, S_stop, NOIC()) == TRUEV) { return ran; }
@@ -1262,7 +1501,7 @@ fn dom_init() as void {
     wrap_sz = 65536;
     wrap_tab = os_map(wrap_sz * 16);
     S_listeners = lit("__listeners"); S_stop = lit("__stop"); S_stop_now = lit("__stopNow"); S_prevented = lit("defaultPrevented");
-    S_target = lit("__evT"); S_currentTarget = lit("__evC"); S_type = lit("type"); S_phase = lit("__evP"); S_bubbles = lit("bubbles");
+    S_orig = lit("__evO"); S_path = lit("__evPath"); S_target = lit("__evT"); S_currentTarget = lit("__evC"); S_type = lit("type"); S_phase = lit("__evP"); S_bubbles = lit("bubbles");
     doc_state = lit("loading");
     K_width = lit("width"); K_height = lit("height");
     stays_key[0] = lit("load"); stays_key[1] = lit("error"); stays_key[2] = lit("focus"); stays_key[3] = lit("blur");
@@ -1402,6 +1641,12 @@ fn dom_init() as void {
     def_prop(g, "document", wrap(doc_node));
     def_n(g, "dispatchEvent", fn_ptr(n_dispatch_window)); def_n(g, "addEventListener", fn_ptr(n_listen)); def_n(g, "removeEventListener", fn_ptr(n_unlisten));
     def_n(g, "__fetchRaw", fn_ptr(n_fetch_raw));
+    def_n(g, "__shadow", fn_ptr(n_shadow));
+    def_n(g, "__fetchStop", fn_ptr(n_fetch_stop));
+    def_n(g, "__wsOpen", fn_ptr(n_ws_open));
+    def_n(g, "__wsSend", fn_ptr(n_ws_send));
+    def_n(g, "__wsClose", fn_ptr(n_ws_close));
+    def_n(g, "__wsAbort", fn_ptr(n_ws_abort));
     def_n(g, "__imgInfo", fn_ptr(n_img_info)); def_n(g, "getComputedStyle", fn_ptr(n_get_computed)); def_n(g, "__mediaHolds", fn_ptr(n_media_holds)); def_n(g, "getSelection", fn_ptr(n_get_selection));
     let is i64 as ev_ctor = fn_with_proto(fn_ptr(n_event), P_EVENT);
     def_prop(g, "Event", ev_ctor);
@@ -1627,13 +1872,30 @@ fn js_fetch_done(id as i64, status as i64, data as i64, n as i64, more as *i64) 
     let is i64 as code = ex.begin(&f);
     if (code != 0) { report_uncaught(code); flush(); return 0; }
     ex.enter(&f);
+    if (more[5] == 2) {
+        rt_fcall(rt_global_or_undef(lit("__fetchPart")), UNDEF, 2, box_i(id), bytes_value(data, n), UNDEF, UNDEF);
+        ex.leave(&f);
+        run_micro();
+        flush();
+        return 1;
+    }
+    if (more[5] == 3) {
+        let is i64 as v with mut = 0;
+        if (more[0] == 2) { v = bytes_value(data, n); } else { v = str_new(data, n); }
+        rt_fcall(rt_global_or_undef(lit("__wsEv")), UNDEF, 4, box_i(id), box_i(more[0]), v, box_i(more[1] * (2 * more[2] - 1)));
+        ex.leave(&f);
+        run_micro();
+        flush();
+        return 1;
+    }
     let is i64 as text = str_new(data, n);
     let is i64 as meta = arr_new(4);
     arr_push(meta, str_new(more[0], cstrlen(cast(*u8, more[0]))));
     arr_push(meta, str_new(more[1], more[2]));
     arr_push(meta, str_new(more[3], cstrlen(cast(*u8, more[3]))));
     arr_push(meta, box_b(cast(i32, more[4] == 1)));
-    rt_fcall(rt_global_or_undef(lit("__fetchDone")), UNDEF, 4, box_i(id), box_i(status), text, meta);
+    if (more[5] == 1) { rt_fcall(rt_global_or_undef(lit("__fetchHead")), UNDEF, 3, box_i(id), box_i(status), meta, UNDEF); }
+    else { rt_fcall(rt_global_or_undef(lit("__fetchDone")), UNDEF, 4, box_i(id), box_i(status), text, meta); }
     ex.leave(&f);
     run_micro();
     flush();

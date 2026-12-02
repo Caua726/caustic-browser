@@ -10,6 +10,7 @@
 // Within a pass the declarations run from least to most important, so the last to
 // write a value is simply the winner.
 
+use "../dom/shadow.cst" as shadow;
 use "../base/arena.cst" as arena;
 use "../dom/dom.cst" as dom;
 use "../dom/tags.cst" as tg;
@@ -69,6 +70,8 @@ struct Entry {
     dyn_next as *Entry;   // among those that ask what a person is doing
     scope as i64;         // whose elements it is for, SCOPE_ALL for every tree's
     of_host as i64;       // it is about the host of that scope, from inside
+    of_slot as i64;       // it is about what is assigned to a slot of that scope
+    of_part as i64;       // it is about a part of a shadow inside that scope
 }
 
 let is i64 as SCOPE_ALL with imut = 0 - 1;
@@ -173,9 +176,13 @@ fn _index(e as *Engine, x as *sh.Selector, r as *sh.Rule) as void {
     e.seq = e.seq + 1;
     en.scope = e.scope_now;
     en.of_host = 0;
+    en.of_slot = 0;
+    en.of_part = 0;
     let is *sh.Simple as part with mut = x.right.first;
     while (part != null) {
-        if (part.kind == sh.S_HOST) { en.of_host = 1; }
+        if (part.kind == sh.S_HOST || part.kind == sh.S_HOST_CONTEXT) { en.of_host = 1; }
+        if (part.kind == sh.S_SLOTTED) { en.of_slot = 1; }
+        if (part.kind == sh.S_PART) { en.of_part = 1; }
         part = part.next;
     }
     if (_selector_asks(x) == 1) {
@@ -185,7 +192,8 @@ fn _index(e as *Engine, x as *sh.Selector, r as *sh.Rule) as void {
     // The most selective name in the rightmost compound.
     let is *sh.Simple as best with mut = cast(*sh.Simple, 0);
     let is *sh.Simple as s with mut = x.right.first;
-    while (s != null) {
+    // What is named in x::part(y) is not the element being styled.
+    while (s != null && en.of_slot == 0 && en.of_part == 0) {
         if (s.kind == sh.S_ID) { best = s; break; }
         if (s.kind == sh.S_CLASS && (best == null || best.kind == sh.S_TYPE)) { best = s; }
         if (s.kind == sh.S_TYPE && best == null) { best = s; }
@@ -271,11 +279,10 @@ fn state_matters(e as *Engine, n as *dom.Node) as i64 {
 // The parent a selector sees: in n's own tree, past the shadow trees it was slotted into,
 // and ending at the host for what is inside a shadow.
 fn _elem_parent(n as *dom.Node) as *dom.Node {
-    let is *dom.Node as p with mut = n.parent;
-    while (p != null && p.kind == dom.ELEMENT) {
-        if (p.scope == n.scope || p.host_scope == n.scope) { return p; }
-        p = p.parent;
-    }
+    let is *dom.Node as p = n.parent;
+    if (p == null) { return p; }
+    if (p.kind == dom.ELEMENT) { return p; }
+    if (p.root_mode != 0) { return p.parent; }
     return cast(*dom.Node, 0);
 }
 
@@ -511,6 +518,21 @@ fn _match_simple(n as *dom.Node, s as *sh.Simple) as i64 {
         if (n.host_scope == 0) { return 0; }
         return cast(i64, s.sub == null || _any_in_list(n, s.sub) == 1);
     }
+    if (k == sh.S_HOST_CONTEXT) {
+        if (n.host_scope == 0) { return 0; }
+        let is *dom.Node as x with mut = n;
+        while (x != null) {
+            if (x.kind == dom.ELEMENT && _any_in_list(x, s.sub) == 1) { return 1; }
+            x = x.parent;
+        }
+        return 0;
+    }
+    if (k == sh.S_SLOTTED) { return _any_in_list(n, s.sub); }
+    if (k == sh.S_PART) {
+        let is *dom.Attr as a = dom.find_attr(n, "part", 4);
+        if (a == null) { return 0; }
+        return _has_word(a.value, a.value_len, s.s, s.n, 0);
+    }
     if (k == sh.S_NOT) { return 1 - _any_in_list(n, s.sub); }
     if (k == sh.S_IS) { return _any_in_list(n, s.sub); }
     if (k == sh.S_HAS) { return _has_below(n, s.sub); }
@@ -532,11 +554,35 @@ fn _match_simple(n as *dom.Node, s as *sh.Simple) as i64 {
 
 fn _match_compound(n as *dom.Node, c as *sh.Compound) as i64 {
     let is *sh.Simple as s with mut = c.first;
+    let is *dom.Node as other = _other_subject(n, c);
     while (s != null) {
-        if (_match_simple(n, s) == 0) { return 0; }
+        if (s.kind == sh.S_SLOTTED || s.kind == sh.S_PART) {
+            if (_match_simple(n, s) == 0) { return 0; }
+        }
+        else if (_match_simple(other, s) == 0) { return 0; }
         s = s.next;
     }
     return 1;
+}
+// x::slotted(y) and x::part(y) are about two elements: y is the one being styled, and the rest,
+// and everything to their left, the slot it is in or the host it is under.
+fn _other_subject(n as *dom.Node, c as *sh.Compound) as *dom.Node {
+    if (n.scope == 0 && n.in_slot == null) { return n; }
+    let is *sh.Simple as s with mut = c.first;
+    while (s != null) {
+        if (s.kind == sh.S_SLOTTED && n.in_slot != null) { return n.in_slot; }
+        if (s.kind == sh.S_PART) {
+            let is *dom.Node as r = _shadow_root_of(n);
+            if (r != null) { return r.parent; }
+        }
+        s = s.next;
+    }
+    return n;
+}
+fn _shadow_root_of(n as *dom.Node) as *dom.Node {
+    let is *dom.Node as x with mut = n;
+    while (x != null && x.root_mode == 0) { x = x.parent; }
+    return x;
 }
 
 // What :scope is while a script asks: the element it asked on.
@@ -551,9 +597,10 @@ fn selector_matches(n as *dom.Node, list as *sh.Selector) as i64 {
 }
 
 // Whether n matches c and everything to its left.
-fn _match_from(n as *dom.Node, c as *sh.Compound) as i64 {
-    if (_match_compound(n, c) == 0) { return 0; }
+fn _match_from(n0 as *dom.Node, c as *sh.Compound) as i64 {
+    if (_match_compound(n0, c) == 0) { return 0; }
     if (c.left == null) { return 1; }
+    let is *dom.Node as n = _other_subject(n0, c);
     if (c.comb == sh.C_CHILD) {
         let is *dom.Node as p = _elem_parent(n);
         if (p != null) { return _match_from(p, c.left); }
@@ -591,6 +638,11 @@ struct _Found {
 
 fn _in_scope(en as *Entry, n as *dom.Node) as i64 {
     if (en.scope == SCOPE_ALL) { return 1; }
+    if (en.of_slot == 1) { return cast(i64, n.in_slot != null && n.in_slot.scope == en.scope); }
+    if (en.of_part == 1) {
+        let is *dom.Node as r = _shadow_root_of(n);
+        return cast(i64, r != null && r.parent.scope == en.scope);
+    }
     if (en.of_host == 1) { return cast(i64, en.scope == n.host_scope); }
     return cast(i64, en.scope == n.scope);
 }
@@ -1400,10 +1452,10 @@ fn _walk(e as *Engine, n as *dom.Node, ps as *Style, depth as i64) as void {
     st.before = _compute(e, n, st, sh.PSEUDO_BEFORE);
     st.after = _compute(e, n, st, sh.PSEUDO_AFTER);
     if (n.ns == dom.NS_HTML && (n.tag == tg.INPUT || n.tag == tg.TEXTAREA)) { st.placeholder = _compute(e, n, st, sh.PSEUDO_PLACEHOLDER); }
-    let is *dom.Node as c with mut = n.first;
+    let is *dom.Node as c with mut = dom.flat_first(n);
     while (c != null) {
         if (c.kind == dom.ELEMENT) { _walk(e, c, st, depth + 1); }
-        c = c.next;
+        c = dom.flat_next(c);
     }
 }
 
@@ -1414,6 +1466,7 @@ fn style_document(e as *Engine, d as *dom.Document, vw as f64, vh as f64) as voi
     e.vw = vw;
     e.vh = vh;
     e.root_em = 16.0;
+    shadow.slots_refresh(d);
     _clear(d.node.first, 0);
     let is *dom.Node as c with mut = d.node.first;
     while (c != null) {
@@ -1432,6 +1485,7 @@ fn _clear(first as *dom.Node, depth as i64) as void {
             c.old_style = c.style;
             c.style = cast(*u8, 0);
             _clear(c.first, depth + 1);
+            if (c.shadow != null) { _clear(c.shadow.first, depth + 1); }
         }
         c = c.next;
     }

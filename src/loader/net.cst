@@ -9,6 +9,12 @@
 
 use "caustic-net/client/fetch.cst" as fetch;
 use "caustic-net/core/conn.cst" as conn;
+use "caustic-net/core/bufread.cst" as bufread;
+use "caustic-net/core/bytes.cst" as bytes;
+use "caustic-net/core/errno.cst" as errno;
+use "caustic-net/transport/transport.cst" as tp;
+use "caustic-net/tls/client.cst" as tlsc;
+use "caustic-net/client/decode.cst" as decode;
 use "caustic-net/proto/http1.cst" as http;
 use "caustic-media/text/sfnt/woff.cst" as woff;
 use "caustic-net/proto/cookie.cst" as cookie;
@@ -21,7 +27,11 @@ use "caustic-net/proto/url.cst" as parsed;
 use "std/sync.cst" as sync;
 use "std/time.cst" as time;
 
-let is i64 as DEADLINE_MS with imut = 15000;
+let is i64 as DEADLINE_MS with imut = 120000;
+// A script's request may wait a long time for its answer, on purpose: that is what long polling is.
+let is i64 as SCRIPT_WAIT_MS with imut = 300000;
+let is i64 as ERR_STOPPED with imut = 0 - 7777;
+let is i64 as PIECE with imut = 65536;
 let is i64 as MAX_URL     with imut = 4096;
 let is i64 as MAX_TYPE    with imut = 128;
 
@@ -40,6 +50,7 @@ struct Resource {
     // A script's request, set before the call: its method, and no cookies either way when it has none.
     req_method as *u8;
     req_nojar  as i64;
+    req_plain  as i64;  // asks for it uncompressed, so it can be read as it comes
     // Who asked, for what happens at each redirect: cookies only where the asker's say goes, and
     // another set of headers once it is at another origin. Empty when it is not a script's.
     req_from   as *u8;
@@ -55,6 +66,12 @@ struct Resource {
     rhead   as *u8;
     rhead_n as i64;
     rhead_cap as i64;
+    // A script's answer comes as it comes, to this: (arg, 0, 0, 0) when the head is known, then
+    // (arg, 1, bytes, n) for each piece. Nonzero to go on. stop asks for it to end, from anywhere.
+    sink     as *u8;
+    sink_arg as *u8;
+    head_sent as i64;
+    stop     as i64;
 }
 
 // Who this browser says it is. "Mozilla/5.0" is the word every browser has opened with since the
@@ -480,6 +497,148 @@ fn _same_origin(a as *u8, b as *u8) as i64 {
 }
 // A script's request, one hop at a time: fetch_method's loop, but what goes with a request is decided
 // again for wherever it has got to, since a redirect can take it to someone else's server.
+// Whether something can be read, without reading: what is here already counts.
+fn _readable(f as *fetch.Fetch, https as i64, br as *bufread.BufReader, ms as i64) as i64 {
+    if (bufread.br_buffered(br) > 0) { return 1; }
+    if (https == 0) { return tp.wait_readable(f.c, ms); }
+    let is *tlsc.TlsCtx as t = cast(*tlsc.TlsCtx, f.c.ctx);
+    if (t.rpos < t.rlen || t.saw_close == 1 || bufread.br_buffered(&t.br) > 0) { return 1; }
+    return tp.wait_readable(t.inner, ms);
+}
+fn _head_known(f as *fetch.Fetch, r as *Resource) as void {
+    r.status = fetch.fetch_status(f);
+    _answer_headers(f, r);
+    let is [256]u8 as head with mut;
+    head[0] = cast(u8, 0);
+    if (fetch.fetch_header(f, "content-type", &head[0], 256) > 0) { _set_type(r, &head[0]); }
+    let is *u8 as fin = fetch.fetch_final_url(f);
+    let is i64 as i with mut = 0;
+    while (i < MAX_URL - 1 && fin[i] != 0) { r.final[i] = fin[i]; i = i + 1; }
+    r.final[i] = cast(u8, 0);
+    r.head_sent = 1;
+}
+// One exchange of a script's request. Unlike fetch._once it sends no type a script did not give,
+// can be stopped at any time, and hands the answer over as it arrives. A compressed answer can
+// only be handed over whole.
+fn _script_once(f as *fetch.Fetch, u as *parsed.Url, method as *u8, deadline as i64, redir as *u8, redirmax as i64, r as *Resource) as i64 {
+    redir[0] = cast(u8, 0);
+    if (cast(i64, f.c) != 0) { conn.conn_free(f.c); f.c = cast(*conn.Conn, 0); }
+    f.tls_err = 0;
+    f.conn_err = 0;
+    f.c = fetch._connect(f, u, deadline);
+    if (cast(i64, f.c) == 0) {
+        if (f.tls_err != 0) { return fetch.FETCH_ERR_TLS; }
+        return fetch.FETCH_ERR_CONNECT;
+    }
+    let is i64 as https = parsed.url_scheme_is(u, "https");
+    // Reads only follow a wait, so this bounds a read that started and then stalled.
+    if (https == 1) { tp.set_recv_timeout(cast(*tlsc.TlsCtx, f.c.ctx).inner, 300); }
+    else { tp.set_recv_timeout(f.c, 300); }
+    let is bytes.Bytes as req with mut = bytes.bytes_new(1024);
+    if (cast(i64, req.ptr) == 0) { return fetch.FETCH_ERR_ALLOC; }
+    let is i64 as rc with mut = 0;
+    let is i64 as keepalive with mut = 0;
+    if (cast(i64, f.pl) != 0) { keepalive = 1; }
+    if (http.req_for_url(&req, method, u, keepalive) < 0) { rc = fetch.FETCH_ERR_SPACE; }
+    if (rc == 0 && http.req_header(&req, "User-Agent", fetch._user_agent) < 0) { rc = fetch.FETCH_ERR_SPACE; }
+    if (rc == 0) {
+        let is *u8 as accept with mut = "*/*";
+        if (cast(i64, f.req_accept) != 0) { accept = f.req_accept; }
+        if (http.req_header(&req, "Accept", accept) < 0) { rc = fetch.FETCH_ERR_SPACE; }
+    }
+    if (rc == 0 && cast(i64, f.req_extra) != 0) {
+        let is *u8 as at with mut = f.req_extra;
+        while (rc == 0 && at[0] != 0) {
+            let is i64 as nl = _strlen(at);
+            let is *u8 as val = cast(*u8, cast(i64, at) + nl + 1);
+            let is i64 as vl = _strlen(val);
+            if (http.req_header(&req, at, val) < 0) { rc = fetch.FETCH_ERR_SPACE; }
+            at = cast(*u8, cast(i64, val) + vl + 1);
+        }
+    }
+    if (rc == 0 && f.accept_encoding == 1 && r.req_plain == 0) {
+        if (http.req_header(&req, "Accept-Encoding", decode.ACCEPT_ENCODING) < 0) { rc = fetch.FETCH_ERR_SPACE; }
+    }
+    if (rc == 0 && cast(i64, f.jar) != 0) {
+        let is [4096]u8 as ch;
+        sync.mutex_lock(&fetch._jar_lock);
+        let is i64 as cookies = cookie.jar_header(f.jar, u, time.unix_time(), cast(*u8, &ch), 4096);
+        sync.mutex_unlock(&fetch._jar_lock);
+        if (cookies > 0 && http.req_header(&req, "Cookie", cast(*u8, &ch)) < 0) { rc = fetch.FETCH_ERR_SPACE; }
+    }
+    if (rc == 0 && cast(i64, f.req_body) != 0) {
+        if (f.req_type[0] != 0 && http.req_header(&req, "Content-Type", f.req_type) < 0) { rc = fetch.FETCH_ERR_SPACE; }
+        if (rc == 0 && http.req_header_int(&req, "Content-Length", f.req_body_n) < 0) { rc = fetch.FETCH_ERR_SPACE; }
+    }
+    if (rc == 0 && http.req_end(&req) < 0) { rc = fetch.FETCH_ERR_SPACE; }
+    if (rc == 0 && cast(i64, f.req_body) != 0 && f.req_body_n > 0) {
+        if (bytes.bytes_append(&req, f.req_body, f.req_body_n) < 0) { rc = fetch.FETCH_ERR_SPACE; }
+    }
+    if (rc != 0) { bytes.bytes_free(&req); return rc; }
+    let is i64 as sent = http.req_send(f.c, &req);
+    let is i64 as want = req.len;
+    bytes.bytes_free(&req);
+    if (sent != want) {
+        if (sent < 0) { return sent; }
+        return 0 - errno.EPIPE;
+    }
+    let is bufread.BufReader as br;
+    bufread.br_init(&br, f.c, f.brbuf, 16384);
+    while (1 == 1) {
+        if (r.stop != 0) { return ERR_STOPPED; }
+        if (_readable(f, https, &br, 200) != 0) { break; }
+        if (conn.deadline_expired(deadline) == 1) { return 0 - errno.ETIMEDOUT; }
+    }
+    rc = http.resp_read_head(&br, &f.r, f.hdrbuf, fetch.MAX_HEAD);
+    if (rc < 0) { return rc; }
+    f.status = f.r.status;
+    if (cast(i64, f.jar) != 0) {
+        sync.mutex_lock(&fetch._jar_lock);
+        cookie.jar_set(f.jar, &f.r, u, time.unix_time());
+        sync.mutex_unlock(&fetch._jar_lock);
+    }
+    let is http.BodyReader as bd;
+    let is i64 as head_only with mut = 0;
+    if (fetch._streq(method, "HEAD") == 1) { head_only = 1; }
+    http.body_init(&bd, &br, &f.r, head_only);
+    if (http.resp_is_redirect(&f.r) == 1 && http.resp_location(&f.r, redir, redirmax) > 0) {
+        http.body_drain(&bd);
+        fetch._recycle(f, u, &bd);
+        return 1;
+    }
+    _head_known(f, r);
+    if (call(r.sink, r.sink_arg, 0, 0, 0) == 0) { return 0; }
+    let is i64 as enc = decode.response_encoding(&f.r);
+    if (enc < 0) { return enc; }
+    let is i64 as whole = cast(i64, enc != decode.ENC_NONE && enc != decode.ENC_IDENTITY);
+    bytes.bytes_reset(&f.body);
+    let is *u8 as piece = mem.core.mmap_anon(PIECE);
+    while (bd.done == 0 && bd.mode != http.BODY_NONE) {
+        if (r.stop != 0) { rc = ERR_STOPPED; break; }
+        if (_readable(f, https, &br, 200) == 0) { continue; }
+        let is i64 as n = http.body_read(&bd, piece, PIECE);
+        if (n < 0) { rc = n; break; }
+        if (n == 0) { break; }
+        if (whole == 1) {
+            if (bytes.bytes_append(&f.body, piece, n) < 0) { rc = fetch.FETCH_ERR_LIMIT; break; }
+        }
+        else if (call(r.sink, r.sink_arg, 1, cast(i64, piece), n) == 0) { rc = ERR_STOPPED; break; }
+    }
+    mem.core.munmap(piece, PIECE);
+    if (rc != 0) { return rc; }
+    fetch._recycle(f, u, &bd);
+    if (whole == 1) {
+        let is bytes.Bytes as plain with mut = bytes.bytes_new(16384);
+        if (cast(i64, plain.ptr) == 0) { return fetch.FETCH_ERR_ALLOC; }
+        sync.mutex_lock(&fetch._decode_lock);
+        let is i64 as dn = decode.decode_body(enc, f.body.ptr, f.body.len, &plain, 1 << 32);
+        sync.mutex_unlock(&fetch._decode_lock);
+        if (dn < 0) { bytes.bytes_free(&plain); return dn; }
+        if (plain.len > 0) { call(r.sink, r.sink_arg, 1, cast(i64, plain.ptr), plain.len); }
+        bytes.bytes_free(&plain);
+    }
+    return 0;
+}
 fn _follow(f as *fetch.Fetch, method as *u8, target as *u8, deadline as i64, r as *Resource) as i64 {
     if (f.inited != 1) { return fetch.FETCH_ERR_ALLOC; }
     f.nredirect = 0;
@@ -509,8 +668,8 @@ fn _follow(f as *fetch.Fetch, method as *u8, target as *u8, deadline as i64, r a
         fetch.fetch_set_jar(f, cast(*cookie.Jar, 0));
         if (r.req_creds == 2 || (r.req_creds == 1 && same_all == 1)) { fetch.fetch_set_jar(f, &_jar); }
         if (same_all == 0 && cast(i64, r.req_extra_away) != 0) { f.req_extra = r.req_extra_away; }
-        let is i64 as rc with mut = fetch._once(f, &f.u, cast(*u8, &m), deadline, cast(*u8, &loc), MAX_URL);
-        if (rc < 0 && f.reused == 1) {
+        let is i64 as rc with mut = _script_once(f, &f.u, cast(*u8, &m), deadline, cast(*u8, &loc), MAX_URL, r);
+        if (rc < 0 && f.reused == 1 && r.head_sent == 0 && rc != ERR_STOPPED) {
             if (fetch._retryable(f, rc) == 1) {
                 if (cast(i64, f.c) != 0) {
                     conn.conn_free(f.c);
@@ -518,7 +677,7 @@ fn _follow(f as *fetch.Fetch, method as *u8, target as *u8, deadline as i64, r a
                 }
                 f.retries = f.retries + 1;
                 f.nopool = 1;
-                rc = fetch._once(f, &f.u, cast(*u8, &m), deadline, cast(*u8, &loc), MAX_URL);
+                rc = _script_once(f, &f.u, cast(*u8, &m), deadline, cast(*u8, &loc), MAX_URL, r);
             }
         }
         if (rc < 0) { return rc; }
@@ -593,7 +752,7 @@ fn _exchange(f as *fetch.Fetch, u as *u8, ctype as *u8, body as *u8, n0 as i64, 
             f.req_origin = cast(*u8, 0);
             f.req_referer = cast(*u8, 0);
         }
-        if (cast(i64, r.req_from) != 0) { rc = _follow(f, r.req_method, u, conn.deadline_in(DEADLINE_MS), r); }
+        if (cast(i64, r.req_from) != 0) { rc = _follow(f, r.req_method, u, conn.deadline_in(SCRIPT_WAIT_MS), r); }
         else { rc = fetch.fetch_method(f, r.req_method, u, conn.deadline_in(DEADLINE_MS)); }
         f.req_body = cast(*u8, 0);
     }
@@ -604,6 +763,11 @@ fn _exchange(f as *fetch.Fetch, u as *u8, ctype as *u8, body as *u8, n0 as i64, 
         r.error = fetch.fetch_err_name(rc);
         fetch.fetch_free(f);
         return 0 - 1;
+    }
+    // All of it has gone to the sink.
+    if (r.head_sent == 1) {
+        fetch.fetch_free(f);
+        return 0;
     }
     r.status = fetch.fetch_status(f);
     if (r.want_head == 1) { _answer_headers(f, r); }
@@ -655,6 +819,23 @@ fn unwrap_font(r as *Resource) as void {
 }
 
 // document.cookie, for a page at u: what its scripts may read, as a Cookie header would have it.
+// For WebSocket, which has its own way through the network and the same cookies.
+fn trust_store() as *trust.TrustStore {
+    _setup();
+    return &_store;
+}
+fn ws_cookies(u as *parsed.Url, out as *u8, max as i64) as i64 {
+    _setup();
+    sync.mutex_lock(&fetch._jar_lock);
+    let is i64 as n = cookie.jar_header(&_jar, u, time.unix_time(), out, max);
+    sync.mutex_unlock(&fetch._jar_lock);
+    return n;
+}
+fn ws_set_cookies(r as *http.Response, u as *parsed.Url) as void {
+    sync.mutex_lock(&fetch._jar_lock);
+    cookie.jar_set(&_jar, r, u, time.unix_time());
+    sync.mutex_unlock(&fetch._jar_lock);
+}
 fn script_cookies(u as *u8, out as *u8, max as i64) as i64 {
     _setup();
     let is parsed.Url as pu with mut = parsed.url_parse(u);

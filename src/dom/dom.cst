@@ -73,10 +73,22 @@ struct Node {
     // back at its template here, because it has no parent to climb to.
     content as *Node;
 
-    // Declarative shadow trees are flattened into the tree: which one an element belongs
-    // to, 0 for the document's, and the one it is host of. See dom/shadow.cst.
+    // Shadow trees, see dom/shadow.cst: which styles an element goes by, 0 for the document's,
+    // and those of the tree it is host of.
     scope      as i64;
     host_scope as i64;
+    // A host: its shadow root, a FRAGMENT that is not among its children but has it as parent.
+    shadow     as *Node;
+    root_mode  as i64;   // that root: 1 open, 2 closed; 0 for every other node
+    host_next  as *Node;
+    // A slot: the first of what is assigned to it. What is assigned: its slot and the next one.
+    slot_first as *Node;
+    slot_hash  as i64;
+    in_slot    as *Node;
+    slot_next  as *Node;
+    // A style or link whose styles another root of the same styles has already brought. On a
+    // root: its adopted sheets, kept in its text, have changed.
+    dup_sheet  as i64;
     // A query container's content box, from the last layout that saw it.
     cont_known as i64;
     cont_w     as f64;
@@ -122,6 +134,14 @@ struct Document {
     blocks as *Block;
     top    as *u8;
     left   as i64;
+    // Shadow trees: every host, what slots hold as of which tree_gen, the styles seen per scope,
+    // and the slots whose contents changed since a script last asked.
+    hosts      as *Node;
+    slots_gen  as i64;
+    scope_hash as *i64;
+    nscopes    as i64;
+    slot_news  as *i64;
+    nslot_news as i64;
 }
 
 // --- memory --------------------------------------------------------------
@@ -212,6 +232,17 @@ fn fragment(d as *Document, host as *Node) as *Node {
     return n;
 }
 
+// The tree that gets drawn: a host's children are its shadow's, and a slot's what is assigned to it.
+fn copy_text(d as *Document, s as *u8, len as i64) as *u8 { return _copy(d, s, len); }
+fn flat_first(n as *Node) as *Node {
+    if (n.shadow != null) { return n.shadow.first; }
+    if (n.slot_first != null) { return n.slot_first; }
+    return n.first;
+}
+fn flat_next(c as *Node) as *Node {
+    if (c.in_slot != null) { return c.slot_next; }
+    return c.next;
+}
 fn comment(d as *Document, s as *u8, len as i64) as *Node {
     let is *Node as n = _node(d, COMMENT);
     n.text = _copy(d, s, len);

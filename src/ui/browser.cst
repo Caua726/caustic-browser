@@ -28,6 +28,7 @@ use "../layout/box.cst" as bx;
 use "../layout/layout.cst" as layout;
 use "../loader/url.cst" as url;
 use "../loader/fetcher.cst" as fetcher;
+use "../loader/ws.cst" as ws;
 use "../page/forms.cst" as forms;
 use "../page/page.cst" as pg;
 use "../paint/display_list.cst" as dl;
@@ -962,8 +963,68 @@ fn _show_pictures(d as *Doc) as void {
 }
 
 // Finished work, from the fetcher's threads, comes round through here.
+fn _answer_part(j as *fetcher.Job) as void {
+    let is i64 as head with mut = 0;
+    let is i64 as n with mut = 0;
+    let is i64 as cap with mut = 0;
+    let is *u8 as p = fetcher.part_of(j, &head, &n, &cap);
+    let is *pg.Page as page with mut = cast(*pg.Page, 0);
+    let is *Doc as d with mut = _doc_of_page(j.owner);
+    let is i64 as framed with mut = 0;
+    if (d != null) { page = d.pg; }
+    else {
+        d = _doc_holding(j.owner);
+        if (d != null) { page = cast(*pg.Page, j.owner); framed = 1; }
+    }
+    if (d != null && pg.is_current(page, j) == 1) {
+        pg.fetch_part(page, j, head, p, n);
+        if (framed == 1) {
+            if (pg.js_changed() != 0) { pg.js_clear(); _restyle_frames(d); }
+            _keep_js(d);
+        } else if (d.pg.loaded != 0) {
+            if (pg.js_changed() != 0) { _restyle(d); pg.js_clear(); }
+            _keep_js(d);
+            d.pictures_due = 1;
+        }
+    }
+    fetcher.part_free(p, cap);
+}
+fn _answer_ws(e as *ws.Event) as void {
+    if (e.kind == ws.EV_GONE) { return; }
+    let is *pg.Page as page with mut = cast(*pg.Page, 0);
+    let is *Doc as d with mut = _doc_of_page(e.w.owner);
+    let is i64 as framed with mut = 0;
+    if (d != null) { page = d.pg; }
+    else {
+        d = _doc_holding(e.w.owner);
+        if (d != null) { page = cast(*pg.Page, e.w.owner); framed = 1; }
+    }
+    if (d == null || pg.ws_event(page, e) == 0) { return; }
+    if (framed == 1) {
+        if (pg.js_changed() != 0) { pg.js_clear(); _restyle_frames(d); }
+        _keep_js(d);
+    } else if (d.pg.loaded != 0) {
+        if (pg.js_changed() != 0) { _restyle(d); pg.js_clear(); }
+        _keep_js(d);
+        d.pictures_due = 1;
+    }
+}
 fn _fetched(user as *u8) as void {
     let is *fetcher.Job as j with mut = fetcher.take();
+    let is *ws.Event as we with mut = ws.take();
+    while (we != null) {
+        let is *ws.Event as we_next = we.next;
+        _answer_ws(we);
+        ws.free_event(we);
+        we = we_next;
+    }
+    // Taken after: what has finished has handed all it had by now, and comes first.
+    let is *fetcher.Job as s with mut = fetcher.take_parts();
+    while (s != null) {
+        let is *fetcher.Job as after = s.s_next;
+        _answer_part(s);
+        s = after;
+    }
     while (j != null) {
         let is *fetcher.Job as next = j.next;
         _answer(j);
@@ -2461,7 +2522,7 @@ fn run() as void {
 
 fn _release_frame_image(im as *dl.Image) as void { pv.release_image(br.t, im); }
 fn _start_fetching() as void {
-    pg.image_release = cast(*u8, fn_ptr(_release_frame_image)); fetcher.start(fn_ptr(_tell_loop), cast(*u8, 0)); }
+    pg.image_release = cast(*u8, fn_ptr(_release_frame_image)); fetcher.start(fn_ptr(_tell_loop), cast(*u8, 0)); ws.on_event(cast(*u8, fn_ptr(fetcher.nudge))); }
 
 // After the program closed: the views are gone, so the lists can go. The textures went
 // with the device.

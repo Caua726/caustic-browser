@@ -23,6 +23,7 @@ use "../dom/dom.cst" as dom;
 use "../dom/tags.cst" as tg;
 use "../dom/shadow.cst" as shadow;
 use "store.cst" as store;
+use "../loader/ws.cst" as ws;
 use "../paint/svg.cst" as paint_svg;
 use "../html/tree.cst" as tree;
 use "../layout/box.cst" as bx;
@@ -250,15 +251,24 @@ fn _attr_is(n as *dom.Node, name as *u8, nlen as i64, val as *u8) as i64 {
 
 // The next element after n in document order, inside root. Null when there is none. A
 // loop over links, so a deep page costs no stack. <template> contents are not children.
+// Every element under root, those in shadow trees too: a host's shadow, then its children.
 fn _next_element(root as *dom.Node, n as *dom.Node) as *dom.Node {
     let is *dom.Node as x with mut = n;
+    let is i64 as down with mut = 1;
     while (1 == 1) {
-        if (x.first != null) {
-            x = x.first;
-        } else {
-            while (x != root && x.next == null) { x = x.parent; }
+        if (down == 1 && x.shadow != null) { x = x.shadow; }
+        if (down == 1 && x.first != null) { x = x.first; }
+        else {
+            down = 0;
             if (x == root) { return cast(*dom.Node, 0); }
-            x = x.next;
+            if (x.root_mode != 0) {
+                // Done with a shadow: on to the host's own children.
+                x = x.parent;
+                if (x.first != null) { x = x.first; down = 1; }
+            }
+            else if (x.next != null) { x = x.next; down = 1; }
+            else { x = x.parent; }
+            if (down == 0) { continue; }
         }
         if (x.kind == dom.ELEMENT) { return x; }
     }
@@ -417,7 +427,7 @@ fn _ask_sheets_of(p as *Page, shadows as i64) as void {
     let is *dom.Node as root = p.doc.node;
     let is *dom.Node as x with mut = _next_element(root, root);
     while (x != null) {
-        if (x.ns == dom.NS_HTML && cast(i64, x.scope != 0) == shadows) {
+        if (x.ns == dom.NS_HTML && cast(i64, x.scope != 0) == shadows && x.dup_sheet == 0) {
             if (x.tag == tg.STYLE && _media_excludes(x) == 0) {
                 let is i64 as n with mut = 0;
                 let is *u8 as text = _element_text(&p.docs_a, x, &n);
@@ -848,6 +858,7 @@ fn cancel(p as *Page) as void {
     p.era = _last_era;
     p.waiting_doc = 0;
     fetcher.cancel(cast(*u8, p));
+    ws.abort(cast(*u8, p), 0 - 1);
 }
 
 fn is_current(p as *Page, j as *fetcher.Job) as i64 { return cast(i64, j.era == p.era); }
@@ -1234,6 +1245,7 @@ fn _js_rect(user as *u8, node as *dom.Node, which as i64) as i64 {
     let is *Page as p = cast(*Page, user);
     _js_ready(p);
     if (p.loaded == 0) { return 0; }
+    _sheets_now(p);
     if (jshost.dirty == 1 || p.root == null) {
         _style_again(p, p.engine.vw, p.engine.vh);
         relayout(p, p.vw, p.vh, &p.js_list);
@@ -1316,6 +1328,7 @@ fn _js_computed(user as *u8, node as *dom.Node, which as i64, out as i64) as i64
     let is *Page as p = cast(*Page, user);
     _js_ready(p);
     if (p.loaded == 0 || node.kind != dom.ELEMENT) { return 0; }
+    _sheets_now(p);
     if (jshost.dirty == 1) { _style_again(p, p.engine.vw, p.engine.vh); jshost.dirty = 2; p.dirty = 1; }
     let is *style.Style as st = style.of(node);
     if (st == null) { return 0; }
@@ -1407,6 +1420,14 @@ fn _js_computed(user as *u8, node as *dom.Node, which as i64, out as i64) as i64
 // and length, its type and length.
 fn _js_fetch(user as *u8, info as *i64) as i64 {
     let is *Page as p = cast(*Page, user);
+    if (info[14] == 3) {
+        fetcher.stop(cast(*u8, p), cast(*u8, info[0]));
+        return 1;
+    }
+    if (info[14] == 2) {
+        fetcher.free(cast(*fetcher.Job, info[24]));
+        return 1;
+    }
     let is [MAX_URL]u8 as abs with mut;
     if (url.resolve(cast(*u8, &p.base), cast(*u8, info[1]), info[2], cast(*u8, &abs), MAX_URL) < 0) { return 0; }
     // A method is a word, upper case as it was made, and three of them no script may send.
@@ -1433,9 +1454,25 @@ fn _js_fetch(user as *u8, info as *i64) as i64 {
         i = i + 1;
     }
     ty[tn] = cast(u8, 0);
-    p.fetches_out = p.fetches_out + 1;
     _asking(p, fetcher.D_EMPTY);
-    fetcher.script(cast(*u8, p), p.era, TAG_FETCH, cast(*u8, info[0]), cast(*u8, &abs), cast(*u8, &m), cast(*u8, &ty), info[3], cast(*u8, info[4]), info[5], cast(*u8, info[10]), info[11], info[12], info[13]);
+    if (info[14] == 1) {
+        let is *fetcher.Job as sj = fetcher.script_now(cast(*u8, p), p.era, TAG_FETCH, cast(*u8, info[0]), cast(*u8, &abs), cast(*u8, &m), cast(*u8, &ty), info[3], cast(*u8, info[4]), info[5], cast(*u8, info[10]), info[11], info[12], info[13]);
+        info[24] = cast(i64, sj);
+        info[15] = sj.ok;
+        info[16] = sj.r.status;
+        info[17] = cast(i64, &sj.r.ctype);
+        info[18] = cast(i64, sj.r.rhead);
+        info[19] = sj.r.rhead_n;
+        info[20] = cast(i64, &sj.r.final);
+        info[21] = sj.opaque;
+        if (sj.r.head_sent == 1) { info[22] = cast(i64, sj.sbuf); info[23] = sj.sn; }
+        else { info[22] = cast(i64, sj.r.data); info[23] = sj.r.len; }
+        if (cast(i64, sj.r.rhead) == 0) { info[18] = cast(i64, ""); info[19] = 0; }
+        if (info[22] == 0) { info[22] = cast(i64, ""); info[23] = 0; }
+        return 1;
+    }
+    p.fetches_out = p.fetches_out + 1;
+    fetcher.script(cast(*u8, p), p.era, TAG_FETCH, cast(*u8, info[0]), cast(*u8, &abs), cast(*u8, &m), cast(*u8, &ty), info[3], cast(*u8, info[4]), info[5], cast(*u8, info[10]), info[11], info[12], info[13], info[25]);
     return 1;
 }
 fn _js_own(p as *Page) as void {
@@ -1500,17 +1537,82 @@ fn _js_script_arrived(p as *Page, j as *fetcher.Job) as void {
     _js_sheets(p);
     if (jshost.dirty != 0) { _load_images(p); _img_fire(p); }
 }
+// A script asks what something looks like just after adding a sheet: it counts already. Scripts
+// that were added wait for the turn to end, as they would.
+let is i64 as _only_sheets with mut = 0;
+fn _sheets_now(p as *Page) as void {
+    if (jshost.sheets_touched == 0) { return; }
+    _only_sheets = 1;
+    _js_sheets_once(p);
+    _only_sheets = 0;
+}
 fn _js_sheets(p as *Page) as void {
     while (jshost.sheets_touched != 0) {
         jshost.sheets_touched = 0;
         _js_sheets_once(p);
     }
 }
+// A sheet in a shadow tree, new since last looked: its root's styles have changed, and so which
+// roots it shares with. Brought only if no root had these, and then all of them, for its scope.
+fn _root_sheets(p as *Page, n as *dom.Node, scope as i64, bring as i64, depth as i64) as void {
+    if (depth > 256) { return; }
+    let is *dom.Node as x with mut = n.first;
+    while (x != null) {
+        if (x.kind == dom.ELEMENT && x.ns == dom.NS_HTML && (x.tag == tg.STYLE || x.tag == tg.LINK)) {
+            x.flags = x.flags | FLAG_SHEET_SEEN;
+            if (bring == 1 && x.tag == tg.STYLE && _media_excludes(x) == 0) {
+                let is i64 as tn with mut = 0;
+                let is *u8 as text = _element_text(&p.docs_a, x, &tn);
+                let is *SheetSlot as sl = _new_slot(p, cast(*SheetSlot, 0), scope, 0);
+                _fill_slot(p, sl, text, tn, cast(*u8, &p.base));
+                if (p.loaded == 1) { _apply_slots(p, sl); jshost.dirty = 1; }
+            }
+            if (bring == 1 && x.tag == tg.LINK) {
+                let is *dom.Attr as rel = dom.find_attr(x, "rel", 3);
+                let is *dom.Attr as href = dom.find_attr(x, "href", 4);
+                if (rel != null && href != null && decl.eq(rel.value, rel.value_len, "stylesheet") == 1) {
+                    let is *SheetSlot as sl = _new_slot(p, cast(*SheetSlot, 0), scope, 0);
+                    sl.link = x;
+                    _ask_sheet(p, sl, href.value, href.value_len, cast(*u8, &p.base));
+                }
+            }
+        }
+        else if (x.kind == dom.ELEMENT) { _root_sheets(p, x, scope, bring, depth + 1); }
+        x = x.next;
+    }
+}
+fn _bring_root(p as *Page, r as *dom.Node) as void {
+    let is i64 as bring = shadow.rescope(&p.doc, r);
+    if (bring == 1 && r.text_len > 0) {
+        let is *SheetSlot as sl = _new_slot(p, cast(*SheetSlot, 0), r.scope, 0);
+        _fill_slot(p, sl, r.text, r.text_len, cast(*u8, &p.base));
+        if (p.loaded == 1) { _apply_slots(p, sl); jshost.dirty = 1; }
+    }
+    _root_sheets(p, r, r.scope, bring, 0);
+    // Elements that moved to another scope match other rules now, whichever brought them.
+    jshost.dirty = 1;
+}
 fn _js_sheets_once(p as *Page) as void {
     let is *dom.Node as root = p.doc.node;
+    let is *dom.Node as h with mut = p.doc.hosts;
+    while (h != null) {
+        if (h.shadow.dup_sheet == 1) {
+            h.shadow.dup_sheet = 0;
+            _bring_root(p, h.shadow);
+        }
+        h = h.host_next;
+    }
     let is *dom.Node as x with mut = _next_element(root, root);
     while (x != null) {
-        if (x.ns == dom.NS_HTML && x.tag == tg.SCRIPT && (x.flags & FLAG_SHEET_SEEN) == 0 && p.js_script != 0) { _js_script_found(p, x); }
+        if (x.ns == dom.NS_HTML && (x.tag == tg.STYLE || x.tag == tg.LINK) && (x.flags & FLAG_SHEET_SEEN) == 0 && x.dup_sheet == 0 && p.doc.hosts != null) {
+            let is *dom.Node as sroot = shadow.root_of(x);
+            if (sroot.root_mode != 0) {
+                _bring_root(p, sroot);
+                x = _next_element(root, x);
+                continue;
+            }
+        }
+        if (_only_sheets == 0 && x.ns == dom.NS_HTML && x.tag == tg.SCRIPT && (x.flags & FLAG_SHEET_SEEN) == 0 && p.js_script != 0) { _js_script_found(p, x); }
         if (x.ns == dom.NS_HTML && (x.flags & FLAG_SHEET_SEEN) == 0 && (x.tag == tg.STYLE || x.tag == tg.LINK)) {
             if (x.tag == tg.STYLE && x.first != null) {
                 x.flags = x.flags | FLAG_SHEET_SEEN;
@@ -1553,8 +1655,47 @@ fn _net_note(what as *u8, u as *u8, status as i64) as void {
     t[i] = 32;
     syscall(1, 2, cast(i64, &t) + i, 24 - i);
 }
+// A script's request still going: its head, if that is new, and what has come since.
+fn fetch_part(p as *Page, j as *fetcher.Job, head as i64, data as *u8, n as i64) as void {
+    if (p.js_done == 0) { return; }
+    _js_own(p);
+    jshost.dirty = 0;
+    let is [6]i64 as more;
+    if (head == 1) {
+        j.head_told = 1;
+        if (j.long_lived == 1) { p.fetches_out = p.fetches_out - 1; }
+        more[0] = cast(i64, &j.r.ctype);
+        more[1] = cast(i64, j.r.rhead);
+        more[2] = j.r.rhead_n;
+        more[3] = cast(i64, &j.r.final);
+        more[4] = 0;
+        more[5] = 1;
+        if (cast(i64, j.r.rhead) == 0) { more[1] = cast(i64, ""); more[2] = 0; }
+        jshost.deliver(&p.doc, p.js_done, cast(i64, j.data), j.r.status, "", 0, cast(*i64, &more));
+    }
+    if (n > 0) {
+        more[5] = 2;
+        jshost.deliver(&p.doc, p.js_done, cast(i64, j.data), 0, data, n, cast(*i64, &more));
+    }
+    _js_sheets(p);
+    if (jshost.dirty != 0) { _load_images(p); _img_fire(p); }
+}
+fn ws_event(p as *Page, e as *ws.Event) as i64 {
+    if (e.w.era != p.era || p.js_done == 0) { return 0; }
+    _js_own(p);
+    jshost.dirty = 0;
+    let is [6]i64 as more;
+    more[0] = e.kind;
+    more[1] = e.code;
+    more[2] = e.clean;
+    more[5] = 3;
+    jshost.deliver(&p.doc, p.js_done, e.w.id, 0, cast(*u8, &e.data), e.n, cast(*i64, &more));
+    _js_sheets(p);
+    if (jshost.dirty != 0) { _load_images(p); _img_fire(p); }
+    return 1;
+}
 fn _fetch_arrived(p as *Page, j as *fetcher.Job) as void {
-    p.fetches_out = p.fetches_out - 1;
+    if (j.long_lived == 0 || j.head_told == 0) { p.fetches_out = p.fetches_out - 1; }
     if (j.ok == 1) { _net_note("net: fetch ", cast(*u8, &j.url), j.r.status); } else { _net_note("net: FAILED ", cast(*u8, &j.url), 0); }
     _js_own(p);
     jshost.dirty = 0;
@@ -1569,6 +1710,7 @@ fn _fetch_arrived(p as *Page, j as *fetcher.Job) as void {
     more[2] = j.r.rhead_n;
     more[3] = cast(i64, &j.r.final);
     more[4] = j.opaque;
+    more[5] = 0;
     if (j.ok == 0 || cast(i64, j.r.rhead) == 0) { more[1] = cast(i64, ""); more[2] = 0; }
     jshost.deliver(&p.doc, p.js_done, cast(i64, j.data), st, data, n, cast(*i64, &more));
     _js_sheets(p);
@@ -2634,6 +2776,14 @@ fn _js_frame(user as *u8, op as i64, a as i64) as i64 {
         return cast(i64, &slot_answer);
     }
     // What lasts, for this page's origin. An origin of nothing has none.
+    if (op >= 30 && op <= 33) {
+        let is *i64 as q = cast(*i64, a);
+        if (op == 30) { return ws.open(cast(*u8, p), p.era, q[0], cast(*u8, q[1]), q[2], cast(*u8, q[3]), q[4], cast(*u8, q[5]), q[6]); }
+        if (op == 31) { ws.send(cast(*u8, p), q[0], q[1], cast(*u8, q[2]), q[3]); return 1; }
+        if (op == 32) { ws.close(cast(*u8, p), q[0], q[1], cast(*u8, q[2]), q[3]); return 1; }
+        ws.abort(cast(*u8, p), q[0]);
+        return 1;
+    }
     if (op == 20 || op == 21 || op == 22) {
         let is *i64 as q = cast(*i64, a);
         let is [MAX_URL]u8 as org;

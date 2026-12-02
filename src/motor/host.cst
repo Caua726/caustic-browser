@@ -1,6 +1,7 @@
 // A page's scripts, from text to running: JS to Caustic text (jsc.cst), the compiler to
 // a .csl, the loader into this process, then the script calls back through a table of
 // these functions, which do what it asks to the document.
+use "../dom/shadow.cst" as shadow;
 use "embed.cst" as embed;
 use "pack.cst" as pack;
 use "image.cst" as image;
@@ -321,6 +322,7 @@ fn h_insert(p as i64, c as i64, ref as i64) as i64 {
     }
     if (ch.parent != null) { dom.remove(ch); }
     if (ref == 0) { dom.append(par, ch); } else { dom.insert_before(par, ch, rf); }
+    if (ch.kind == dom.ELEMENT && ch.scope != par.scope) { shadow.set_scope(ch, par.scope, 0); }
     return c;
 }
 fn h_append(p as i64, c as i64) as i64 { return h_insert(p, c, 0); }
@@ -331,7 +333,40 @@ fn h_tag(node as i64, out as i64) as i64 {
     return n.name_len;
 }
 fn h_root() as i64 { return cast(i64, cur_doc.node); }
-fn h_parent(node as i64) as i64 { return cast(i64, cast(*dom.Node, node).parent); }
+// A shadow root's parent is for the program's own climbing: a script is told it has none.
+fn h_parent(node as i64) as i64 {
+    let is *dom.Node as n = cast(*dom.Node, node);
+    if (n.root_mode != 0) { return 0; }
+    return cast(i64, n.parent);
+}
+fn h_shadow(op as i64, a as i64, b as i64) as i64 {
+    let is *dom.Node as n = cast(*dom.Node, a);
+    if (op == 0) { return cast(i64, shadow.attach(cur_doc, n, b)); }
+    if (op == 1) { return cast(i64, n.shadow); }
+    if (op == 2) { return n.root_mode; }
+    if (op == 3) { if (n.root_mode != 0) { return cast(i64, n.parent); } return 0; }
+    if (op == 8) { return cast(i64, cur_doc.hosts != null); }
+    if (op == 9) { return cast(i64, focused); }
+    if (op == 13) {
+        let is *i64 as q = cast(*i64, b);
+        n.text = dom.copy_text(cur_doc, cast(*u8, q[0]), q[1]);
+        n.text_len = q[1];
+        n.dup_sheet = 1;
+        sheets_touched = 1;
+        dirty = 1;
+        return 1;
+    }
+    shadow.slots_refresh(cur_doc);
+    if (op == 4) { return cast(i64, n.slot_first); }
+    if (op == 5) { return cast(i64, n.slot_next); }
+    if (op == 6) { return cast(i64, n.in_slot); }
+    if (op == 7) {
+        if (cur_doc.nslot_news == 0) { return 0; }
+        cur_doc.nslot_news = cur_doc.nslot_news - 1;
+        return cur_doc.slot_news[cur_doc.nslot_news];
+    }
+    return 0;
+}
 fn h_remove(node as i64) as i64 {
     let is *dom.Node as n = cast(*dom.Node, node);
     if (n.parent != null) { dom.remove(n); dirty = 1; }
@@ -685,6 +720,7 @@ fn _table() as void {
     table[43] = cast(i64, fn_ptr(h_media));
     table[44] = cast(i64, fn_ptr(h_inject));
     table[45] = cast(i64, fn_ptr(h_tree_gen));
+    table[46] = cast(i64, fn_ptr(h_shadow));
     table[39] = cast(i64, fn_ptr(h_img));
     table[40] = cast(i64, fn_ptr(h_area));
     table_ready = 1;
