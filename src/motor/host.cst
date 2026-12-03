@@ -1032,6 +1032,168 @@ fn _piece_path(to as *u8, cache as *u8, hash as i64, k as i64) as void {
     a = _itoa(to, a, k);
     _cat(to, a, ".t");
 }
+// A piece being compiled says so, with a file named after what it will write, holding who is on it.
+// 1 when this process now holds it, 0 when the object appeared while waiting for another to finish.
+fn _claim_path(to as *u8, obj as *u8) as void {
+    let is i64 as a = _cat(to, 0, obj);
+    _cat(to, a, ".claim");
+}
+fn _claim_try(path as *u8) as i64 {
+    let is i64 as fd = syscall(2, path, 193, 384);
+    if (fd >= 0) {
+        let is [24]u8 as pb;
+        let is i64 as pn = _itoa(cast(*u8, &pb), 0, syscall(39));
+        syscall(1, fd, &pb, pn);
+        syscall(3, fd);
+        return 1;
+    }
+    // Held. By nobody, if whoever wrote it has gone.
+    let is i64 as rd = syscall(2, path, 0, 0);
+    if (rd < 0) { return 0; }
+    let is [24]u8 as pb;
+    let is i64 as got = syscall(0, rd, &pb, 23);
+    syscall(3, rd);
+    let is i64 as pid with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < got && pb[i] >= 48 && pb[i] <= 57) { pid = pid * 10 + cast(i64, pb[i]) - 48; i = i + 1; }
+    if (pid > 0 && syscall(62, pid, 0) != 0 - 3) { return 0; }
+    syscall(87, path);
+    return 0;
+}
+fn _claim(path as *u8, obj as *u8) as i64 {
+    let is i64 as waited with mut = 0;
+    while (1 == 1) {
+        if (syscall(21, obj, 4) == 0) { return 0; }
+        if (_claim_try(path) == 1) {
+            // It may have been finished between the two looks.
+            if (syscall(21, obj, 4) == 0) { syscall(87, path); return 0; }
+            return 1;
+        }
+        // Give up waiting long after any compile would have ended, and do it here.
+        if (waited > 60000) { return 1; }
+        let is [2]i64 as ts;
+        ts[0] = 0;
+        ts[1] = 2000000;
+        syscall(35, &ts, 0);
+        waited = waited + 2;
+    }
+    return 1;
+}
+// The hash a text's object goes by: the text, and which program it was made for.
+fn _text_hash(source as *u8, n as i64) as i64 {
+    let is i64 as h with mut = 7809847782465536322;
+    let is i64 as i with mut = 0;
+    while (i < n) { h = (h ^ cast(i64, source[i])) * 1099511628211; i = i + 1; }
+    let is [18]i64 as st with mut;
+    if (syscall(4, "/proc/self/exe", &st) == 0) { h = (h ^ st[11]) * 1099511628211; h = (h ^ st[12]) * 1099511628211; }
+    return h + jsc.trace_calls;
+}
+fn _obj_path(to as *u8, cache as *u8, h as i64) as i64 {
+    let is i64 as a with mut = _cat(to, 0, cache);
+    a = _cat(to, a, "/e");
+    let is i64 as bit with mut = 0;
+    while (bit < 16) {
+        let is i64 as nib = (h >> (bit * 4)) & 15;
+        if (nib < 10) { to[a] = cast(u8, 48 + nib); } else { to[a] = cast(u8, 87 + nib); }
+        a = a + 1;
+        bit = bit + 1;
+    }
+    return _cat(to, a, ".o");
+}
+// One piece compiled by whoever gets to it first; these are not the one being waited for.
+fn _piece_ahead(bundle as *u8, rt as *u8, rn as i64, cache as *u8, script as i64, k as i64, link_to as *u8) as void {
+    let is [700]u8 as pp;
+    _piece_path(cast(*u8, &pp), cache, script, k);
+    let is i64 as fd = syscall(2, &pp, 0, 0);
+    if (fd < 0) { return; }
+    let is i64 as n = syscall(8, fd, 0, 2);
+    syscall(8, fd, 0, 0);
+    let is *u8 as text = cast(*u8, syscall(9, 0, rn + n + 1, 3, 34, -1, 0));
+    let is i64 as i with mut = 0;
+    while (i < rn) { text[i] = rt[i]; i = i + 1; }
+    let is i64 as got with mut = 0;
+    while (got < n) {
+        let is i64 as r = syscall(0, fd, cast(i64, text) + rn + got, n - got);
+        if (r <= 0) { break; }
+        got = got + r;
+    }
+    syscall(3, fd);
+    let is [700]u8 as obj;
+    let is i64 as a = _obj_path(cast(*u8, &obj), cache, _text_hash(cast(*u8, cast(i64, text) + rn), n));
+    let is [720]u8 as cl;
+    _claim_path(cast(*u8, &cl), cast(*u8, &obj));
+    if (syscall(21, &obj, 4) != 0 && _claim_try(cast(*u8, &cl)) == 1) {
+        let is [720]u8 as tmp;
+        let is i64 as ta with mut = _cat(cast(*u8, &tmp), 0, cast(*u8, &obj));
+        ta = _cat(cast(*u8, &tmp), ta, ".building-");
+        ta = _itoa(cast(*u8, &tmp), ta, syscall(39));
+        if (_compile(bundle, text, rn + n, "-O0", cast(*u8, &tmp), link_to) == 0) {
+            _cat(cast(*u8, &tmp), ta, ".cse");
+            syscall(82, &tmp, &obj);
+        }
+        syscall(87, &cl);
+    }
+    syscall(11, text, rn + n + 1);
+}
+// How many compile beside the page: some of the machine, never all of it.
+fn _ahead_workers() as i64 {
+    let is [128]i64 as mask;
+    let is i64 as got = syscall(204, 0, 1024, &mask);
+    let is i64 as cpus with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i * 8 < got) {
+        let is i64 as v with mut = mask[i];
+        while (v != 0) { v = v & (v - 1); cpus = cpus + 1; }
+        i = i + 1;
+    }
+    let is i64 as w with mut = cpus / 2;
+    if (w > AHEAD_MAX) { w = AHEAD_MAX; }
+    return w;
+}
+let is i64 as AHEAD_MAX with imut = 4;
+let is [64]i64 as _ahead_pids with mut;
+// The pieces of a very big script are mostly going to be wanted, each while the page waits for it.
+// So a few processes beside the page compile them ahead, at low priority. They die with it.
+fn _pieces_ahead(bundle as *u8, rt as *u8, rn as i64, cache as *u8, script as i64, count as i64, runs as *u8, link_to as *u8) as void {
+    let is i64 as w = _ahead_workers();
+    if (w < 1 || count < 2) { return; }
+    let is i64 as slot with mut = 0 - 1;
+    let is i64 as i with mut = 0;
+    while (i < 64) {
+        if (_ahead_pids[i] != 0 && syscall(61, _ahead_pids[i], 0, 1, 0) != 0) { _ahead_pids[i] = 0; }
+        if (_ahead_pids[i] == 0 && slot < 0) { slot = i; }
+        i = i + 1;
+    }
+    if (slot < 0) { return; }
+    let is i64 as pid = syscall(57);
+    if (pid < 0) { return; }
+    if (pid > 0) { _ahead_pids[slot] = pid; return; }
+    // Here on, a process of its own, which never goes back to the page.
+    syscall(157, 1, 9);
+    syscall(141, 0, 0, 10);
+    i = 1;
+    while (i < w) {
+        let is i64 as q = syscall(57);
+        if (q == 0) { syscall(157, 1, 9); break; }
+        i = i + 1;
+    }
+    // All go through all, and what one holds another passes by. First what is certain to be
+    // wanted, then the functions, which may be.
+    let is i64 as pass with mut = 1;
+    while (pass >= 0) {
+        let is i64 as k with mut = 0;
+        while (k < count) {
+            if (cast(i64, runs[k]) == pass) { _piece_ahead(bundle, rt, rn, cache, script, k, link_to); }
+            k = k + 1;
+        }
+        pass = pass - 1;
+    }
+    if (i == w) {
+        let is i32 as st with mut = 0;
+        while (syscall(61, 0 - 1, cast(i64, &st), 0, 0) > 0) { }
+    }
+    syscall(231, 0);
+}
 // The script size from which its functions are compiled when first called.
 let is i64 as LAZY_SCRIPT with imut = 262144;
 fn _eval_work(info as *i64) as i64 {
@@ -1061,14 +1223,9 @@ fn _eval_work(info as *i64) as i64 {
     let is *u8 as bundle = embed.start();
     let is i64 as rn with mut = 0;
     let is *u8 as rt = pack.find(bundle, "rt.cst", &rn);
-    let is i64 as h with mut = 7809847782465536322;
-    let is i64 as i with mut = 0;
-    while (i < n) { h = (h ^ cast(i64, source[i])) * 1099511628211; i = i + 1; }
-    let is [18]i64 as st with mut;
-    if (syscall(4, "/proc/self/exe", &st) == 0) { h = (h ^ st[11]) * 1099511628211; h = (h ^ st[12]) * 1099511628211; }
-    h = h + jsc.trace_calls;
+    let is i64 as h = _text_hash(source, n);
     info[9] = h;
-    i = 0;
+    let is i64 as i with mut = 0;
     while (i < evals_n) {
         let is *EvalDone as ed = &evals[i];
         if (ed.page == lp.im.base && ed.hash == h) {
@@ -1091,7 +1248,14 @@ fn _eval_work(info as *i64) as i64 {
         bit = bit + 1;
     }
     _cat(cast(*u8, &obj), a, ".o");
-    if (syscall(21, &obj, 4) != 0) {
+    // A piece may be on its way already, from those compiling ahead.
+    let is [720]u8 as claim;
+    _claim_path(cast(*u8, &claim), cast(*u8, &obj));
+    let is i64 as must with mut = cast(i64, syscall(21, &obj, 4) != 0);
+    if (must == 1 && piece == 1) { must = _claim(cast(*u8, &claim), cast(*u8, &obj)); }
+    let is i64 as pieces_to_go with mut = 0;
+    let is *u8 as piece_runs with mut = cast(*u8, 0);
+    if (must == 1) {
         let is i64 as gn with mut = 0;
         let is *u8 as gtext with mut = source;
         if (piece == 1) {
@@ -1133,6 +1297,10 @@ fn _eval_work(info as *i64) as i64 {
                 pk = pk + 1;
             }
             gtext = main_copy;
+            pieces_to_go = pcount;
+            piece_runs = cast(*u8, syscall(9, 0, pcount + 1, 3, 34, -1, 0));
+            pk = 0;
+            while (pk < pcount) { piece_runs[pk] = cast(u8, jsc.chunk_is_run(pk)); pk = pk + 1; }
         }
         // A very big script is rarely hot all over, and the wait for it is the first thing seen.
         let is *u8 as eval_opt with mut = "-O1";
@@ -1147,9 +1315,27 @@ fn _eval_work(info as *i64) as i64 {
         i = 0;
         while (i < gn) { text[rn + i] = gtext[i]; i = i + 1; }
         jsc.release();
+        let is i64 as t_c = _now_us();
+        if (pieces_to_go > 0) { _pieces_ahead(bundle, rt, rn, cast(*u8, &cache), h, pieces_to_go, piece_runs, cast(*u8, &lp.path)); }
         let is i32 as rc = _compile(bundle, text, rn + gn, eval_opt, cast(*u8, &tmp), cast(*u8, &lp.path));
         syscall(11, text, rn + gn + 1);
+        if (piece == 1) { syscall(87, &claim); }
         if (rc != 0) { io.write_str(2, "js: eval: the compiler refused the text\n"); return 0; }
+        if (env.getenv("CAUSTIC_JS_TIMES") != null) {
+            let is [128]u8 as tb;
+            let is i64 as tw with mut = _cat(cast(*u8, &tb), 0, "js: unit piece=");
+            tw = _itoa(cast(*u8, &tb), tw, piece);
+            tw = _cat(cast(*u8, &tb), tw, " src=");
+            tw = _itoa(cast(*u8, &tb), tw, n);
+            tw = _cat(cast(*u8, &tb), tw, " text=");
+            tw = _itoa(cast(*u8, &tb), tw, gn);
+            tw = _cat(cast(*u8, &tb), tw, " rt=");
+            tw = _itoa(cast(*u8, &tb), tw, rn);
+            tw = _cat(cast(*u8, &tb), tw, " ms=");
+            tw = _itoa(cast(*u8, &tb), tw, (_now_us() - t_c) / 1000);
+            tw = _cat(cast(*u8, &tb), tw, "\n");
+            syscall(1, 2, &tb, tw);
+        }
         // The target names what it writes this way, even an object.
         _cat(cast(*u8, &tmp), ta, ".cse");
         syscall(82, &tmp, &obj);

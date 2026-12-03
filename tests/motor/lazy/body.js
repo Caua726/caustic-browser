@@ -76,5 +76,5 @@ new Promise(function (res) { res(1); /* padding padding padding padding padding 
 setTimeout(function later() { say("timer", later.name, shared); /* padding padding padding padding padding padding padding padding padding padding */ }, 0);
 var waited = 0;
 function finish() {
-  setTimeout(function () { document.getElementById("out").textContent = lines.join("\n") + "\n"; /* padding padding padding padding padding padding */ }, 50);
+  setTimeout(function () { lines.push("outl " + window.__outl); document.getElementById("out").textContent = lines.join("\n") + "\n"; /* padding padding padding padding padding padding */ }, 50);
 }

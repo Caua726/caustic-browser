@@ -5,7 +5,7 @@
 struct N {
     k as i64; op as *u8; s as *u8; num as f64; flag as i64; st as i64; opt as i64; is_gen as i64; is_async as i64;
     a as *N; b as *N; c as *N; d as *N; list as *N; next as *N;
-    scope as *Scope; fnc as *Func; iife as i64; srcs as i64; srce as i64; pos as i64; home as i64; nocons as i64;
+    scope as *Scope; fnc as *Func; outl as i64; iife as i64; srcs as i64; srce as i64; pos as i64; home as i64; nocons as i64;
 }
 struct Var { konst as i64; name as *u8; func as *Func; sc as *Scope; owner as *Scope; in_loop as i64; captured as i64; slot as i64; cname as *u8; next as *Var; nextf as *Var; prop as i64; hnext as *Var; hash as i64; lex as i64; dend as i64; sw as i64; need_tdz as i64; }
 struct Scope { parent as *Scope; func as *Func; vars as *Var; has_env as i64; nslots as i64; ename as *u8; }
@@ -385,7 +385,7 @@ fn nn(k as i64) as *N {
     let is *N as n = cast(*N, ja(sizeof(N)));
     n.k = k; n.op = cast(*u8, 0); n.s = cast(*u8, 0); n.num = 0.0; n.flag = 0; n.st = 0; n.opt = 0; n.is_gen = 0; n.is_async = 0;
     n.a = cast(*N, 0); n.b = cast(*N, 0); n.c = cast(*N, 0); n.d = cast(*N, 0); n.list = cast(*N, 0); n.next = cast(*N, 0);
-    n.scope = cast(*Scope, 0); n.fnc = cast(*Func, 0); n.iife = 0; n.srcs = 0; n.srce = 0; n.pos = tk_start; n.home = 0; n.nocons = 0;
+    n.scope = cast(*Scope, 0); n.fnc = cast(*Func, 0); n.outl = 0; n.iife = 0; n.srcs = 0; n.srce = 0; n.pos = tk_start; n.home = 0; n.nocons = 0;
     return n;
 }
 fn push(parent as *N, tail as *N, x as *N) as *N {
@@ -2164,23 +2164,21 @@ let is i64 as in_static with mut = 0;
 let is *N as class_parent with mut = cast(*N, 0);
 // A very big script is mostly code that never runs. Its functions go into pieces, compiled when
 // one of them is first called; what is left in the script itself only makes function objects.
-struct Piece { funcs as Buf; names as Buf; gc as Buf; strs as Buf; regs as Buf; nic as i64; nstr as i64; src as i64; first as i64; }
+struct Piece { sealed as i64; is_run as i64; funcs as Buf; names as Buf; gc as Buf; strs as Buf; regs as Buf; nic as i64; nstr as i64; src as i64; first as i64; }
 let is [8192]*Piece as pieces with mut;
 let is i64 as nchunks with mut = 0;
 let is i64 as nlazy with mut = 0;
-let is Buf as main_funcs with mut;
-let is Buf as main_names with mut;
-let is Buf as main_gc with mut;
-let is Buf as main_strs with mut;
-let is i64 as main_nic with mut = 0;
-let is i64 as main_nstr with mut = 0;
+// 1 while writing the code of a run of statements taken out of a very big script (see outline_block):
+// the functions in it are still compiled when called, as they would have been where they were.
+let is i64 as in_outl with mut = 0;
+let is *Piece as cur_piece with mut = cast(*Piece, 0);
 let is i64 as CHUNK_SRC with imut = 131072;
 let is i64 as LAZY_MIN_SRC with imut = 0;
 let is i64 as LAZY_MAX_SRC with imut = 262144;
 fn chunk_for(size as i64) as *Piece {
     if (nchunks > 0) {
         let is *Piece as c = pieces[nchunks - 1];
-        if (c.src + size <= CHUNK_SRC || nchunks == 8192) { c.src = c.src + size; return c; }
+        if (nchunks == 8192 || (c.sealed == 0 && c.src + size <= CHUNK_SRC)) { c.src = c.src + size; return c; }
     }
     let is *Piece as c = cast(*Piece, ja(sizeof(Piece)));
     c.funcs.p = cast(*u8, 0); c.funcs.n = 0; c.funcs.cap = 0;
@@ -2188,7 +2186,7 @@ fn chunk_for(size as i64) as *Piece {
     c.gc.p = cast(*u8, 0); c.gc.n = 0; c.gc.cap = 0;
     c.strs.p = cast(*u8, 0); c.strs.n = 0; c.strs.cap = 0;
     c.regs.p = cast(*u8, 0); c.regs.n = 0; c.regs.cap = 0;
-    c.nic = 0; c.nstr = 0; c.src = size; c.first = nlazy;
+    c.nic = 0; c.nstr = 0; c.src = size; c.first = nlazy; c.sealed = 0; c.is_run = 0;
     pieces[nchunks] = c;
     nchunks = nchunks + 1;
     return c;
@@ -2206,37 +2204,55 @@ fn params_len(n as *N) as i64 {
 fn src_span(n as *N) as i64 { return cast(i64, keep_src == 1 && n.srce > 0 && n.srcs >= src_from); }
 fn make_lazy(n as *N) as *u8 {
     let is i64 as id = nlazy;
+    if (n.outl == 1 && nchunks > 0) { pieces[nchunks - 1].sealed = 1; }
     let is *Piece as c = chunk_for(n.srce - n.srcs);
+    // Nothing else goes in with it, not even what is inside it, which is being written meanwhile.
+    if (n.outl == 1) { c.sealed = 1; c.is_run = 1; }
+    let is i64 as was_unit = cur_unit;
+    let is i64 as was_outl = in_outl;
+    let is *Piece as was_piece = cur_piece;
     nlazy = nlazy + 1;
     // What it is called, for a script that asks before it has ever been called.
     let is *u8 as shown = shown_name(n);
     let is *u8 as nv with mut = "0";
     if (cast(i64, shown) != 0) { nv = strv(shown); }
     let is *Buf as held = cur;
-    cur = &out_names;
+    // In a piece, with what it runs when it is loaded: its other names wait until someone looks.
+    if (cast(i64, cur_piece) != 0) { cur = &cur_piece.regs; } else { cur = &out_names; }
     e3("rt_lz_name(lz_base + %, %, %, ", itos(id), nv, itos(params_len(n)));
     if (src_span(n) == 1) { e2("js_src(), %, %);\n", itos(n.srcs - src_from), itos(n.srce - src_from)); }
     else { e0("cast(*u8, 0), 0, 0);\n"); }
     cur = held;
     // The piece's own text and tables, while this function and all inside it are written.
-    main_funcs = out_funcs; main_names = out_names; main_gc = out_gc_roots; main_strs = out_strs;
-    main_nic = nic; main_nstr = nstr;
+    // What was going on, for a function inside one that is being written. Only now: the name
+    // above may have added a string.
+    let is Buf as was_funcs with mut = out_funcs;
+    let is Buf as was_names with mut = out_names;
+    let is Buf as was_gc with mut = out_gc_roots;
+    let is Buf as was_strs with mut = out_strs;
+    let is i64 as was_nic = nic;
+    let is i64 as was_nstr = nstr;
+    cur_piece = c;
     out_funcs = c.funcs; out_names = c.names; out_gc_roots = c.gc; out_strs = c.strs;
     nic = c.nic; nstr = c.nstr;
     cur_unit = 1 + (cast(i64, c) >> 4);
+    in_outl = n.outl;
     let is *u8 as name = compile_func(n);
     c.funcs = out_funcs; c.names = out_names; c.gc = out_gc_roots; c.strs = out_strs;
     c.nic = nic; c.nstr = nstr;
-    out_funcs = main_funcs; out_names = main_names; out_gc_roots = main_gc; out_strs = main_strs;
-    nic = main_nic; nstr = main_nstr;
-    cur_unit = 0;
+    out_funcs = was_funcs; out_names = was_names; out_gc_roots = was_gc; out_strs = was_strs;
+    nic = was_nic; nstr = was_nstr;
+    cur_unit = was_unit;
+    in_outl = was_outl;
+    cur_piece = was_piece;
     cur = &c.regs;
     e2("rt_lz_set(lz_base + %, fn_ptr(%));\n", itos(id), name);
     cur = held;
     return fmt("rt_fn_lazy(lz_base + %, %)", itos(id), env_expr(), "", "");
 }
 fn make_fn_any(n as *N) as *u8 {
-    if (lazy_on == 1 && cur_unit == 0 && n.iife == 0 && n.srce > 0 && cast(i64, class_fields_var) == 0) {
+    if (n.outl == 1 && lazy_on == 1 && nchunks < 8000) { return make_lazy(n); }
+    if (lazy_on == 1 && (cur_unit == 0 || in_outl == 1) && n.iife == 0 && n.srce > 0 && cast(i64, class_fields_var) == 0) {
         let is i64 as size = n.srce - n.srcs;
         if (size >= LAZY_MIN_SRC && size <= LAZY_MAX_SRC) { return make_lazy(n); }
     }
@@ -2285,7 +2301,7 @@ fn gen_call(n as *N) as *u8 {
         if (g_func.arrow == 0 && cast(i64, g_func.parent) != 0) { me = "nt_self"; }
         return sp(fmt("rt_new_target(%, %)", this_expr(), me, "", ""));
     }
-    if (c.k == E_FN) { c.iife = 1; }
+    if (c.k == E_FN && c.outl == 0) { c.iife = 1; }
     if (c.k == E_MEM && c.a.k == E_FN && cast(i64, c.s) != 0 && (seq(c.s, "call") == 1 || seq(c.s, "apply") == 1)) { c.a.iife = 1; }
     let is *u8 as f with mut = "";
     let is *u8 as th with mut = "UNDEF";
@@ -3087,7 +3103,7 @@ fn reset() as void {
     out_gc_roots.p = cast(*u8, 0); out_gc_roots.n = 0; out_gc_roots.cap = 0;
     out_globals.p = cast(*u8, 0); out_globals.n = 0; out_globals.cap = 0;
     out_strs.p = cast(*u8, 0); out_strs.n = 0; out_strs.cap = 0;
-    nchunks = 0; nlazy = 0; cur_unit = 0; with_n = 0; with_count = 0;
+    nchunks = 0; nlazy = 0; cur_unit = 0; in_outl = 0; cur_piece = cast(*Piece, 0); with_n = 0; with_count = 0;
     result.p = cast(*u8, 0); result.n = 0; result.cap = 0;
     err_msg[0] = cast(u8, 0);
 }
@@ -3113,6 +3129,8 @@ fn translate_eval(source as *u8, n as i64, out_n as *i64) as *u8 {
     return r;
 }
 fn chunk_count() as i64 { return nchunks; }
+// A run of a script's own statements, which will certainly be wanted, and in this order.
+fn chunk_is_run(k as i64) as i64 { return pieces[k].is_run; }
 // The text of one piece, which lasts until the next is asked for.
 fn chunk_text(k as i64, out_n as *i64) as *u8 {
     let is *Piece as c = pieces[k];
@@ -3139,6 +3157,146 @@ fn chunk_text(k as i64, out_n as *i64) as *u8 {
     *out_n = result.n;
     return result.p;
 }
+// A very big script is mostly one function called once, with a hundred thousand statements of
+// `_.a = function`. Compiled whole it is the longest wait a page has, and all at once. So its runs of
+// plain statements become arrow functions called where they stood, each a piece of its own, which
+// can then be compiled apart and ahead of time. A var becomes an assignment, its name left behind.
+let is i64 as OUTLINE_MAX with imut = 96000;
+let is i64 as OUTLINE_MIN with imut = 8192;
+let is i64 as OUTLINE_WORTH with imut = 65536;
+fn stmt_plain(st as *N) as i64 {
+    if (st.k == S_EXPR) { return cast(i64, st.a.k != E_STR && st.a.k != E_ID); }
+    if (st.k == S_VAR && st.flag == 0) {
+        let is *N as d with mut = st.list;
+        while (is_null(d) == 0) {
+            if (d.b.k != E_ID) { return 0; }
+            d = d.next;
+        }
+        return 1;
+    }
+    return 0;
+}
+// The function a statement calls at once: (function(){})(), .call(this), !function(){}().
+fn stmt_iife(st as *N) as *N {
+    if (st.k != S_EXPR) { return cast(*N, 0); }
+    let is *N as e with mut = st.a;
+    if (e.k == E_UN) { e = e.a; }
+    if (e.k != E_CALL) { return cast(*N, 0); }
+    let is *N as c = e.a;
+    let is *N as f with mut = cast(*N, 0);
+    if (c.k == E_FN) { f = c; }
+    else if (c.k == E_MEM && c.a.k == E_FN && cast(i64, c.s) != 0 && (seq(c.s, "call") == 1 || seq(c.s, "apply") == 1)) { f = c.a; }
+    if (is_null(f) == 1 || f.is_gen == 1 || f.is_async == 1) { return cast(*N, 0); }
+    return f;
+}
+fn outline_run(first as *N, stop as *N, size as i64, parent as *N, tail0 as *N) as *N {
+    let is *N as tail with mut = tail0;
+    let is *N as s with mut = first;
+    if (size < OUTLINE_MIN) {
+        while (s != stop) {
+            let is *N as nx = s.next;
+            s.next = cast(*N, 0);
+            tail = push(parent, tail, s);
+            s = nx;
+        }
+        return tail;
+    }
+    let is *N as names = nn(S_VAR);
+    names.flag = 0;
+    names.pos = first.pos;
+    let is *N as names_tail with mut = cast(*N, 0);
+    let is *N as body = nn(S_BLOCK);
+    let is *N as body_tail with mut = cast(*N, 0);
+    while (s != stop) {
+        let is *N as nx = s.next;
+        s.next = cast(*N, 0);
+        if (s.k == S_VAR) {
+            let is *N as d with mut = s.list;
+            while (is_null(d) == 0) {
+                let is *N as dn = d.next;
+                let is *N as nd = nn(S_DECL);
+                nd.b = id_node(d.b.s);
+                nd.b.pos = d.b.pos;
+                nd.pos = d.pos;
+                names_tail = push(names, names_tail, nd);
+                if (is_null(d.a) == 0) {
+                    if (d.a.k == E_FN || d.a.k == E_CLASS) { d.a.op = d.b.s; }
+                    let is *N as x = nn(E_ASSIGN);
+                    x.op = "="; x.a = d.b; x.b = d.a; x.pos = d.pos;
+                    let is *N as st = nn(S_EXPR);
+                    st.a = x; st.pos = d.pos;
+                    body_tail = push(body, body_tail, st);
+                }
+                d = dn;
+            }
+        } else {
+            body_tail = push(body, body_tail, s);
+        }
+        s = nx;
+    }
+    if (is_null(names.list) == 0) { tail = push(parent, tail, names); }
+    let is *N as f = nn(E_FN);
+    f.flag = 1; f.outl = 1; f.a = body;
+    f.srcs = first.pos; f.srce = first.pos + size; f.pos = first.pos;
+    let is *N as c = nn(E_CALL);
+    c.a = f; c.pos = first.pos;
+    let is *N as cs = nn(S_EXPR);
+    cs.a = c; cs.pos = first.pos;
+    return push(parent, tail, cs);
+}
+fn outline_block(b as *N) as void {
+    let is *N as first_st = b.list;
+    if (is_null(first_st) == 1) { return; }
+    let is *N as st with mut = first_st;
+    let is *N as last with mut = st;
+    while (is_null(st) == 0) { last = st; st = st.next; }
+    if (last.pos - first_st.pos < OUTLINE_WORTH) { return; }
+    b.list = cast(*N, 0);
+    let is *N as tail with mut = cast(*N, 0);
+    let is *N as run with mut = cast(*N, 0);
+    let is i64 as run_size with mut = 0;
+    st = first_st;
+    while (is_null(st) == 0) {
+        let is *N as nx = st.next;
+        let is i64 as sz with mut = 0;
+        if (is_null(nx) == 0) { sz = nx.pos - st.pos; }
+        let is *N as inner = stmt_iife(st);
+        if (stmt_plain(st) == 1 && (is_null(inner) == 1 || sz < OUTLINE_WORTH)) {
+            if (is_null(run) == 1) { run = st; }
+            run_size = run_size + sz;
+            if (run_size >= OUTLINE_MAX) {
+                tail = outline_run(run, nx, run_size, b, tail);
+                run = cast(*N, 0);
+                run_size = 0;
+            }
+        } else {
+            if (is_null(run) == 0) {
+                tail = outline_run(run, st, run_size, b, tail);
+                run = cast(*N, 0);
+                run_size = 0;
+            }
+            st.next = cast(*N, 0);
+            outline_stmt(st);
+            tail = push(b, tail, st);
+        }
+        st = nx;
+    }
+    if (is_null(run) == 0) { tail = outline_run(run, cast(*N, 0), run_size, b, tail); }
+}
+fn outline_stmt(st as *N) as void {
+    if (st.k == S_TRY) { outline_block(st.a); return; }
+    if (st.k == S_BLOCK) { outline_block(st); return; }
+    let is *N as f = stmt_iife(st);
+    if (is_null(f) == 0) { outline_block(f.a); }
+}
+// The script's own list is left: its first lines mark where it starts, and what it declares is global.
+fn outline_inside(prog as *N) as void {
+    let is *N as st with mut = prog.list;
+    while (is_null(st) == 0) {
+        outline_stmt(st);
+        st = st.next;
+    }
+}
 fn translate(source as *u8, n as i64, out_n as *i64) as *u8 {
     reset();
     src = source; src_len = n; pos = 0;
@@ -3147,6 +3305,7 @@ fn translate(source as *u8, n as i64, out_n as *i64) as *u8 {
     let is *N as tail with mut = cast(*N, 0);
     while (tk != T_EOF && failed == 0) { tail = push(prog, tail, stmt()); }
     if (failed == 1) { return cast(*u8, 0); }
+    if (lazy_on == 1) { outline_inside(prog); }
     let is *Func as top = func_new(cast(*Func, 0), prog, 0);
     let is *Scope as sc = scope_new(cast(*Scope, 0), top);
     top.root = sc;

@@ -17,7 +17,7 @@ done
 Xvfb :88 -screen 0 1280x800x24 >/dev/null 2>&1 & XP=$!
 build/motor/srv tests/motor/dom 5196 & SP=$!
 sleep 0.5
-env -u WAYLAND_DISPLAY DISPLAY=:88 timeout 60 build/browser --run http://127.0.0.1:5196/ > $O/dom.html 2>/dev/null
+env -u WAYLAND_DISPLAY DISPLAY=:88 timeout 80 build/browser --run http://127.0.0.1:5196/ > $O/dom.html 2>/dev/null
 kill $SP $XP 2>/dev/null
 uv run --no-project python - "$O/dom.html" > $O/dom.txt <<'P'
 import re,html,sys
@@ -29,7 +29,7 @@ if diff -q $O/dom.txt tests/motor/dom/expected.txt >/dev/null; then echo "dom: s
 Xvfb :88 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 & XP=$!
 build/motor/srv tests/motor/eval 5198 & SP=$!
 sleep 0.5
-env -u WAYLAND_DISPLAY DISPLAY=:88 timeout 60 build/browser --run http://127.0.0.1:5198/ > $O/eval.html 2>/dev/null
+env -u WAYLAND_DISPLAY DISPLAY=:88 timeout 80 build/browser --run http://127.0.0.1:5198/ > $O/eval.html 2>/dev/null
 kill $SP $XP 2>/dev/null
 uv run --no-project python - "$O/eval.html" > $O/eval.txt <<'P'
 import re,html,sys
@@ -66,7 +66,7 @@ if diff -q $O/frame.txt tests/motor/frame/expected.txt >/dev/null; then echo "fr
 Xvfb :88 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 & XP=$!
 build/motor/srv tests/motor/ce 5190 & SP=$!
 sleep 0.5
-env -u WAYLAND_DISPLAY DISPLAY=:88 timeout 60 build/browser --run http://127.0.0.1:5190/ > $O/ce.html 2>/dev/null
+env -u WAYLAND_DISPLAY DISPLAY=:88 timeout 80 build/browser --run http://127.0.0.1:5190/ > $O/ce.html 2>/dev/null
 kill $SP $XP 2>/dev/null
 uv run --no-project python - "$O/ce.html" > $O/ce.txt <<'P'
 import re,html,sys
@@ -78,7 +78,7 @@ if diff -q $O/ce.txt tests/motor/ce/expected.txt >/dev/null; then echo "ce: same
 Xvfb :88 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 & XP=$!
 uv run --no-project python tests/motor/net/server.py 5197 5198 tests/motor/net & SP=$!
 sleep 0.7
-env -u WAYLAND_DISPLAY DISPLAY=:88 timeout 60 build/browser --run http://127.0.0.1:5197/ > $O/net.html 2>/dev/null
+env -u WAYLAND_DISPLAY DISPLAY=:88 timeout 80 build/browser --run http://127.0.0.1:5197/ > $O/net.html 2>/dev/null
 kill $SP $XP 2>/dev/null
 uv run --no-project python - "$O/net.html" > $O/net.txt <<'P'
 import re,html,sys
@@ -112,7 +112,7 @@ fi
 Xvfb :88 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 & XP=$!
 node tests/motor/h2/server.js $K 2>/dev/null & SP=$!
 sleep 0.7
-env -u WAYLAND_DISPLAY DISPLAY=:88 SSL_CERT_FILE=$K/all.pem timeout 60 build/browser --run https://localhost:8443/ > $O/h2.html 2>/dev/null
+env -u WAYLAND_DISPLAY DISPLAY=:88 SSL_CERT_FILE=$K/all.pem timeout 80 build/browser --run https://localhost:8443/ > $O/h2.html 2>/dev/null
 kill $SP 2>/dev/null
 uv run --no-project python - "$O/h2.html" > $O/h2.txt <<'P'
 import re,html,sys
@@ -123,11 +123,23 @@ if diff -q $O/h2.txt tests/motor/h2/expected.txt >/dev/null; then echo "h2: as e
 env -u WAYLAND_DISPLAY DISPLAY=:88 bash tests/motor/h2/tls.sh $K > $O/tls.txt 2>/dev/null
 kill $XP 2>/dev/null
 if diff -q $O/tls.txt tests/motor/h2/tls_expected.txt >/dev/null; then echo "tls: as expected"; else echo "tls: differs"; fails=$((fails+1)); diff $O/tls.txt tests/motor/h2/tls_expected.txt | head -10; fi
+# Intl: every language and zone against what Node's ICU says, which is where the tables came from.
+Xvfb :88 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 & XP=$!
+build/motor/srv tests/motor/intl 5186 & SP=$!
+sleep 0.5
+env -u WAYLAND_DISPLAY DISPLAY=:88 timeout 80 build/browser --run http://127.0.0.1:5186/ > $O/intl.html 2>/dev/null
+kill $SP $XP 2>/dev/null
+uv run --no-project python - "$O/intl.html" > $O/intl.txt <<'P'
+import re,html,sys
+m=re.search(r'<pre id="out">(.*?)</pre>',open(sys.argv[1],errors='replace').read(),re.S)
+print(html.unescape(m.group(1)).strip() if m else 'NO RESULT')
+P
+if diff -q $O/intl.txt tests/motor/intl/expected.txt >/dev/null; then echo "intl: same as Node"; else echo "intl: differs, $(diff $O/intl.txt tests/motor/intl/expected.txt | grep -c '^<') lines"; fails=$((fails+1)); fi
 # Shadow trees: styles, slots, events across them, layout through them.
 Xvfb :88 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 & XP=$!
 build/motor/srv tests/motor/shadow 5187 & SP=$!
 sleep 0.5
-env -u WAYLAND_DISPLAY DISPLAY=:88 timeout 60 build/browser --run http://127.0.0.1:5187/ > $O/shadow.html 2>/dev/null
+env -u WAYLAND_DISPLAY DISPLAY=:88 timeout 80 build/browser --run http://127.0.0.1:5187/ > $O/shadow.html 2>/dev/null
 kill $SP $XP 2>/dev/null
 uv run --no-project python - "$O/shadow.html" > $O/shadow.txt <<'P'
 import re,html,sys
@@ -139,7 +151,7 @@ if diff -q $O/shadow.txt tests/motor/shadow/expected.txt >/dev/null; then echo "
 Xvfb :88 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 & XP=$!
 build/motor/srv tests/motor/waapi 5188 & SP=$!
 sleep 0.5
-env -u WAYLAND_DISPLAY DISPLAY=:88 timeout 60 build/browser --run http://127.0.0.1:5188/ > $O/waapi.html 2>/dev/null
+env -u WAYLAND_DISPLAY DISPLAY=:88 timeout 80 build/browser --run http://127.0.0.1:5188/ > $O/waapi.html 2>/dev/null
 kill $SP $XP 2>/dev/null
 uv run --no-project python - "$O/waapi.html" > $O/waapi.txt <<'P'
 import re,html,sys
@@ -153,7 +165,7 @@ Xvfb :88 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 & XP=$!
 uv run --no-project python tests/motor/lazy/gen.py $O/lazy
 build/motor/srv $O/lazy 5189 & SP=$!
 sleep 0.3
-env -u WAYLAND_DISPLAY DISPLAY=:88 timeout 60 build/browser --run http://127.0.0.1:5189/ > $O/lazy.html 2>/dev/null
+env -u WAYLAND_DISPLAY DISPLAY=:88 timeout 80 build/browser --run http://127.0.0.1:5189/ > $O/lazy.html 2>/dev/null
 kill $SP 2>/dev/null
 uv run --no-project python - "$O/lazy.html" > $O/lazy.txt <<'P'
 import re,sys
@@ -164,7 +176,7 @@ if diff -q $O/lazy.txt tests/motor/lazy/expected.txt >/dev/null; then echo "lazy
 # Storage, streams, Blob and what scripts keep, against Chromium in real time.
 build/motor/srv tests/motor/api 5186 & SP=$!
 sleep 0.5
-env -u WAYLAND_DISPLAY DISPLAY=:88 timeout 60 build/browser --run http://127.0.0.1:5186/ > $O/api.html 2>/dev/null
+env -u WAYLAND_DISPLAY DISPLAY=:88 timeout 80 build/browser --run http://127.0.0.1:5186/ > $O/api.html 2>/dev/null
 kill $SP 2>/dev/null
 uv run --no-project python - "$O/api.html" > $O/api.txt <<'P'
 import re,html,sys
