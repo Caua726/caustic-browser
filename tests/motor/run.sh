@@ -147,6 +147,18 @@ m=re.search(r'<pre id="out">(.*?)</pre>',open(sys.argv[1],errors='replace').read
 print(html.unescape(m.group(1)).strip() if m else 'NO RESULT')
 P
 if diff -q $O/mod.txt tests/motor/mod/expected.txt >/dev/null; then echo "mod: same as Chromium"; else echo "mod: DIFFERS"; diff $O/mod.txt tests/motor/mod/expected.txt | head -20; fails=$((fails+1)); fi
+# What pages take for granted, against Chromium.
+Xvfb :88 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 & XP=$!
+build/motor/srv tests/motor/more 5197 & SP=$!
+sleep 0.5
+env -u WAYLAND_DISPLAY DISPLAY=:88 timeout 80 build/browser --run http://127.0.0.1:5197/ > $O/more.html 2>/dev/null
+kill $SP $XP 2>/dev/null
+uv run --no-project python - "$O/more.html" > $O/more.txt <<'P'
+import re,html,sys
+m=re.search(r'<pre id="out">(.*?)</pre>',open(sys.argv[1],errors='replace').read(),re.S)
+print(html.unescape(m.group(1)).strip() if m else 'NO RESULT')
+P
+if diff -q $O/more.txt tests/motor/more/expected.txt >/dev/null; then echo "more: same as Chromium"; else echo "more: DIFFERS"; diff $O/more.txt tests/motor/more/expected.txt | head -20; fails=$((fails+1)); fi
 # Shadow trees: styles, slots, events across them, layout through them.
 Xvfb :88 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 & XP=$!
 build/motor/srv tests/motor/shadow 5187 & SP=$!

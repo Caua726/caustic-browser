@@ -52,6 +52,7 @@ let is i64 as MAX_IMAGES  with imut = 512;
 struct SheetSlot {
     sheet  as *sh.Sheet;   // null when it came to nothing
     link   as *dom.Node;   // the <link> that asked, when one did
+    owner  as *dom.Node;   // the <style> whose text it is
     kept   as *u8;
     scope  as i64;
     depth  as i64;
@@ -129,6 +130,7 @@ struct Page {
     js_vh         as f64;
     js_done       as i64;
     scripts_ran   as i64;
+    ua_sheet      as *sh.Sheet;
     in_scripts    as i64;
     win_fired     as i64;
     win_since     as i64;
@@ -407,12 +409,53 @@ fn _fill_slot(p as *Page, x as *SheetSlot, src as *u8, n as i64, base as *u8) as
 fn _apply_slots(p as *Page, x0 as *SheetSlot) as void {
     let is *SheetSlot as x with mut = x0;
     while (x != null) {
-        _apply_slots(p, x.first);
-        if (x.sheet != null) {
-            p.engine.scope_now = x.scope;
-            style.add_sheet(&p.engine, x.sheet);
+        if (_slot_live(p, x) == 1) {
+            _apply_slots(p, x.first);
+            if (x.sheet != null) {
+                p.engine.scope_now = x.scope;
+                style.add_sheet(&p.engine, x.sheet);
+            }
         }
         x = x.next;
+    }
+}
+// A sheet whose element has left the document does not count, until it is back.
+fn _slot_live(p as *Page, x as *SheetSlot) as i64 {
+    let is *dom.Node as n with mut = x.owner;
+    if (n == null) { n = x.link; }
+    if (n == null) { return 1; }
+    while (n.parent != null) { n = n.parent; }
+    return cast(i64, n == p.doc.node);
+}
+// All the sheets again, from the top: one has new text, or has come or gone.
+fn _redo_sheets(p as *Page) as void {
+    jshost.sheets_redo = 0;
+    let is i64 as vp = p.engine.viewport;
+    let is f64 as w = p.engine.vw;
+    let is f64 as h = p.engine.vh;
+    let is f64 as em = p.engine.root_em;
+    style.init(&p.engine, &p.style_a, &p.docs_a, cast(*u8, &p.base));
+    p.engine.viewport = vp;
+    p.engine.vw = w;
+    p.engine.vh = h;
+    p.engine.root_em = em;
+    style.add_sheet(&p.engine, p.ua_sheet);
+    let is *SheetSlot as x with mut = p.sheets_first;
+    while (x != null) {
+        if (x.owner != null && (x.owner.flags & jshost.STYLE_STALE) != 0) {
+            x.owner.flags = x.owner.flags & (~jshost.STYLE_STALE);
+            x.first = cast(*SheetSlot, 0);
+            x.last = cast(*SheetSlot, 0);
+            let is i64 as n with mut = 0;
+            let is *u8 as text = _element_text(&p.docs_a, x.owner, &n);
+            _fill_slot(p, x, text, n, cast(*u8, &p.base));
+        }
+        x = x.next;
+    }
+    if (p.loaded == 1) {
+        _apply_slots(p, p.sheets_first);
+        p.engine.scope_now = 0;
+        jshost.dirty = 1;
     }
 }
 
@@ -431,7 +474,9 @@ fn _ask_sheets_of(p as *Page, shadows as i64) as void {
             if (x.tag == tg.STYLE && _media_excludes(x) == 0) {
                 let is i64 as n with mut = 0;
                 let is *u8 as text = _element_text(&p.docs_a, x, &n);
-                _fill_slot(p, _new_slot(p, cast(*SheetSlot, 0), x.scope, 0), text, n, cast(*u8, &p.base));
+                let is *SheetSlot as st_slot = _new_slot(p, cast(*SheetSlot, 0), x.scope, 0);
+                if (x.scope == 0) { st_slot.owner = x; }
+                _fill_slot(p, st_slot, text, n, cast(*u8, &p.base));
             }
             // Not for this medium: nothing to fetch yet, but a page waits to hear it has come
             // before it switches the medium, which is how sheets are put off.
@@ -1053,6 +1098,7 @@ fn _doc_arrived(p as *Page, j as *fetcher.Job) as void {
     sh.init(s, &p.docs_a);
     ua.load(s);
     style.add_sheet(&p.engine, s);
+    p.ua_sheet = s;
     _ask_sheets(p);
     _ask_scripts(p);
     _all_in(p);
@@ -1355,6 +1401,7 @@ fn _js_computed(user as *u8, node as *dom.Node, which as i64, out as i64) as i64
     _js_ready(p);
     if (p.loaded == 0 || node.kind != dom.ELEMENT) { return 0; }
     _sheets_now(p);
+    _sheets_now(p);
     if (jshost.dirty == 1) { _style_again(p, p.engine.vw, p.engine.vh); jshost.dirty = 2; p.dirty = 1; }
     let is *style.Style as st = style.of(node);
     if (st == null) { return 0; }
@@ -1627,6 +1674,7 @@ fn _bring_root(p as *Page, r as *dom.Node) as void {
     jshost.dirty = 1;
 }
 fn _js_sheets_once(p as *Page) as void {
+    if (jshost.sheets_redo == 1) { _redo_sheets(p); }
     let is *dom.Node as root = p.doc.node;
     let is *dom.Node as h with mut = p.doc.hosts;
     while (h != null) {
@@ -1653,6 +1701,8 @@ fn _js_sheets_once(p as *Page) as void {
                 let is i64 as n with mut = 0;
                 let is *u8 as text = _element_text(&p.docs_a, x, &n);
                 let is *SheetSlot as sl = _new_slot(p, cast(*SheetSlot, 0), 0, 0);
+                sl.owner = x;
+                x.flags = x.flags & (~jshost.STYLE_STALE);
                 _fill_slot(p, sl, text, n, cast(*u8, &p.base));
                 if (p.loaded == 1) { _apply_slots(p, sl); jshost.dirty = 1; }
             }

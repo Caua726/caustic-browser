@@ -58,7 +58,7 @@ V(CS.prototype,"replaceSync",function(t){this._r=splitRules(String(t)).filter(fu
 V(CS.prototype,"replace",function(t){try{this.replaceSync(t);return Promise.resolve(this)}catch(e){return Promise.reject(e)}});
 V(CS.prototype,"insertRule",function(t,i){i=i===undefined?0:i>>>0;if(i>this._r.length)throw DE("Failed to execute 'insertRule' on 'CSSStyleSheet': The index provided ("+i+") is larger than the maximum index ("+this._r.length+").","IndexSizeError");this._r.splice(i,0,String(t));csChanged(this);return i});
 V(CS.prototype,"deleteRule",function(i){i=i>>>0;if(i>=this._r.length)throw DE("Failed to execute 'deleteRule' on 'CSSStyleSheet': The index provided ("+i+") is larger than the maximum index ("+(this._r.length-1)+").","IndexSizeError");this._r.splice(i,1);csChanged(this)});
-acc(CS.prototype,"cssRules",function(){var s=this;return s._r.map(function(t){return{cssText:t,parentStyleSheet:s,type:1}})});
+acc(CS.prototype,"cssRules",function(){var s=this,o=s._r.map(function(t){var m=/^([^{]*)\{([\s\S]*)\}$/.exec(t),at=t[0]==="@",r={cssText:t,parentStyleSheet:s,parentRule:null,type:at?0:1};if(m&&!at){var dl=m[2].split(";").map(function(x){var i=x.indexOf(":");return i<0?"":x.slice(0,i).trim()+": "+x.slice(i+1).trim()+";"}).filter(Boolean).join(" ");r.cssText=m[1].trim()+" {"+(dl?" "+dl+" ":" ")+"}";r.selectorText=m[1].trim();var box=null;Object.defineProperty(r,"style",{get:function(){if(!box){box=doc.createElement("div");box.style.cssText=m[2]}return box.style},enumerable:true})}return r});o.item=function(i){return o[i]||null};return o});
 acc(CS.prototype,"rules",function(){return this.cssRules});
 acc(CS.prototype,"type",function(){return "text/css"});
 acc(CS.prototype,"href",function(){return null});
@@ -67,6 +67,31 @@ acc(CS.prototype,"title",function(){return null});
 acc(CS.prototype,"parentStyleSheet",function(){return null});
 acc(CS.prototype,"disabled",function(){return this._o.disabled},function(v){this._o.disabled=!!v;csChanged(this)});
 Object.defineProperty(G,"CSSStyleSheet",{value:CS,writable:true,configurable:true});
+// The sheet of a <style> or <link> in the document. A <style>'s rules are its text; changing them writes it.
+var sheets=new WeakMap;
+var isSheetEl=function(el){if(el.localName==="style")return(el.getAttribute("type")||"text/css").toLowerCase()==="text/css";return el.localName==="link"&&/(^|\s)stylesheet(\s|$)/i.test(el.getAttribute("rel")||"")};
+var sheetOf=function(el){
+  if(!el.isConnected||!isSheetEl(el))return null;
+  var s=sheets.get(el);if(s)return s;
+  s=Object.create(CS.prototype);var last=null,list=[],style=el.localName==="style",writing=false;
+  Object.defineProperty(s,"_o",{value:{media:el.getAttribute("media")||undefined,disabled:false}});Object.defineProperty(s,"_users",{value:[]});
+  Object.defineProperty(s,"_r",{get:function(){if(!style)return list;var t=el.textContent;if(t!==last){last=t;list=splitRules(t)}return list},set:function(v){list=v;if(style)write()}});
+  var write=function(){var t=list.join("\n");last=t;el.textContent=t};
+  Object.defineProperty(s,"insertRule",{value:function(t,i){var n=CS.prototype.insertRule.call(s,t,i);if(style)write();return n},writable:true,configurable:true});
+  Object.defineProperty(s,"deleteRule",{value:function(i){CS.prototype.deleteRule.call(s,i);if(style)write()},writable:true,configurable:true});
+  Object.defineProperty(s,"addRule",{value:function(a,b,i){var n=i===undefined?this._r.length:i;this.insertRule(a+"{"+b+"}",n);return -1},writable:true,configurable:true});
+  Object.defineProperty(s,"removeRule",{value:function(i){this.deleteRule(i===undefined?0:i)},writable:true,configurable:true});
+  Object.defineProperty(s,"ownerNode",{value:el,configurable:true});
+  Object.defineProperty(s,"href",{get:function(){return style?null:el.href},configurable:true});
+  Object.defineProperty(s,"title",{get:function(){return el.getAttribute("title")},configurable:true});
+  if(!style)Object.defineProperty(s,"cssRules",{get:function(){var u=new URL(el.href,location.href);if(u.origin!==location.origin)throw DE("Failed to read the 'cssRules' property from 'CSSStyleSheet': Cannot access rules","SecurityError");return[]},configurable:true});
+  sheets.set(el,s);return s;
+};
+if(G.HTMLStyleElement)acc(HTMLStyleElement.prototype,"sheet",function(){return sheetOf(this)});
+if(G.HTMLLinkElement)acc(HTMLLinkElement.prototype,"sheet",function(){return sheetOf(this)});
+var SSL=G.StyleSheetList=function StyleSheetList(){throw new TypeError("Illegal constructor")};
+Object.defineProperty(SSL.prototype,Symbol.toStringTag,{value:"StyleSheetList",configurable:true});
+acc(doc,"styleSheets",function(){var a=[];Array.prototype.forEach.call(doc.querySelectorAll("style,link"),function(e){var s=sheetOf(e);if(s&&!e.hasAttribute("data-adopted"))a.push(s)});var l=Object.create(SSL.prototype);a.forEach(function(s,i){l[i]=s});l.length=a.length;l.item=function(i){return a[i]||null};l[Symbol.iterator]=function(){return a[Symbol.iterator]()};return l});
 var adopted=new WeakMap;
 var applyAdopted=function(r,a){
   var live=a.list.filter(function(s){return !s._o.disabled});
