@@ -1,0 +1,1956 @@
+// What a <canvas> holds and what its 2D context does to it.
+//
+// The pixels are premultiplied, a copy of them straight is what the page shows, and that copy
+// is only made when the window is about to see it. All the state a context has that is not
+// pixels lives with the script: each drawing comes here whole, with its paint and its path
+// already in the canvas's own coordinates. Only the clip is kept here, with save and restore,
+// for it is pixels too.
+//
+// A path comes as flat numbers: 0 x y a move, 1 x y a line, 2 x1 y1 x y a quadratic,
+// 3 x1 y1 x2 y2 x y a cubic, 4 a close.
+use "std/mem.cst" as mem;
+use "std/math.cst" as fm;
+use "caustic-media/text/outline/path.cst" as path;
+use "caustic-media/text/raster/raster.cst" as raster;
+use "caustic-image/core/image.cst" as cimg;
+use "caustic-image/core/pixfmt.cst" as pf;
+use "caustic-image/formats/png.cst" as png;
+use "caustic-image/formats/jpeg.cst" as jpeg;
+use "caustic-image/formats/webp.cst" as webp;
+use "caustic-compact/core/bytes.cst" as cb;
+use "display_list.cst" as dl;
+use "../dom/dom.cst" as dom;
+
+let is f64 as PI with imut = 3.14159265358979323846;
+let is i64 as MAX_AREA with imut = 100000000;
+
+struct Canvas {
+    img    as dl.Image;     // first: layout takes a node's canvas for its picture
+    w      as i64;
+    h      as i64;
+    px     as *u8;
+    clip   as *u8;          // a byte a pixel, or none
+    stack  as *i64;
+    depth  as i64;
+    scap   as i64;
+    dirty  as i64;
+    opaque as i64;
+    node   as *dom.Node;
+    owner  as *u8;
+    next   as *Canvas;
+}
+
+let is *Canvas as _all with mut = cast(*Canvas, 0);
+let is *Canvas as _gone with mut = cast(*Canvas, 0);
+let is i64 as any_dirty with mut = 0;
+
+fn _alloc(n as i64) as *u8 {
+    if (n <= 0) { return cast(*u8, 0); }
+    let is *u8 as p = mem.core.mmap_anon(n);
+    let is i64 as v = cast(i64, p);
+    if (v == 0 || v == 0 - 1) { return cast(*u8, 0); }
+    return p;
+}
+fn _free(p as *u8, n as i64) as void {
+    if (cast(i64, p) != 0 && n > 0) { mem.core.munmap(p, n); }
+}
+
+fn _attr_dim(n as *dom.Node, name as *u8, len as i64, dflt as i64) as i64 {
+    let is *dom.Attr as at = dom.find_attr(n, name, len);
+    if (at == null) { return dflt; }
+    let is i64 as i with mut = 0;
+    while (i < at.value_len && (at.value[i] == 32 || at.value[i] == 9 || at.value[i] == 10 || at.value[i] == 12 || at.value[i] == 13)) { i = i + 1; }
+    if (i < at.value_len && at.value[i] == 43) { i = i + 1; }
+    if (i >= at.value_len || at.value[i] < 48 || at.value[i] > 57) { return dflt; }
+    let is i64 as v with mut = 0;
+    while (i < at.value_len && at.value[i] >= 48 && at.value[i] <= 57 && v < 100000000) {
+        v = v * 10 + cast(i64, at.value[i]) - 48;
+        i = i + 1;
+    }
+    return v;
+}
+
+// --- The clip, and what it was at each save ---
+
+fn _clip_free_all(c as *Canvas) as void {
+    let is i64 as bytes = c.w * c.h;
+    let is *u8 as cur with mut = c.clip;
+    let is i64 as i with mut = c.depth - 1;
+    while (i >= 0) {
+        let is *u8 as held = cast(*u8, c.stack[i]);
+        if (cast(i64, cur) != 0 && cast(i64, cur) != cast(i64, held)) { _free(cur, bytes); }
+        cur = held;
+        i = i - 1;
+    }
+    if (cast(i64, cur) != 0) { _free(cur, bytes); }
+    c.clip = cast(*u8, 0);
+    c.depth = 0;
+}
+
+fn _save(c as *Canvas) as void {
+    if (c.depth >= c.scap) {
+        let is i64 as ncap with mut = c.scap * 2;
+        if (ncap == 0) { ncap = 64; }
+        let is *u8 as ns = _alloc(ncap * 8);
+        if (cast(i64, ns) == 0) { return; }
+        let is i64 as i with mut = 0;
+        let is *i64 as nsi = cast(*i64, ns);
+        while (i < c.depth) { nsi[i] = c.stack[i]; i = i + 1; }
+        _free(cast(*u8, c.stack), c.scap * 8);
+        c.stack = nsi;
+        c.scap = ncap;
+    }
+    c.stack[c.depth] = cast(i64, c.clip);
+    c.depth = c.depth + 1;
+}
+
+fn _restore(c as *Canvas) as void {
+    if (c.depth == 0) { return; }
+    c.depth = c.depth - 1;
+    let is *u8 as held = cast(*u8, c.stack[c.depth]);
+    if (cast(i64, c.clip) != 0 && cast(i64, c.clip) != cast(i64, held)) { _free(c.clip, c.w * c.h); }
+    c.clip = held;
+}
+
+// --- A canvas, and its size ---
+
+fn _touched(c as *Canvas) as void {
+    c.dirty = 1;
+    any_dirty = 1;
+}
+
+fn _opaque_fill(c as *Canvas) as void {
+    if (c.opaque == 0 || cast(i64, c.px) == 0) { return; }
+    let is i64 as n = c.w * c.h;
+    let is i64 as i with mut = 0;
+    while (i < n) { c.px[i * 4 + 3] = cast(u8, 255); i = i + 1; }
+}
+
+fn _size(c as *Canvas, w0 as i64, h0 as i64) as void {
+    let is i64 as w with mut = w0;
+    let is i64 as h with mut = h0;
+    if (w * h > MAX_AREA || w > 65535 || h > 65535) { w = 0; h = 0; }
+    _clip_free_all(c);
+    _free(c.px, c.w * c.h * 4);
+    _free(c.img.pixels, c.w * c.h * 4);
+    c.w = w;
+    c.h = h;
+    c.px = _alloc(w * h * 4);
+    c.img.pixels = _alloc(w * h * 4);
+    if (cast(i64, c.px) == 0 || cast(i64, c.img.pixels) == 0) {
+        _free(c.px, w * h * 4);
+        _free(c.img.pixels, w * h * 4);
+        c.px = cast(*u8, 0);
+        c.img.pixels = cast(*u8, 0);
+        c.w = 0;
+        c.h = 0;
+        w = 0;
+        h = 0;
+    }
+    c.img.width = w;
+    c.img.height = h;
+    c.img.nat_w = cast(f64, w);
+    c.img.nat_h = cast(f64, h);
+    _opaque_fill(c);
+    _touched(c);
+}
+
+// The node's canvas, the size its attributes say by now.
+fn _sync(n as *dom.Node, owner as *u8) as *Canvas {
+    let is *Canvas as c with mut = cast(*Canvas, n.canvas);
+    let is i64 as w = _attr_dim(n, "width", 5, 300);
+    let is i64 as h = _attr_dim(n, "height", 6, 150);
+    if (cast(i64, c) == 0) {
+        c = cast(*Canvas, _alloc(sizeof(Canvas)));
+        if (cast(i64, c) == 0) { return c; }
+        c.img.live = 1;
+        c.img.sized = 0;
+        c.node = n;
+        c.owner = owner;
+        c.next = _all;
+        _all = c;
+        n.canvas = cast(*u8, c);
+        _size(c, w, h);
+        return c;
+    }
+    if (c.w != w || c.h != h) {
+        if (w * h <= MAX_AREA || c.w != 0) { _size(c, w, h); }
+    }
+    return c;
+}
+
+// What the window shows, brought up to date with what was drawn.
+fn _straighten(c as *Canvas) as void {
+    let is i64 as n = c.w * c.h;
+    let is *u8 as s = c.px;
+    let is *u8 as o = c.img.pixels;
+    if (cast(i64, s) == 0 || cast(i64, o) == 0) { return; }
+    let is i64 as i with mut = 0;
+    if (c.opaque != 0) {
+        while (i < n) {
+            let is i64 as k = i * 4;
+            o[k] = s[k]; o[k + 1] = s[k + 1]; o[k + 2] = s[k + 2]; o[k + 3] = cast(u8, 255);
+            i = i + 1;
+        }
+        return;
+    }
+    while (i < n) {
+        let is i64 as k = i * 4;
+        let is i64 as a = cast(i64, s[k + 3]);
+        if (a == 255) {
+            o[k] = s[k]; o[k + 1] = s[k + 1]; o[k + 2] = s[k + 2]; o[k + 3] = s[k + 3];
+        } else if (a == 0) {
+            o[k] = cast(u8, 0); o[k + 1] = cast(u8, 0); o[k + 2] = cast(u8, 0); o[k + 3] = cast(u8, 0);
+        } else {
+            o[k] = cast(u8, (cast(i64, s[k]) * 255 + a / 2) / a);
+            o[k + 1] = cast(u8, (cast(i64, s[k + 1]) * 255 + a / 2) / a);
+            o[k + 2] = cast(u8, (cast(i64, s[k + 2]) * 255 + a / 2) / a);
+            o[k + 3] = s[k + 3];
+        }
+        i = i + 1;
+    }
+}
+
+// 1 when one of them belongs to some other page than this one: a frame's, drawn with it.
+fn flush_all(shown as *u8) as i64 {
+    if (any_dirty == 0) { return 0; }
+    any_dirty = 0;
+    let is i64 as other with mut = 0;
+    let is *Canvas as c with mut = _all;
+    while (cast(i64, c) != 0) {
+        if (c.dirty != 0) {
+            c.dirty = 0;
+            _straighten(c);
+            c.img.rev = c.img.rev + 1;
+            c.img.moved = 1;
+            if (cast(i64, c.owner) != cast(i64, shown)) { other = 1; }
+        }
+        c = c.next;
+    }
+    return other;
+}
+
+// A page going away: its canvases wait for their textures to be let go.
+fn page_gone(owner as *u8) as void {
+    let is *Canvas as c with mut = _all;
+    let is *Canvas as prev with mut = cast(*Canvas, 0);
+    while (cast(i64, c) != 0) {
+        let is *Canvas as nx = c.next;
+        if (cast(i64, c.owner) == cast(i64, owner)) {
+            if (cast(i64, prev) == 0) { _all = nx; } else { prev.next = nx; }
+            c.next = _gone;
+            _gone = c;
+        } else { prev = c; }
+        c = nx;
+    }
+}
+fn first_gone() as *dl.Image { return cast(*dl.Image, _gone); }
+fn drop_gone() as void {
+    if (cast(i64, _gone) == 0) { return; }
+    let is *Canvas as c = _gone;
+    _gone = c.next;
+    _clip_free_all(c);
+    _free(cast(*u8, c.stack), c.scap * 8);
+    _free(c.px, c.w * c.h * 4);
+    _free(c.img.pixels, c.w * c.h * 4);
+    _free(cast(*u8, c), sizeof(Canvas));
+}
+
+// --- Lists of numbers ---
+
+let is *f64 as _o with mut = cast(*f64, 0);   // lines of a stroke, or a text in the canvas
+let is i64 as _on with mut = 0;
+let is i64 as _ocap with mut = 0;
+let is *f64 as _t with mut = cast(*f64, 0);   // the outlines of a text as laid out
+let is i64 as _tn with mut = 0;
+let is i64 as _tcap with mut = 0;
+
+fn _grow(p as *f64, n as i64, cap as i64, ncap as i64) as *f64 {
+    let is *f64 as q = cast(*f64, _alloc(ncap * 8));
+    if (cast(i64, q) == 0) { return q; }
+    let is i64 as i with mut = 0;
+    while (i < n) { q[i] = p[i]; i = i + 1; }
+    _free(cast(*u8, p), cap * 8);
+    return q;
+}
+fn _o_room(k as i64) as i64 {
+    if (_on + k <= _ocap) { return 1; }
+    let is i64 as nc with mut = _ocap * 2;
+    if (nc < 4096) { nc = 4096; }
+    while (nc < _on + k) { nc = nc * 2; }
+    let is *f64 as q = _grow(_o, _on, _ocap, nc);
+    if (cast(i64, q) == 0) { return 0; }
+    _o = q;
+    _ocap = nc;
+    return 1;
+}
+fn _t_room(k as i64) as i64 {
+    if (_tn + k <= _tcap) { return 1; }
+    let is i64 as nc with mut = _tcap * 2;
+    if (nc < 4096) { nc = 4096; }
+    while (nc < _tn + k) { nc = nc * 2; }
+    let is *f64 as q = _grow(_t, _tn, _tcap, nc);
+    if (cast(i64, q) == 0) { return 0; }
+    _t = q;
+    _tcap = nc;
+    return 1;
+}
+
+// A text's outlines come here from what lays text out.
+fn text_move(x as f64, y as f64) as void {
+    if (_t_room(3) == 0) { return; }
+    _t[_tn] = 0.0; _t[_tn + 1] = x; _t[_tn + 2] = y;
+    _tn = _tn + 3;
+}
+fn text_line(x as f64, y as f64) as void {
+    if (_t_room(3) == 0) { return; }
+    _t[_tn] = 1.0; _t[_tn + 1] = x; _t[_tn + 2] = y;
+    _tn = _tn + 3;
+}
+fn text_quad(a as f64, b as f64, x as f64, y as f64) as void {
+    if (_t_room(5) == 0) { return; }
+    _t[_tn] = 2.0; _t[_tn + 1] = a; _t[_tn + 2] = b; _t[_tn + 3] = x; _t[_tn + 4] = y;
+    _tn = _tn + 5;
+}
+fn text_cubic(a as f64, b as f64, e as f64, f as f64, x as f64, y as f64) as void {
+    if (_t_room(7) == 0) { return; }
+    _t[_tn] = 3.0; _t[_tn + 1] = a; _t[_tn + 2] = b; _t[_tn + 3] = e; _t[_tn + 4] = f; _t[_tn + 5] = x; _t[_tn + 6] = y;
+    _tn = _tn + 7;
+}
+fn text_close() as void {
+    if (_t_room(1) == 0) { return; }
+    _t[_tn] = 4.0;
+    _tn = _tn + 1;
+}
+
+fn _seg_len(k as i64) as i64 {
+    if (k == 0 || k == 1) { return 3; }
+    if (k == 2) { return 5; }
+    if (k == 3) { return 7; }
+    return 1;
+}
+
+// --- Coverage ---
+
+let is path.Path as _p with mut;
+let is i64 as _pcap with mut = 0;
+let is raster.Raster as _r with mut;
+let is i64 as _rw with mut = 0;
+let is i64 as _rh with mut = 0;
+let is *u8 as _cov with mut = cast(*u8, 0);
+let is i64 as _covn with mut = 0;
+let is *u8 as _tmpb with mut = cast(*u8, 0);
+let is i64 as _tmpn with mut = 0;
+
+fn _load(fl as *f64, n as i64) as i64 {
+    let is i64 as need = n + 16;
+    if (need > _pcap) {
+        if (_pcap > 0) { path.close(&_p); }
+        let is i64 as nc with mut = _pcap * 2;
+        if (nc < need) { nc = need; }
+        if (nc < 4096) { nc = 4096; }
+        _p = path.open(nc);
+        _pcap = nc;
+        if (path.ok(&_p) == 0) { _pcap = 0; return 0; }
+    }
+    path.clear(&_p);
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        let is i64 as k = cast(i64, fl[i]);
+        if (k == 0) { path.move_to(&_p, fl[i + 1], fl[i + 2]); }
+        else if (k == 1) { path.line_to(&_p, fl[i + 1], fl[i + 2]); }
+        else if (k == 2) { path.quad_to(&_p, fl[i + 1], fl[i + 2], fl[i + 3], fl[i + 4]); }
+        else if (k == 3) { path.cubic_to(&_p, fl[i + 1], fl[i + 2], fl[i + 3], fl[i + 4], fl[i + 5], fl[i + 6]); }
+        else { path.close_path(&_p); }
+        i = i + _seg_len(k);
+    }
+    return 1;
+}
+
+fn _cover(c as *Canvas, fl as *f64, n as i64, rule as i32, dx as f64, dy as f64, margin as i64, b as *raster.Box) as i64 {
+    if (n <= 0) { return 0; }
+    let is f64 as x0 with mut = 0.0;
+    let is f64 as y0 with mut = 0.0;
+    let is f64 as x1 with mut = 0.0;
+    let is f64 as y1 with mut = 0.0;
+    let is i64 as seen with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        let is i64 as k = cast(i64, fl[i]);
+        let is i64 as l = _seg_len(k);
+        let is i64 as j with mut = i + 1;
+        while (j + 1 < i + l) {
+            let is f64 as x = fl[j];
+            let is f64 as y = fl[j + 1];
+            if (x != x || y != y) { return 0; }
+            if (seen == 0 || x < x0) { x0 = x; }
+            if (seen == 0 || x > x1) { x1 = x; }
+            if (seen == 0 || y < y0) { y0 = y; }
+            if (seen == 0 || y > y1) { y1 = y; }
+            seen = 1;
+            j = j + 2;
+        }
+        i = i + l;
+    }
+    if (seen == 0) { return 0; }
+    let is f64 as fm0 = cast(f64, margin);
+    let is f64 as lim_x0 = 0.0 - fm0;
+    let is f64 as lim_y0 = 0.0 - fm0;
+    let is f64 as lim_x1 = cast(f64, c.w) + fm0;
+    let is f64 as lim_y1 = cast(f64, c.h) + fm0;
+    x0 = x0 + dx; x1 = x1 + dx; y0 = y0 + dy; y1 = y1 + dy;
+    if (x1 <= lim_x0 || y1 <= lim_y0 || x0 >= lim_x1 || y0 >= lim_y1) { return 0; }
+    if (x0 < lim_x0) { x0 = lim_x0; }
+    if (y0 < lim_y0) { y0 = lim_y0; }
+    if (x1 > lim_x1) { x1 = lim_x1; }
+    if (y1 > lim_y1) { y1 = lim_y1; }
+    b.left = cast(i64, fm.floor(x0)) - margin;
+    b.top = cast(i64, fm.floor(y0)) - margin;
+    b.w = cast(i64, fm.ceil(x1)) + margin - b.left;
+    b.h = cast(i64, fm.ceil(y1)) + margin - b.top;
+    if (b.w <= 0 || b.h <= 0) { return 0; }
+    if (_load(fl, n) == 0) { return 0; }
+    if (b.w > _rw || b.h > _rh) {
+        if (_rw > 0) { raster.close(&_r); }
+        if (b.w > _rw) { _rw = b.w; }
+        if (b.h > _rh) { _rh = b.h; }
+        _r = raster.open(_rw, _rh);
+        if (raster.ok(&_r) == 0) { _rw = 0; _rh = 0; return 0; }
+    }
+    if (b.w * b.h > _covn) {
+        _free(_cov, _covn);
+        _free(_tmpb, _tmpn);
+        _covn = b.w * b.h;
+        _cov = _alloc(_covn);
+        _tmpn = _covn;
+        _tmpb = _alloc(_tmpn);
+        if (cast(i64, _cov) == 0 || cast(i64, _tmpb) == 0) { _covn = 0; _tmpn = 0; return 0; }
+    }
+    let is raster.flatten.Transform as t = raster.transform(1.0, 0.0, 0.0, 1.0, dx, dy);
+    if (raster.draw(&_r, &_p, &t, b, rule, _cov, b.w) == 0) { return 0; }
+    return 1;
+}
+
+// --- Paint ---
+
+struct Paint {
+    kind as i64;      // 0 a colour, 1 linear, 2 radial, 3 conic, 4 a pattern, 5 a picture
+    r as f64; g as f64; b as f64; a as f64;   // premultiplied
+    ma as f64; mb as f64; mc as f64; md as f64; me as f64; mf as f64;   // from the canvas to the paint's own
+    x0 as f64; y0 as f64; r0 as f64; x1 as f64; y1 as f64; r1 as f64;
+    none as i64;
+    sx as f64; sy as f64; ku as f64; kv as f64; dx as f64; dy as f64;
+    rx as i64; ry as i64;
+    lim_x0 as i64; lim_y0 as i64; lim_x1 as i64; lim_y1 as i64;
+    smooth as i64;
+}
+
+let is *u8 as _src_px with mut = cast(*u8, 0);
+let is i64 as _src_w with mut = 0;
+let is i64 as _src_h with mut = 0;
+let is i64 as _src_prem with mut = 0;
+
+fn source_canvas(n as *dom.Node) as void {
+    let is *Canvas as c = cast(*Canvas, n.canvas);
+    _src_px = c.px;
+    _src_w = c.w;
+    _src_h = c.h;
+    _src_prem = 1;
+}
+fn source_image(im as *dl.Image) as void {
+    _src_px = im.pixels;
+    _src_w = im.width;
+    _src_h = im.height;
+    _src_prem = 0;
+}
+fn source_none() as void {
+    _src_px = cast(*u8, 0);
+    _src_w = 0;
+    _src_h = 0;
+}
+
+let is i64 as LUT with imut = 1024;
+let is [4096]f64 as _lut with mut;
+
+fn _invert(p as *Paint, m as *f64) as i64 {
+    let is f64 as det = m[0] * m[3] - m[1] * m[2];
+    if (det == 0.0 || det != det) { return 0; }
+    p.ma = m[3] / det;
+    p.mb = (0.0 - m[1]) / det;
+    p.mc = (0.0 - m[2]) / det;
+    p.md = m[0] / det;
+    p.me = (m[2] * m[5] - m[3] * m[4]) / det;
+    p.mf = (m[1] * m[4] - m[0] * m[5]) / det;
+    return 1;
+}
+
+fn _stops(h as *f64, at as i64) as i64 {
+    let is i64 as n = cast(i64, h[at]);
+    let is *f64 as s = &h[at + 1];
+    let is i64 as i with mut = 0;
+    let is i64 as seg with mut = 0;
+    while (i < LUT) {
+        let is f64 as t = cast(f64, i) / cast(f64, LUT - 1);
+        while (seg + 1 < n && s[(seg + 1) * 5] <= t) { seg = seg + 1; }
+        let is f64 as r with mut = 0.0;
+        let is f64 as g with mut = 0.0;
+        let is f64 as b with mut = 0.0;
+        let is f64 as a with mut = 0.0;
+        if (n > 0) {
+            let is *f64 as u with mut = &s[seg * 5];
+            if (t <= s[0]) { u = &s[0]; }
+            r = u[1]; g = u[2]; b = u[3]; a = u[4];
+            if (t > s[0] && seg + 1 < n) {
+                let is *f64 as v = &s[(seg + 1) * 5];
+                let is f64 as span = v[0] - u[0];
+                if (span > 0.0) {
+                    let is f64 as f = (t - u[0]) / span;
+                    r = r + (v[1] - r) * f;
+                    g = g + (v[2] - g) * f;
+                    b = b + (v[3] - b) * f;
+                    a = a + (v[4] - a) * f;
+                }
+            }
+        }
+        _lut[i * 4] = r * a;
+        _lut[i * 4 + 1] = g * a;
+        _lut[i * 4 + 2] = b * a;
+        _lut[i * 4 + 3] = a;
+        i = i + 1;
+    }
+    return at + 1 + n * 5;
+}
+
+// Paint from h at at: where what follows it begins.
+fn _paint(p as *Paint, h as *f64, at as i64) as i64 {
+    let is i64 as k = cast(i64, h[at]);
+    p.kind = k;
+    p.none = 0;
+    if (k == 0) {
+        p.a = h[at + 4];
+        p.r = h[at + 1] * p.a;
+        p.g = h[at + 2] * p.a;
+        p.b = h[at + 3] * p.a;
+        return at + 5;
+    }
+    if (_invert(p, &h[at + 1]) == 0) { p.none = 1; }
+    let is i64 as o = at + 7;
+    if (k == 1) {
+        p.x0 = h[o]; p.y0 = h[o + 1]; p.x1 = h[o + 2]; p.y1 = h[o + 3];
+        if (p.x0 == p.x1 && p.y0 == p.y1) { p.none = 1; }
+        return _stops(h, o + 4);
+    }
+    if (k == 2) {
+        p.x0 = h[o]; p.y0 = h[o + 1]; p.r0 = h[o + 2]; p.x1 = h[o + 3]; p.y1 = h[o + 4]; p.r1 = h[o + 5];
+        if (p.x0 == p.x1 && p.y0 == p.y1 && p.r0 == p.r1) { p.none = 1; }
+        return _stops(h, o + 6);
+    }
+    if (k == 3) {
+        p.r0 = h[o]; p.x0 = h[o + 1]; p.y0 = h[o + 2];
+        return _stops(h, o + 3);
+    }
+    if (k == 4) {
+        p.rx = cast(i64, h[o]);
+        p.ry = cast(i64, h[o + 1]);
+        p.smooth = cast(i64, h[o + 2]);
+        p.sx = 0.0; p.sy = 0.0; p.ku = 1.0; p.kv = 1.0; p.dx = 0.0; p.dy = 0.0;
+        if (cast(i64, _src_px) == 0 || _src_w == 0 || _src_h == 0) { p.none = 1; }
+        return o + 3;
+    }
+    // A picture's part (sx sy sw sh) onto a place (dx dy dw dh).
+    p.smooth = cast(i64, h[o]);
+    p.sx = h[o + 1]; p.sy = h[o + 2];
+    p.dx = h[o + 5]; p.dy = h[o + 6];
+    if (h[o + 7] == 0.0 || h[o + 8] == 0.0 || cast(i64, _src_px) == 0) { p.none = 1; }
+    else {
+        p.ku = h[o + 3] / h[o + 7];
+        p.kv = h[o + 4] / h[o + 8];
+    }
+    p.lim_x0 = cast(i64, fm.floor(h[o + 1]));
+    p.lim_y0 = cast(i64, fm.floor(h[o + 2]));
+    p.lim_x1 = cast(i64, fm.ceil(h[o + 1] + h[o + 3]));
+    p.lim_y1 = cast(i64, fm.ceil(h[o + 2] + h[o + 4]));
+    if (p.lim_x0 < 0) { p.lim_x0 = 0; }
+    if (p.lim_y0 < 0) { p.lim_y0 = 0; }
+    if (p.lim_x1 > _src_w) { p.lim_x1 = _src_w; }
+    if (p.lim_y1 > _src_h) { p.lim_y1 = _src_h; }
+    if (p.lim_x1 <= p.lim_x0 || p.lim_y1 <= p.lim_y0) { p.none = 1; }
+    return o + 9;
+}
+
+let is f64 as _sr with mut = 0.0;
+let is f64 as _sg with mut = 0.0;
+let is f64 as _sb with mut = 0.0;
+let is f64 as _sa with mut = 0.0;
+
+fn _lut_at(t0 as f64) as void {
+    let is f64 as t with mut = t0;
+    if (t < 0.0) { t = 0.0; }
+    if (t > 1.0) { t = 1.0; }
+    let is i64 as i = cast(i64, t * cast(f64, LUT - 1) + 0.5) * 4;
+    _sr = _lut[i];
+    _sg = _lut[i + 1];
+    _sb = _lut[i + 2];
+    _sa = _lut[i + 3];
+}
+
+let is f64 as _tr with mut = 0.0;
+let is f64 as _tg with mut = 0.0;
+let is f64 as _tb with mut = 0.0;
+let is f64 as _ta with mut = 0.0;
+
+fn _texel(ix as i64, iy as i64, f as f64) as void {
+    let is *u8 as t = &_src_px[(iy * _src_w + ix) * 4];
+    let is f64 as a = cast(f64, t[3]) / 255.0;
+    if (_src_prem == 1) {
+        _tr = _tr + cast(f64, t[0]) / 255.0 * f;
+        _tg = _tg + cast(f64, t[1]) / 255.0 * f;
+        _tb = _tb + cast(f64, t[2]) / 255.0 * f;
+    } else {
+        _tr = _tr + cast(f64, t[0]) / 255.0 * a * f;
+        _tg = _tg + cast(f64, t[1]) / 255.0 * a * f;
+        _tb = _tb + cast(f64, t[2]) / 255.0 * a * f;
+    }
+    _ta = _ta + a * f;
+}
+
+fn _wrap(i as i64, n as i64) as i64 {
+    let is i64 as r = i % n;
+    if (r < 0) { return r + n; }
+    return r;
+}
+
+fn _pick(p as *Paint, ix0 as i64, iy0 as i64, f as f64) as void {
+    let is i64 as ix with mut = ix0;
+    let is i64 as iy with mut = iy0;
+    if (p.kind == 4) {
+        if (p.rx == 1) { ix = _wrap(ix, _src_w); }
+        else if (ix < 0 || ix >= _src_w) { return; }
+        if (p.ry == 1) { iy = _wrap(iy, _src_h); }
+        else if (iy < 0 || iy >= _src_h) { return; }
+    } else {
+        if (ix < p.lim_x0) { ix = p.lim_x0; }
+        if (iy < p.lim_y0) { iy = p.lim_y0; }
+        if (ix >= p.lim_x1) { ix = p.lim_x1 - 1; }
+        if (iy >= p.lim_y1) { iy = p.lim_y1 - 1; }
+    }
+    _texel(ix, iy, f);
+}
+
+fn _picture_at(p as *Paint, ux as f64, uy as f64) as void {
+    let is f64 as u = p.sx + (ux - p.dx) * p.ku;
+    let is f64 as v = p.sy + (uy - p.dy) * p.kv;
+    _tr = 0.0; _tg = 0.0; _tb = 0.0; _ta = 0.0;
+    if (p.smooth == 0) {
+        _pick(p, cast(i64, fm.floor(u)), cast(i64, fm.floor(v)), 1.0);
+    } else {
+        let is f64 as fu = u - 0.5;
+        let is f64 as fv = v - 0.5;
+        let is f64 as bu = fm.floor(fu);
+        let is f64 as bv = fm.floor(fv);
+        let is f64 as au = fu - bu;
+        let is f64 as av = fv - bv;
+        let is i64 as iu = cast(i64, bu);
+        let is i64 as iv = cast(i64, bv);
+        _pick(p, iu, iv, (1.0 - au) * (1.0 - av));
+        if (au > 0.0) { _pick(p, iu + 1, iv, au * (1.0 - av)); }
+        if (av > 0.0) { _pick(p, iu, iv + 1, (1.0 - au) * av); }
+        if (au > 0.0 && av > 0.0) { _pick(p, iu + 1, iv + 1, au * av); }
+    }
+    _sr = _tr; _sg = _tg; _sb = _tb; _sa = _ta;
+}
+
+fn _radial_at(p as *Paint, x as f64, y as f64) as void {
+    let is f64 as cdx = p.x1 - p.x0;
+    let is f64 as cdy = p.y1 - p.y0;
+    let is f64 as dr = p.r1 - p.r0;
+    let is f64 as a = cdx * cdx + cdy * cdy - dr * dr;
+    let is f64 as px = x - p.x0;
+    let is f64 as py = y - p.y0;
+    let is f64 as b = px * cdx + py * cdy + p.r0 * dr;
+    let is f64 as c = px * px + py * py - p.r0 * p.r0;
+    if (a == 0.0) {
+        if (b != 0.0) {
+            let is f64 as t = c / (2.0 * b);
+            if (p.r0 + t * dr >= 0.0) { _lut_at(t); return; }
+        }
+        _sa = 0.0; _sr = 0.0; _sg = 0.0; _sb = 0.0;
+        return;
+    }
+    let is f64 as disc = b * b - a * c;
+    if (disc < 0.0) { _sa = 0.0; _sr = 0.0; _sg = 0.0; _sb = 0.0; return; }
+    let is f64 as s = fm.sqrt(disc);
+    let is f64 as t1 with mut = (b + s) / a;
+    let is f64 as t2 with mut = (b - s) / a;
+    if (t2 > t1) { let is f64 as k = t1; t1 = t2; t2 = k; }
+    if (p.r0 + t1 * dr >= 0.0) { _lut_at(t1); return; }
+    if (p.r0 + t2 * dr >= 0.0) { _lut_at(t2); return; }
+    _sa = 0.0; _sr = 0.0; _sg = 0.0; _sb = 0.0;
+}
+
+// The paint's colour for the middle of a pixel, premultiplied.
+fn _eval(p as *Paint, x as f64, y as f64) as void {
+    let is f64 as ux = p.ma * x + p.mc * y + p.me;
+    let is f64 as uy = p.mb * x + p.md * y + p.mf;
+    let is i64 as k = p.kind;
+    if (k == 1) {
+        let is f64 as dx = p.x1 - p.x0;
+        let is f64 as dy = p.y1 - p.y0;
+        _lut_at(((ux - p.x0) * dx + (uy - p.y0) * dy) / (dx * dx + dy * dy));
+    } else if (k == 2) {
+        _radial_at(p, ux, uy);
+    } else if (k == 3) {
+        let is f64 as t with mut = (fm.atan2(uy - p.y0, ux - p.x0) - p.r0) / (PI * 2.0);
+        t = t - fm.floor(t);
+        _lut_at(t);
+    } else {
+        _picture_at(p, ux, uy);
+    }
+}
+
+// --- Compositing ---
+//
+// 0 source-over, 1 source-in, 2 source-out, 3 source-atop, 4 destination-over, 5 destination-in,
+// 6 destination-out, 7 destination-atop, 8 lighter, 9 copy, 10 xor, and from 11 on the blend modes.
+
+fn _unbounded(op as i64) as i64 {
+    if (op == 1 || op == 2 || op == 5 || op == 7 || op == 9) { return 1; }
+    return 0;
+}
+
+fn _min(a as f64, b as f64) as f64 { if (a < b) { return a; } return b; }
+fn _max(a as f64, b as f64) as f64 { if (a > b) { return a; } return b; }
+
+fn _sep(op as i64, cb as f64, cs as f64) as f64 {
+    if (op == 11) { return cb * cs; }
+    if (op == 12) { return cb + cs - cb * cs; }
+    if (op == 13) { return _sep(18, cs, cb); }
+    if (op == 14) { return _min(cb, cs); }
+    if (op == 15) { return _max(cb, cs); }
+    if (op == 16) {
+        if (cb == 0.0) { return 0.0; }
+        if (cs >= 1.0) { return 1.0; }
+        return _min(1.0, cb / (1.0 - cs));
+    }
+    if (op == 17) {
+        if (cb >= 1.0) { return 1.0; }
+        if (cs <= 0.0) { return 0.0; }
+        return 1.0 - _min(1.0, (1.0 - cb) / cs);
+    }
+    if (op == 18) {
+        if (cs <= 0.5) { return cb * 2.0 * cs; }
+        let is f64 as t = 2.0 * cs - 1.0;
+        return cb + t - cb * t;
+    }
+    if (op == 19) {
+        if (cs <= 0.5) { return cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb); }
+        let is f64 as d with mut = fm.sqrt(cb);
+        if (cb <= 0.25) { d = ((16.0 * cb - 12.0) * cb + 4.0) * cb; }
+        return cb + (2.0 * cs - 1.0) * (d - cb);
+    }
+    if (op == 20) { return fm.abs_f64(cb - cs); }
+    return cb + cs - 2.0 * cb * cs;
+}
+
+let is f64 as _nr with mut = 0.0;
+let is f64 as _ng with mut = 0.0;
+let is f64 as _nb with mut = 0.0;
+
+fn _lum(r as f64, g as f64, b as f64) as f64 { return 0.3 * r + 0.59 * g + 0.11 * b; }
+fn _sat(r as f64, g as f64, b as f64) as f64 { return _max(r, _max(g, b)) - _min(r, _min(g, b)); }
+
+fn _set_lum(r0 as f64, g0 as f64, b0 as f64, l as f64) as void {
+    let is f64 as d = l - _lum(r0, g0, b0);
+    let is f64 as r with mut = r0 + d;
+    let is f64 as g with mut = g0 + d;
+    let is f64 as b with mut = b0 + d;
+    let is f64 as lu = _lum(r, g, b);
+    let is f64 as n = _min(r, _min(g, b));
+    let is f64 as x = _max(r, _max(g, b));
+    if (n < 0.0) {
+        r = lu + (r - lu) * lu / (lu - n);
+        g = lu + (g - lu) * lu / (lu - n);
+        b = lu + (b - lu) * lu / (lu - n);
+    }
+    if (x > 1.0) {
+        r = lu + (r - lu) * (1.0 - lu) / (x - lu);
+        g = lu + (g - lu) * (1.0 - lu) / (x - lu);
+        b = lu + (b - lu) * (1.0 - lu) / (x - lu);
+    }
+    _nr = r; _ng = g; _nb = b;
+}
+
+fn _set_sat(r as f64, g as f64, b as f64, s as f64) as void {
+    let is f64 as n = _min(r, _min(g, b));
+    let is f64 as x = _max(r, _max(g, b));
+    if (x <= n) { _nr = 0.0; _ng = 0.0; _nb = 0.0; return; }
+    _nr = (r - n) * s / (x - n);
+    _ng = (g - n) * s / (x - n);
+    _nb = (b - n) * s / (x - n);
+}
+
+fn _nonsep(op as i64, br as f64, bg as f64, bb as f64, sr as f64, sg as f64, sb as f64) as void {
+    if (op == 22) {
+        _set_sat(sr, sg, sb, _sat(br, bg, bb));
+        _set_lum(_nr, _ng, _nb, _lum(br, bg, bb));
+    } else if (op == 23) {
+        _set_sat(br, bg, bb, _sat(sr, sg, sb));
+        _set_lum(_nr, _ng, _nb, _lum(br, bg, bb));
+    } else if (op == 24) {
+        _set_lum(sr, sg, sb, _lum(br, bg, bb));
+    } else {
+        _set_lum(br, bg, bb, _lum(sr, sg, sb));
+    }
+}
+
+fn _byte(v as f64) as u8 {
+    if (v <= 0.0) { return cast(u8, 0); }
+    if (v >= 1.0) { return cast(u8, 255); }
+    return cast(u8, cast(i64, v * 255.0 + 0.5));
+}
+
+// src (premultiplied, with its coverage in it) onto the pixel at d, under the clip's cl of 255.
+fn _put(op as i64, d as *u8, sr as f64, sg as f64, sb as f64, sa as f64, cl as i64) as void {
+    let is f64 as dr = cast(f64, d[0]) / 255.0;
+    let is f64 as dg = cast(f64, d[1]) / 255.0;
+    let is f64 as db = cast(f64, d[2]) / 255.0;
+    let is f64 as da = cast(f64, d[3]) / 255.0;
+    let is f64 as rr with mut = 0.0;
+    let is f64 as rg with mut = 0.0;
+    let is f64 as rb with mut = 0.0;
+    let is f64 as ra with mut = 0.0;
+    if (op >= 11) {
+        let is f64 as ka = (1.0 - da);
+        let is f64 as kb = (1.0 - sa);
+        rr = ka * sr + kb * dr;
+        rg = ka * sg + kb * dg;
+        rb = ka * sb + kb * db;
+        ra = sa + da - sa * da;
+        if (sa > 0.0 && da > 0.0) {
+            let is f64 as ur = sr / sa;
+            let is f64 as ug = sg / sa;
+            let is f64 as ub = sb / sa;
+            let is f64 as vr = dr / da;
+            let is f64 as vg = dg / da;
+            let is f64 as vb = db / da;
+            let is f64 as k = sa * da;
+            if (op >= 22) {
+                _nonsep(op, vr, vg, vb, ur, ug, ub);
+                rr = rr + k * _nr;
+                rg = rg + k * _ng;
+                rb = rb + k * _nb;
+            } else {
+                rr = rr + k * _sep(op, vr, ur);
+                rg = rg + k * _sep(op, vg, ug);
+                rb = rb + k * _sep(op, vb, ub);
+            }
+        }
+    } else {
+        let is f64 as fa with mut = 1.0;
+        let is f64 as fb with mut = 1.0;
+        if (op == 0) { fb = 1.0 - sa; }
+        else if (op == 1) { fa = da; fb = 0.0; }
+        else if (op == 2) { fa = 1.0 - da; fb = 0.0; }
+        else if (op == 3) { fa = da; fb = 1.0 - sa; }
+        else if (op == 4) { fa = 1.0 - da; }
+        else if (op == 5) { fa = 0.0; fb = sa; }
+        else if (op == 6) { fa = 0.0; fb = 1.0 - sa; }
+        else if (op == 7) { fa = 1.0 - da; fb = sa; }
+        else if (op == 9) { fb = 0.0; }
+        else if (op == 10) { fa = 1.0 - da; fb = 1.0 - sa; }
+        rr = fa * sr + fb * dr;
+        rg = fa * sg + fb * dg;
+        rb = fa * sb + fb * db;
+        ra = fa * sa + fb * da;
+    }
+    if (cl != 255) {
+        let is f64 as k = cast(f64, cl) / 255.0;
+        rr = dr + (rr - dr) * k;
+        rg = dg + (rg - dg) * k;
+        rb = db + (rb - db) * k;
+        ra = da + (ra - da) * k;
+    }
+    d[0] = _byte(rr);
+    d[1] = _byte(rg);
+    d[2] = _byte(rb);
+    d[3] = _byte(ra);
+}
+
+// The paint through the coverage at b, with ox and oy its shift on the canvas.
+fn _emit(c as *Canvas, p as *Paint, op as i64, ga as f64, cov as *u8, b as *raster.Box, ox as f64, oy as f64) as void {
+    if (p.none != 0 && _unbounded(op) == 0) { return; }
+    let is i64 as unb = _unbounded(op);
+    let is i64 as x0 with mut = b.left;
+    let is i64 as y0 with mut = b.top;
+    let is i64 as x1 with mut = b.left + b.w;
+    let is i64 as y1 with mut = b.top + b.h;
+    if (unb == 1) { x0 = 0; y0 = 0; x1 = c.w; y1 = c.h; }
+    if (x0 < 0) { x0 = 0; }
+    if (y0 < 0) { y0 = 0; }
+    if (x1 > c.w) { x1 = c.w; }
+    if (y1 > c.h) { y1 = c.h; }
+    let is i64 as solid = cast(i64, p.kind == 0);
+    let is f64 as cr = p.r;
+    let is f64 as cg = p.g;
+    let is f64 as cb_ = p.b;
+    let is f64 as ca = p.a;
+    let is *u8 as clip = c.clip;
+    let is i64 as has_clip = cast(i64, cast(i64, clip) != 0);
+    let is i64 as simple = cast(i64, solid == 1 && op == 0);
+    let is i64 as full = cast(i64, simple == 1 && ca * ga >= 1.0);
+    let is i64 as br = cast(i64, _byte(cr));
+    let is i64 as bg = cast(i64, _byte(cg));
+    let is i64 as bb = cast(i64, _byte(cb_));
+    let is i64 as y with mut = y0;
+    while (y < y1) {
+        let is i64 as x with mut = x0;
+        let is *u8 as d with mut = &c.px[(y * c.w + x) * 4];
+        let is i64 as inrow = cast(i64, y >= b.top && y < b.top + b.h);
+        while (x < x1) {
+            // Most of what a long thin line covers is nothing: past that a word at a time.
+            while (unb == 0 && x + 8 <= x1 && *cast(*i64, &cov[(y - b.top) * b.w + x - b.left]) == 0) {
+                x = x + 8;
+                d = &d[32];
+            }
+            if (x >= x1) { break; }
+            let is i64 as cv with mut = 0;
+            if (inrow == 1 && x >= b.left && x < b.left + b.w) {
+                cv = cast(i64, cov[(y - b.top) * b.w + x - b.left]);
+            }
+            let is i64 as cl with mut = 255;
+            if (has_clip == 1) { cl = cast(i64, clip[y * c.w + x]); }
+            if (cl != 0 && (cv != 0 || unb == 1)) {
+                if (full == 1 && cv == 255 && cl == 255) {
+                    d[0] = cast(u8, br); d[1] = cast(u8, bg); d[2] = cast(u8, bb); d[3] = cast(u8, 255);
+                } else {
+                    let is f64 as k = cast(f64, cv) / 255.0 * ga;
+                    if (solid == 1) {
+                        _put(op, d, cr * k, cg * k, cb_ * k, ca * k, cl);
+                    } else if (p.none != 0) {
+                        _put(op, d, 0.0, 0.0, 0.0, 0.0, cl);
+                    } else {
+                        _eval(p, cast(f64, x) + 0.5 - ox, cast(f64, y) + 0.5 - oy);
+                        _put(op, d, _sr * k, _sg * k, _sb * k, _sa * k, cl);
+                    }
+                }
+            }
+            d = &d[4];
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+}
+
+// --- Shadows ---
+
+let is [513]f64 as _kern with mut;
+
+fn _blur_exact(m as *u8, t as *u8, w as i64, h as i64, sigma as f64) as void {
+    let is i64 as r with mut = cast(i64, fm.ceil(sigma * 3.0));
+    if (r > 256) { r = 256; }
+    let is f64 as sum with mut = 0.0;
+    let is i64 as i with mut = 0 - r;
+    while (i <= r) {
+        let is f64 as fi = cast(f64, i);
+        let is f64 as v = fm.exp(0.0 - fi * fi / (2.0 * sigma * sigma));
+        _kern[i + r] = v;
+        sum = sum + v;
+        i = i + 1;
+    }
+    i = 0;
+    while (i <= 2 * r) { _kern[i] = _kern[i] / sum; i = i + 1; }
+    let is i64 as y with mut = 0;
+    while (y < h) {
+        let is i64 as x with mut = 0;
+        while (x < w) {
+            let is f64 as a with mut = 0.0;
+            let is i64 as k with mut = 0 - r;
+            while (k <= r) {
+                let is i64 as q = x + k;
+                if (q >= 0 && q < w) { a = a + cast(f64, m[y * w + q]) * _kern[k + r]; }
+                k = k + 1;
+            }
+            t[y * w + x] = cast(u8, cast(i64, a + 0.5));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    y = 0;
+    while (y < h) {
+        let is i64 as x with mut = 0;
+        while (x < w) {
+            let is f64 as a with mut = 0.0;
+            let is i64 as k with mut = 0 - r;
+            while (k <= r) {
+                let is i64 as q = y + k;
+                if (q >= 0 && q < h) { a = a + cast(f64, t[q * w + x]) * _kern[k + r]; }
+                k = k + 1;
+            }
+            m[y * w + x] = cast(u8, cast(i64, a + 0.5));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+}
+
+// One box of d across rows of stride s, n long, count of them.
+fn _box_pass(m as *u8, t as *u8, line as i64, cross as i64, along as i64, across as i64, d as i64, front as i64) as void {
+    let is i64 as c with mut = 0;
+    while (c < cross) {
+        let is *u8 as src = &m[c * across];
+        let is *u8 as dst = &t[c * across];
+        let is i64 as sum with mut = 0;
+        let is i64 as i with mut = 0;
+        while (i < line + d) {
+            let is i64 as add with mut = 0;
+            if (i < line) { add = cast(i64, src[i * along]); }
+            sum = sum + add;
+            let is i64 as out = i - front;
+            if (out >= 0 && out < line) { dst[out * along] = cast(u8, sum / d); }
+            if (i >= d - 1) {
+                let is i64 as leave = i - (d - 1);
+                if (leave < line) { sum = sum - cast(i64, src[leave * along]); }
+            }
+            i = i + 1;
+        }
+        c = c + 1;
+    }
+}
+
+fn _blur(m as *u8, t as *u8, w as i64, h as i64, sigma as f64) as void {
+    if (sigma <= 0.0 || w <= 0 || h <= 0) { return; }
+    if (sigma < 8.0) { _blur_exact(m, t, w, h, sigma); return; }
+    let is i64 as d with mut = cast(i64, fm.floor(sigma * 3.0 * fm.sqrt(2.0 * PI) / 4.0 + 0.5));
+    if (d < 1) { d = 1; }
+    let is i64 as f = d / 2;
+    if (d % 2 == 1) {
+        _box_pass(m, t, w, h, 1, w, d, f);
+        _box_pass(t, m, w, h, 1, w, d, f);
+        _box_pass(m, t, w, h, 1, w, d, f);
+        _box_pass(t, m, h, w, w, 1, d, f);
+        _box_pass(m, t, h, w, w, 1, d, f);
+        _box_pass(t, m, h, w, w, 1, d, f);
+    } else {
+        _box_pass(m, t, w, h, 1, w, d, f);
+        _box_pass(t, m, w, h, 1, w, d, f - 1);
+        _box_pass(m, t, w, h, 1, w, d + 1, f);
+        _box_pass(t, m, h, w, w, 1, d, f);
+        _box_pass(m, t, h, w, w, 1, d, f - 1);
+        _box_pass(t, m, h, w, w, 1, d + 1, f);
+    }
+}
+
+// --- A drawing ---
+//
+// Each begins with: operation, alpha, the shadow's colour (four), blur, its two offsets.
+let is i64 as HEAD with imut = 9;
+
+fn _draw(c as *Canvas, h as *f64, p as *Paint, fl as *f64, n as i64, rule as i32) as void {
+    let is i64 as op = cast(i64, h[0]);
+    let is f64 as ga = h[1];
+    let is f64 as sa = h[5];
+    let is f64 as blur = h[6];
+    let is f64 as sox = h[7];
+    let is f64 as soy = h[8];
+    if (c.w == 0 || c.h == 0) { return; }
+    let is raster.Box as b;
+    if (sa > 0.0 && (blur > 0.0 || sox != 0.0 || soy != 0.0) && p.none == 0) {
+        let is i64 as margin = cast(i64, fm.ceil(blur * 1.5)) + 1;
+        if (_cover(c, fl, n, rule, sox, soy, margin, &b) == 1) {
+            let is i64 as i with mut = 0;
+            let is i64 as total = b.w * b.h;
+            if (p.kind == 0) {
+                if (p.a * ga < 1.0) {
+                    let is f64 as k = p.a * ga;
+                    while (i < total) { _cov[i] = cast(u8, cast(i64, cast(f64, _cov[i]) * k + 0.5)); i = i + 1; }
+                }
+            } else {
+                let is i64 as y with mut = 0;
+                while (y < b.h) {
+                    let is i64 as x with mut = 0;
+                    while (x < b.w) {
+                        let is i64 as at = y * b.w + x;
+                        if (_cov[at] != 0) {
+                            _eval(p, cast(f64, x + b.left) + 0.5 - sox, cast(f64, y + b.top) + 0.5 - soy);
+                            _cov[at] = cast(u8, cast(i64, cast(f64, _cov[at]) * _sa * ga + 0.5));
+                        }
+                        x = x + 1;
+                    }
+                    y = y + 1;
+                }
+            }
+            _blur(_cov, _tmpb, b.w, b.h, blur / 2.0);
+            let is Paint as sp;
+            sp.kind = 0;
+            sp.none = 0;
+            sp.r = h[2] * sa;
+            sp.g = h[3] * sa;
+            sp.b = h[4] * sa;
+            sp.a = sa;
+            _emit(c, &sp, op, 1.0, _cov, &b, 0.0, 0.0);
+        }
+    }
+    if (_cover(c, fl, n, rule, 0.0, 0.0, 0, &b) == 0) {
+        // Nothing of it on the canvas: what clears everything else still does.
+        if (_unbounded(op) == 0) { _touched(c); return; }
+        b.left = 0; b.top = 0; b.w = 0; b.h = 0;
+    }
+    _emit(c, p, op, ga, _cov, &b, 0.0, 0.0);
+    _touched(c);
+}
+
+fn _clip(c as *Canvas, fl as *f64, n as i64, rule as i32) as void {
+    if (c.w == 0 || c.h == 0) { return; }
+    let is i64 as bytes = c.w * c.h;
+    let is *u8 as nw = _alloc(bytes);
+    if (cast(i64, nw) == 0) { return; }
+    let is raster.Box as b;
+    if (_cover(c, fl, n, rule, 0.0, 0.0, 0, &b) == 1) {
+        let is i64 as y with mut = b.top;
+        if (y < 0) { y = 0; }
+        while (y < b.top + b.h && y < c.h) {
+            let is i64 as x with mut = b.left;
+            if (x < 0) { x = 0; }
+            while (x < b.left + b.w && x < c.w) {
+                let is i64 as v with mut = cast(i64, _cov[(y - b.top) * b.w + x - b.left]);
+                if (cast(i64, c.clip) != 0) { v = v * cast(i64, c.clip[y * c.w + x]) / 255; }
+                nw[y * c.w + x] = cast(u8, v);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+    }
+    let is i64 as held with mut = 0;
+    if (c.depth > 0) { held = c.stack[c.depth - 1]; }
+    if (cast(i64, c.clip) != 0 && cast(i64, c.clip) != held) { _free(c.clip, bytes); }
+    c.clip = nw;
+}
+
+// --- Strokes ---
+//
+// The path is taken back to the coordinates the line's width is in, broken into lines, cut by the
+// dashes if any, and each piece of the outline goes on in the canvas's, as a polygon of its own,
+// all wound one way, to be filled together.
+
+struct Stroke {
+    width as f64; cap as i64; join as i64; miter as f64;
+    a as f64; b as f64; c as f64; d as f64; e as f64; f as f64;
+    ia as f64; ib as f64; ic as f64; id as f64; ie as f64; if_ as f64;
+    scale as f64;
+    dashes as *f64; ndash as i64; offset as f64;
+}
+
+fn _out_poly(s as *Stroke, xs as *f64, ys as *f64, n as i64) as void {
+    if (_o_room(n * 3 + 1) == 0) { return; }
+    let is f64 as area with mut = 0.0;
+    let is i64 as k with mut = 0;
+    let is [72]f64 as dx with mut;
+    let is [72]f64 as dy with mut;
+    while (k < n) {
+        dx[k] = s.a * xs[k] + s.c * ys[k] + s.e;
+        dy[k] = s.b * xs[k] + s.d * ys[k] + s.f;
+        k = k + 1;
+    }
+    k = 0;
+    while (k < n) {
+        let is i64 as j = (k + 1) % n;
+        area = area + dx[k] * dy[j] - dx[j] * dy[k];
+        k = k + 1;
+    }
+    if (area == 0.0) { return; }
+    k = 0;
+    while (k < n) {
+        let is i64 as at with mut = k;
+        if (area < 0.0) { at = n - 1 - k; }
+        if (k == 0) { _o[_on] = 0.0; } else { _o[_on] = 1.0; }
+        _o[_on + 1] = dx[at];
+        _o[_on + 2] = dy[at];
+        _on = _on + 3;
+        k = k + 1;
+    }
+    _o[_on] = 4.0;
+    _on = _on + 1;
+}
+
+fn _disc(s as *Stroke, x as f64, y as f64, r as f64) as void {
+    let is i64 as sides with mut = 16 + cast(i64, r * s.scale * 2.0);
+    if (sides > 64) { sides = 64; }
+    let is [72]f64 as xs with mut;
+    let is [72]f64 as ys with mut;
+    let is i64 as k with mut = 0;
+    while (k < sides) {
+        let is f64 as a = PI * 2.0 * cast(f64, k) / cast(f64, sides);
+        xs[k] = x + r * fm.cos(a);
+        ys[k] = y + r * fm.sin(a);
+        k = k + 1;
+    }
+    _out_poly(s, &xs[0], &ys[0], sides);
+}
+
+fn _bar(s as *Stroke, x0 as f64, y0 as f64, x1 as f64, y1 as f64, hw as f64) as void {
+    let is f64 as dx = x1 - x0;
+    let is f64 as dy = y1 - y0;
+    let is f64 as l = fm.sqrt(dx * dx + dy * dy);
+    if (l <= 0.0) { return; }
+    let is f64 as nx = 0.0 - dy / l * hw;
+    let is f64 as ny = dx / l * hw;
+    let is [4]f64 as xs with mut;
+    let is [4]f64 as ys with mut;
+    xs[0] = x0 + nx; ys[0] = y0 + ny;
+    xs[1] = x1 + nx; ys[1] = y1 + ny;
+    xs[2] = x1 - nx; ys[2] = y1 - ny;
+    xs[3] = x0 - nx; ys[3] = y0 - ny;
+    _out_poly(s, &xs[0], &ys[0], 4);
+}
+
+fn _corner(s as *Stroke, x0 as f64, y0 as f64, x1 as f64, y1 as f64, x2 as f64, y2 as f64, hw as f64) as void {
+    let is f64 as ax = x1 - x0;
+    let is f64 as ay = y1 - y0;
+    let is f64 as bx = x2 - x1;
+    let is f64 as by = y2 - y1;
+    let is f64 as la = fm.sqrt(ax * ax + ay * ay);
+    let is f64 as lb = fm.sqrt(bx * bx + by * by);
+    if (la <= 0.0 || lb <= 0.0) { return; }
+    let is f64 as cross = ax * by - ay * bx;
+    let is f64 as dotp = ax * bx + ay * by;
+    // Nearly straight on: what a curve is made of, and a triangle closes it.
+    let is i64 as slight = cast(i64, fm.abs_f64(cross) < 0.1 * la * lb && dotp > 0.0);
+    if (s.join == 1 && slight == 0) {
+        _disc(s, x1, y1, hw);
+        return;
+    }
+    if (cross == 0.0) {
+        // Turned right back: only a round or a square end shows; a miter does not reach.
+        return;
+    }
+    let is f64 as side with mut = 1.0;
+    if (cross > 0.0) { side = 0.0 - 1.0; }
+    let is f64 as n1x = 0.0 - ay / la * hw * side;
+    let is f64 as n1y = ax / la * hw * side;
+    let is f64 as n2x = 0.0 - by / lb * hw * side;
+    let is f64 as n2y = bx / lb * hw * side;
+    let is [4]f64 as xs with mut;
+    let is [4]f64 as ys with mut;
+    xs[0] = x1;
+    ys[0] = y1;
+    xs[1] = x1 + n1x;
+    ys[1] = y1 + n1y;
+    let is i64 as count with mut = 3;
+    if (s.join == 0 && slight == 0) {
+        let is f64 as mx = n1x + n2x;
+        let is f64 as my = n1y + n2y;
+        let is f64 as ml2 = mx * mx + my * my;
+        if (ml2 > 0.0) {
+            let is f64 as k = 2.0 * hw * hw / ml2;
+            let is f64 as ratio = fm.sqrt(mx * mx * k * k + my * my * k * k) / hw;
+            if (ratio <= s.miter) {
+                xs[2] = x1 + mx * k;
+                ys[2] = y1 + my * k;
+                xs[3] = x1 + n2x;
+                ys[3] = y1 + n2y;
+                count = 4;
+            }
+        }
+    }
+    if (count == 3) {
+        xs[2] = x1 + n2x;
+        ys[2] = y1 + n2y;
+    }
+    _out_poly(s, &xs[0], &ys[0], count);
+}
+
+// A polyline with no two points the same in a row.
+fn _contour(s as *Stroke, lx as *f64, ly as *f64, n as i64, closed as i64) as void {
+    let is f64 as hw = s.width / 2.0;
+    if (n == 1) {
+        if (s.cap == 1) { _disc(s, lx[0], ly[0], hw); }
+        if (s.cap == 2) { _bar(s, lx[0] - hw, ly[0], lx[0] + hw, ly[0], hw); }
+        return;
+    }
+    let is i64 as k with mut = 0;
+    while (k + 1 < n) {
+        let is f64 as x0 with mut = lx[k];
+        let is f64 as y0 with mut = ly[k];
+        let is f64 as x1 with mut = lx[k + 1];
+        let is f64 as y1 with mut = ly[k + 1];
+        if (s.cap == 2 && closed == 0) {
+            let is f64 as dx = x1 - x0;
+            let is f64 as dy = y1 - y0;
+            let is f64 as l = fm.sqrt(dx * dx + dy * dy);
+            if (l > 0.0) {
+                if (k == 0) { x0 = x0 - dx / l * hw; y0 = y0 - dy / l * hw; }
+                if (k + 2 == n) { x1 = x1 + dx / l * hw; y1 = y1 + dy / l * hw; }
+            }
+        }
+        _bar(s, x0, y0, x1, y1, hw);
+        k = k + 1;
+    }
+    k = 1;
+    while (k + 1 < n) {
+        _corner(s, lx[k - 1], ly[k - 1], lx[k], ly[k], lx[k + 1], ly[k + 1], hw);
+        k = k + 1;
+    }
+    if (closed == 1) {
+        _bar(s, lx[n - 1], ly[n - 1], lx[0], ly[0], hw);
+        _corner(s, lx[n - 2], ly[n - 2], lx[n - 1], ly[n - 1], lx[0], ly[0], hw);
+        _corner(s, lx[n - 1], ly[n - 1], lx[0], ly[0], lx[1], ly[1], hw);
+    }
+    if (closed == 0 && s.cap == 1) {
+        _disc(s, lx[0], ly[0], hw);
+        _disc(s, lx[n - 1], ly[n - 1], hw);
+    }
+}
+
+let is *f64 as _lx with mut = cast(*f64, 0);
+let is *f64 as _ly with mut = cast(*f64, 0);
+let is *f64 as _dx with mut = cast(*f64, 0);
+let is *f64 as _dy with mut = cast(*f64, 0);
+let is i64 as _lcap with mut = 0;
+let is i64 as _ln with mut = 0;
+
+fn _l_room(k as i64) as i64 {
+    if (_ln + k <= _lcap) { return 1; }
+    let is i64 as nc with mut = _lcap * 2;
+    if (nc < 4096) { nc = 4096; }
+    while (nc < _ln + k) { nc = nc * 2; }
+    let is *f64 as a = _grow(_lx, _ln, _lcap, nc);
+    let is *f64 as b = _grow(_ly, _ln, _lcap, nc);
+    let is *u8 as c = _alloc(nc * 16);
+    if (cast(i64, a) == 0 || cast(i64, b) == 0 || cast(i64, c) == 0) { return 0; }
+    _free(cast(*u8, _dx), _lcap * 16);
+    _lx = a;
+    _ly = b;
+    _dx = cast(*f64, c);
+    _dy = cast(*f64, cast(i64, c) + nc * 8);
+    _lcap = nc;
+    return 1;
+}
+
+fn _l_add(x as f64, y as f64) as void {
+    if (_ln > 0 && _lx[_ln - 1] == x && _ly[_ln - 1] == y) { return; }
+    if (_l_room(1) == 0) { return; }
+    _lx[_ln] = x;
+    _ly[_ln] = y;
+    _ln = _ln + 1;
+}
+
+fn _dashed(s as *Stroke, closed as i64) as void {
+    let is i64 as n = _ln;
+    if (n < 2 && closed == 0) { return; }
+    let is f64 as total with mut = 0.0;
+    let is i64 as k with mut = 0;
+    while (k < s.ndash) { total = total + s.dashes[k]; k = k + 1; }
+    if (total <= 0.0) { return; }
+    let is f64 as off with mut = fm.fmod(s.offset, total);
+    if (off < 0.0) { off = off + total; }
+    let is i64 as di with mut = 0;
+    while (off >= s.dashes[di] && off > 0.0) {
+        off = off - s.dashes[di];
+        di = (di + 1) % s.ndash;
+    }
+    let is f64 as left with mut = s.dashes[di] - off;
+    let is i64 as dn with mut = 0;
+    let is i64 as on with mut = cast(i64, di % 2 == 0);
+    let is i64 as segs with mut = n - 1;
+    if (closed == 1) { segs = n; }
+    if (on == 1 && n > 0) { _dx[0] = _lx[0]; _dy[0] = _ly[0]; dn = 1; }
+    k = 0;
+    let is i64 as guard with mut = 0;
+    while (k < segs) {
+        let is f64 as x0 = _lx[k];
+        let is f64 as y0 = _ly[k];
+        let is f64 as x1 = _lx[(k + 1) % n];
+        let is f64 as y1 = _ly[(k + 1) % n];
+        let is f64 as l = fm.sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0));
+        let is f64 as pos with mut = 0.0;
+        while (l - pos > left && guard < 2000000) {
+            guard = guard + 1;
+            pos = pos + left;
+            let is f64 as t = pos / l;
+            let is f64 as x = x0 + (x1 - x0) * t;
+            let is f64 as y = y0 + (y1 - y0) * t;
+            if (on == 1) {
+                if (dn < _lcap) { _dx[dn] = x; _dy[dn] = y; dn = dn + 1; }
+                _contour(s, _dx, _dy, dn, 0);
+                dn = 0;
+            } else {
+                _dx[0] = x; _dy[0] = y; dn = 1;
+            }
+            on = 1 - on;
+            di = (di + 1) % s.ndash;
+            left = s.dashes[di];
+        }
+        left = left - (l - pos);
+        if (on == 1 && dn < _lcap) { _dx[dn] = x1; _dy[dn] = y1; dn = dn + 1; }
+        k = k + 1;
+    }
+    if (on == 1 && dn > 1) { _contour(s, _dx, _dy, dn, 0); }
+}
+
+fn _end_contour(s as *Stroke, closed0 as i64, lined as i64) as void {
+    let is i64 as closed with mut = closed0;
+    if (closed == 1 && _ln > 1 && _lx[0] == _lx[_ln - 1] && _ly[0] == _ly[_ln - 1]) { _ln = _ln - 1; }
+    if (_ln == 0) { return; }
+    if (_ln == 1 && lined == 0 && closed == 0) { _ln = 0; return; }
+    if (s.ndash > 0 && _ln > 1) { _dashed(s, closed); }
+    else { _contour(s, _lx, _ly, _ln, closed); }
+    _ln = 0;
+}
+
+fn _steps(x0 as f64, y0 as f64, x1 as f64, y1 as f64, x2 as f64, y2 as f64, x3 as f64, y3 as f64, scale as f64) as i64 {
+    let is f64 as d = (fm.sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0))
+                     + fm.sqrt((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1))
+                     + fm.sqrt((x3 - x2) * (x3 - x2) + (y3 - y2) * (y3 - y2))) * scale;
+    let is i64 as n = cast(i64, fm.sqrt(d) * 2.0) + 2;
+    if (n > 128) { return 128; }
+    return n;
+}
+
+// The outline of the path at fl, n long, into _o.
+fn _stroke_out(s as *Stroke, fl as *f64, n as i64) as void {
+    _on = 0;
+    _ln = 0;
+    let is i64 as lined with mut = 0;
+    let is f64 as sx with mut = 0.0;
+    let is f64 as sy with mut = 0.0;
+    let is f64 as cx with mut = 0.0;
+    let is f64 as cy with mut = 0.0;
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        let is i64 as k = cast(i64, fl[i]);
+        if (k == 0) {
+            _end_contour(s, 0, lined);
+            lined = 0;
+            cx = s.ia * fl[i + 1] + s.ic * fl[i + 2] + s.ie;
+            cy = s.ib * fl[i + 1] + s.id * fl[i + 2] + s.if_;
+            sx = cx; sy = cy;
+            _ln = 0;
+            _l_add(cx, cy);
+        } else if (k == 1) {
+            if (_ln == 0) { _l_add(cx, cy); }
+            cx = s.ia * fl[i + 1] + s.ic * fl[i + 2] + s.ie;
+            cy = s.ib * fl[i + 1] + s.id * fl[i + 2] + s.if_;
+            _l_add(cx, cy);
+            lined = 1;
+        } else if (k == 2) {
+            if (_ln == 0) { _l_add(cx, cy); }
+            let is f64 as ax = s.ia * fl[i + 1] + s.ic * fl[i + 2] + s.ie;
+            let is f64 as ay = s.ib * fl[i + 1] + s.id * fl[i + 2] + s.if_;
+            let is f64 as ex = s.ia * fl[i + 3] + s.ic * fl[i + 4] + s.ie;
+            let is f64 as ey = s.ib * fl[i + 3] + s.id * fl[i + 4] + s.if_;
+            let is i64 as st = _steps(cx, cy, ax, ay, ex, ey, ex, ey, s.scale);
+            let is i64 as j with mut = 1;
+            while (j <= st) {
+                let is f64 as t = cast(f64, j) / cast(f64, st);
+                let is f64 as u = 1.0 - t;
+                _l_add(u * u * cx + 2.0 * u * t * ax + t * t * ex, u * u * cy + 2.0 * u * t * ay + t * t * ey);
+                j = j + 1;
+            }
+            cx = ex; cy = ey;
+            lined = 1;
+        } else if (k == 3) {
+            if (_ln == 0) { _l_add(cx, cy); }
+            let is f64 as ax = s.ia * fl[i + 1] + s.ic * fl[i + 2] + s.ie;
+            let is f64 as ay = s.ib * fl[i + 1] + s.id * fl[i + 2] + s.if_;
+            let is f64 as bx = s.ia * fl[i + 3] + s.ic * fl[i + 4] + s.ie;
+            let is f64 as by = s.ib * fl[i + 3] + s.id * fl[i + 4] + s.if_;
+            let is f64 as ex = s.ia * fl[i + 5] + s.ic * fl[i + 6] + s.ie;
+            let is f64 as ey = s.ib * fl[i + 5] + s.id * fl[i + 6] + s.if_;
+            let is i64 as st = _steps(cx, cy, ax, ay, bx, by, ex, ey, s.scale);
+            let is i64 as j with mut = 1;
+            while (j <= st) {
+                let is f64 as t = cast(f64, j) / cast(f64, st);
+                let is f64 as u = 1.0 - t;
+                _l_add(u * u * u * cx + 3.0 * u * u * t * ax + 3.0 * u * t * t * bx + t * t * t * ex,
+                       u * u * u * cy + 3.0 * u * u * t * ay + 3.0 * u * t * t * by + t * t * t * ey);
+                j = j + 1;
+            }
+            cx = ex; cy = ey;
+            lined = 1;
+        } else {
+            if (_ln > 0) {
+                _end_contour(s, 1, 1);
+                lined = 0;
+            }
+            cx = sx; cy = sy;
+        }
+        i = i + _seg_len(k);
+    }
+    _end_contour(s, 0, lined);
+}
+
+// A stroke's numbers from h at at: where what follows begins, or -1 if it can't show.
+fn _stroke_args(s as *Stroke, h as *f64, at as i64) as i64 {
+    s.width = h[at];
+    s.cap = cast(i64, h[at + 1]);
+    s.join = cast(i64, h[at + 2]);
+    s.miter = h[at + 3];
+    s.a = h[at + 4]; s.b = h[at + 5]; s.c = h[at + 6]; s.d = h[at + 7]; s.e = h[at + 8]; s.f = h[at + 9];
+    s.ndash = cast(i64, h[at + 10]);
+    s.dashes = &h[at + 11];
+    s.offset = h[at + 11 + s.ndash];
+    let is f64 as det = s.a * s.d - s.b * s.c;
+    s.ia = s.d / det;
+    s.ib = (0.0 - s.b) / det;
+    s.ic = (0.0 - s.c) / det;
+    s.id = s.a / det;
+    s.ie = (s.c * s.f - s.d * s.e) / det;
+    s.if_ = (s.b * s.e - s.a * s.f) / det;
+    s.scale = fm.sqrt(fm.abs_f64(det));
+    let is i64 as next = at + 12 + s.ndash;
+    if (det == 0.0 || det != det || s.width <= 0.0) { return 0 - next; }
+    return next;
+}
+
+// --- Is a point in it ---
+
+let is f64 as _px_ with mut = 0.0;
+let is f64 as _py_ with mut = 0.0;
+let is i64 as _wn with mut = 0;
+let is i64 as _on_edge with mut = 0;
+
+fn _w_line(x0 as f64, y0 as f64, x1 as f64, y1 as f64) as void {
+    let is f64 as px = _px_;
+    let is f64 as py = _py_;
+    let is f64 as cr = (x1 - x0) * (py - y0) - (y1 - y0) * (px - x0);
+    if (cr == 0.0 && px >= _min(x0, x1) && px <= _max(x0, x1) && py >= _min(y0, y1) && py <= _max(y0, y1)) {
+        _on_edge = 1;
+    }
+    if (y0 <= py) {
+        if (y1 > py && cr > 0.0) { _wn = _wn + 1; }
+    } else {
+        if (y1 <= py && cr < 0.0) { _wn = _wn - 1; }
+    }
+}
+
+fn _inside(fl as *f64, n as i64, x as f64, y as f64, rule as i64) as i64 {
+    _px_ = x;
+    _py_ = y;
+    _wn = 0;
+    _on_edge = 0;
+    let is f64 as sx with mut = 0.0;
+    let is f64 as sy with mut = 0.0;
+    let is f64 as cx with mut = 0.0;
+    let is f64 as cy with mut = 0.0;
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        let is i64 as k = cast(i64, fl[i]);
+        if (k == 0) {
+            _w_line(cx, cy, sx, sy);
+            cx = fl[i + 1]; cy = fl[i + 2];
+            sx = cx; sy = cy;
+        } else if (k == 1) {
+            _w_line(cx, cy, fl[i + 1], fl[i + 2]);
+            cx = fl[i + 1]; cy = fl[i + 2];
+        } else if (k == 2 || k == 3) {
+            let is f64 as ax = fl[i + 1];
+            let is f64 as ay = fl[i + 2];
+            let is f64 as bx with mut = ax;
+            let is f64 as by with mut = ay;
+            let is f64 as ex with mut = 0.0;
+            let is f64 as ey with mut = 0.0;
+            if (k == 2) { ex = fl[i + 3]; ey = fl[i + 4]; }
+            else { bx = fl[i + 3]; by = fl[i + 4]; ex = fl[i + 5]; ey = fl[i + 6]; }
+            let is f64 as lx with mut = cx;
+            let is f64 as ly with mut = cy;
+            let is i64 as st = 48;
+            let is i64 as j with mut = 1;
+            while (j <= st) {
+                let is f64 as t = cast(f64, j) / cast(f64, st);
+                let is f64 as u = 1.0 - t;
+                let is f64 as qx with mut = 0.0;
+                let is f64 as qy with mut = 0.0;
+                if (k == 2) {
+                    qx = u * u * cx + 2.0 * u * t * ax + t * t * ex;
+                    qy = u * u * cy + 2.0 * u * t * ay + t * t * ey;
+                } else {
+                    qx = u * u * u * cx + 3.0 * u * u * t * ax + 3.0 * u * t * t * bx + t * t * t * ex;
+                    qy = u * u * u * cy + 3.0 * u * u * t * ay + 3.0 * u * t * t * by + t * t * t * ey;
+                }
+                _w_line(lx, ly, qx, qy);
+                lx = qx; ly = qy;
+                j = j + 1;
+            }
+            cx = ex; cy = ey;
+        } else {
+            _w_line(cx, cy, sx, sy);
+            cx = sx; cy = sy;
+        }
+        i = i + _seg_len(k);
+    }
+    _w_line(cx, cy, sx, sy);
+    if (_on_edge == 1) { return 1; }
+    if (rule == 1) { return _wn & 1; }
+    return cast(i64, _wn != 0);
+}
+
+// --- Text ---
+
+struct TextQ {
+    text as *u8;
+    len as i64;
+    family as *u8;
+    size as f64;
+    weight as i64;
+    italic as i64;
+    width as f64;
+    ascent as f64;
+    descent as f64;
+}
+
+let is *u8 as _text_fn with mut = cast(*u8, 0);
+let is *u8 as _text_user with mut = cast(*u8, 0);
+fn set_text_backend(f as *u8, user as *u8) as void { _text_fn = f; _text_user = user; }
+
+let is [1024]u8 as _family with mut;
+
+// str is the family, a line break, the text.
+fn _lay(q as *TextQ, s as *u8, n as i64, h as *f64, at as i64) as i64 {
+    let is i64 as i with mut = 0;
+    while (i < n && s[i] != 10) {
+        if (i < 1023) { _family[i] = s[i]; }
+        i = i + 1;
+    }
+    let is i64 as fl with mut = i;
+    if (fl > 1023) { fl = 1023; }
+    _family[fl] = cast(u8, 0);
+    q.family = &_family[0];
+    if (i < n) { i = i + 1; }
+    q.text = &s[i];
+    q.len = n - i;
+    q.size = h[at];
+    q.weight = cast(i64, h[at + 1]);
+    q.italic = cast(i64, h[at + 2]);
+    q.width = 0.0;
+    q.ascent = q.size * 0.9;
+    q.descent = q.size * 0.25;
+    _tn = 0;
+    if (cast(i64, _text_fn) != 0) { call(_text_fn, _text_user, q); }
+    return at + 3;
+}
+
+fn _text(c as *Canvas, h as *f64, n as i64, s as *u8, sn as i64) as void {
+    let is Paint as p;
+    let is i64 as at with mut = _paint(&p, h, HEAD);
+    let is i64 as stroked = cast(i64, h[at]);
+    let is Stroke as st;
+    let is i64 as after with mut = _stroke_args(&st, h, at + 1);
+    let is i64 as dead with mut = 0;
+    if (after < 0) { after = 0 - after; dead = 1; }
+    let is f64 as x with mut = h[after];
+    let is f64 as y with mut = h[after + 1];
+    let is f64 as maxw = h[after + 2];     // below zero: none
+    let is i64 as align = cast(i64, h[after + 3]);
+    let is i64 as bl = cast(i64, h[after + 4]);
+    let is TextQ as q;
+    _lay(&q, s, sn, h, after + 5);
+    if (dead == 1 || _tn == 0) { return; }
+    let is f64 as kx with mut = 1.0;
+    if (maxw >= 0.0 && q.width > maxw) {
+        if (maxw == 0.0) { return; }
+        kx = maxw / q.width;
+    }
+    let is f64 as w = q.width * kx;
+    if (align == 1) { x = x - w / 2.0; }
+    if (align == 2) { x = x - w; }
+    if (bl == 1) { y = y + q.ascent; }
+    else if (bl == 2) { y = y + q.ascent * 0.8; }
+    else if (bl == 3) { y = y + (q.ascent - q.descent) / 2.0; }
+    else if (bl == 4 || bl == 5) { y = y - q.descent; }
+    _on = 0;
+    if (_o_room(_tn) == 0) { return; }
+    let is i64 as i with mut = 0;
+    while (i < _tn) {
+        let is i64 as k = cast(i64, _t[i]);
+        let is i64 as l = _seg_len(k);
+        _o[i] = _t[i];
+        let is i64 as j with mut = i + 1;
+        while (j + 1 < i + l) {
+            let is f64 as ux = x + _t[j] * kx;
+            let is f64 as uy = y + _t[j + 1];
+            _o[j] = st.a * ux + st.c * uy + st.e;
+            _o[j + 1] = st.b * ux + st.d * uy + st.f;
+            j = j + 2;
+        }
+        i = i + l;
+    }
+    _on = _tn;
+    if (stroked == 1) {
+        // Into a list of its own, for it reads this one.
+        let is i64 as count = _on;
+        if (_t_room(0) == 0) { return; }
+        let is i64 as k with mut = 0;
+        while (k < count && k < _tcap) { _t[k] = _o[k]; k = k + 1; }
+        if (st.width <= 0.0) { return; }
+        _stroke_out(&st, _t, count);
+        _draw(c, h, &p, _o, _on, raster.NONZERO);
+        return;
+    }
+    _draw(c, h, &p, _o, _on, raster.NONZERO);
+}
+
+// width, left, right, up, down, font up, font down.
+fn _measure(q0 as *i64, h as *f64, s as *u8, sn as i64) as void {
+    let is TextQ as q;
+    _lay(&q, s, sn, h, 0);
+    let is f64 as x0 with mut = 0.0;
+    let is f64 as x1 with mut = 0.0;
+    let is f64 as y0 with mut = 0.0;
+    let is f64 as y1 with mut = 0.0;
+    let is i64 as seen with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < _tn) {
+        let is i64 as l = _seg_len(cast(i64, _t[i]));
+        let is i64 as j with mut = i + 1;
+        while (j + 1 < i + l) {
+            let is f64 as x = _t[j];
+            let is f64 as y = _t[j + 1];
+            if (seen == 0 || x < x0) { x0 = x; }
+            if (seen == 0 || x > x1) { x1 = x; }
+            if (seen == 0 || y < y0) { y0 = y; }
+            if (seen == 0 || y > y1) { y1 = y; }
+            seen = 1;
+            j = j + 2;
+        }
+        i = i + l;
+    }
+    let is *f64 as o = cast(*f64, &q0[10]);
+    o[0] = q.width;
+    o[1] = 0.0 - x0;
+    o[2] = x1;
+    o[3] = 0.0 - y0;
+    o[4] = y1;
+    o[5] = q.ascent;
+    o[6] = q.descent;
+    q0[7] = 7;
+}
+
+// --- Bytes in and out ---
+
+fn _get(c as *Canvas, x0 as i64, y0 as i64, w as i64, h as i64, out as *u8, n as i64) as void {
+    if (w * h * 4 > n) { return; }
+    let is i64 as y with mut = 0;
+    while (y < h) {
+        let is i64 as sy = y0 + y;
+        if (sy >= 0 && sy < c.h) {
+            let is i64 as x with mut = 0;
+            while (x < w) {
+                let is i64 as sx = x0 + x;
+                if (sx >= 0 && sx < c.w) {
+                    let is *u8 as s = &c.px[(sy * c.w + sx) * 4];
+                    let is *u8 as d = &out[(y * w + x) * 4];
+                    let is i64 as a = cast(i64, s[3]);
+                    if (a == 255 || c.opaque != 0) { d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = cast(u8, 255); }
+                    else if (a > 0) {
+                        d[0] = cast(u8, (cast(i64, s[0]) * 255 + a / 2) / a);
+                        d[1] = cast(u8, (cast(i64, s[1]) * 255 + a / 2) / a);
+                        d[2] = cast(u8, (cast(i64, s[2]) * 255 + a / 2) / a);
+                        d[3] = s[3];
+                    }
+                }
+                x = x + 1;
+            }
+        }
+        y = y + 1;
+    }
+}
+
+// The part (rx ry rw rh) of a picture sw wide, onto the canvas with its corner at dx dy.
+fn _put_data(c as *Canvas, data as *u8, n as i64, sw as i64, sh as i64, dx as i64, dy as i64, rx as i64, ry as i64, rw as i64, rh as i64) as void {
+    if (sw * sh * 4 > n) { return; }
+    let is i64 as y with mut = ry;
+    while (y < ry + rh) {
+        let is i64 as ty = dy + y;
+        if (y >= 0 && y < sh && ty >= 0 && ty < c.h) {
+            let is i64 as x with mut = rx;
+            while (x < rx + rw) {
+                let is i64 as tx = dx + x;
+                if (x >= 0 && x < sw && tx >= 0 && tx < c.w) {
+                    let is *u8 as s = &data[(y * sw + x) * 4];
+                    let is *u8 as d = &c.px[(ty * c.w + tx) * 4];
+                    let is i64 as a = cast(i64, s[3]);
+                    if (a == 255) { d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = s[3]; }
+                    else {
+                        d[0] = cast(u8, (cast(i64, s[0]) * a + 127) / 255);
+                        d[1] = cast(u8, (cast(i64, s[1]) * a + 127) / 255);
+                        d[2] = cast(u8, (cast(i64, s[2]) * a + 127) / 255);
+                        d[3] = s[3];
+                    }
+                }
+                x = x + 1;
+            }
+        }
+        y = y + 1;
+    }
+    _touched(c);
+}
+
+let is *u8 as _b64 with mut = cast(*u8, 0);
+let is i64 as _b64n with mut = 0;
+
+fn _data_url(c as *Canvas, fmt as i64, quality as f64, q as *i64) as void {
+    if (c.w == 0 || c.h == 0) { return; }
+    let is i64 as bytes = c.w * c.h * 4;
+    let is *u8 as straight = _alloc(bytes);
+    if (cast(i64, straight) == 0) { return; }
+    let is *u8 as keep = c.img.pixels;
+    c.img.pixels = straight;
+    _straighten(c);
+    c.img.pixels = keep;
+    if (fmt == 1) {
+        // Nothing see-through in a JPEG: what is, is over black.
+        let is i64 as i with mut = 0;
+        while (i < bytes) {
+            let is i64 as a = cast(i64, straight[i + 3]);
+            straight[i] = cast(u8, cast(i64, straight[i]) * a / 255);
+            straight[i + 1] = cast(u8, cast(i64, straight[i + 1]) * a / 255);
+            straight[i + 2] = cast(u8, cast(i64, straight[i + 2]) * a / 255);
+            straight[i + 3] = cast(u8, 255);
+            i = i + 4;
+        }
+    }
+    let is cimg.Image as im;
+    im.pixels = straight;
+    im.width = c.w;
+    im.height = c.h;
+    im.stride = c.w * 4;
+    im.fmt = pf.FMT_RGBA8;
+    im.owned = 0;
+    let is cb.Bytes as out = cb.bytes_new(bytes / 4 + 4096);
+    let is i64 as got with mut = 0;
+    let is *u8 as head with mut = "data:image/png;base64,";
+    if (fmt == 1) {
+        head = "data:image/jpeg;base64,";
+        got = jpeg.jpeg_encode(&im, &out);
+    } else if (fmt == 2) {
+        head = "data:image/webp;base64,";
+        got = webp.webp_encode(&im, &out);
+    } else {
+        got = png.png_encode(&im, &out);
+    }
+    _free(straight, bytes);
+    if (got < 0) { cb.bytes_free(&out); return; }
+    let is i64 as hl with mut = 0;
+    while (head[hl] != 0) { hl = hl + 1; }
+    let is i64 as need = hl + (out.len + 2) / 3 * 4 + 8;
+    if (need > _b64n) {
+        _free(_b64, _b64n);
+        _b64 = _alloc(need);
+        _b64n = need;
+        if (cast(i64, _b64) == 0) { _b64n = 0; cb.bytes_free(&out); return; }
+    }
+    let is i64 as i with mut = 0;
+    while (i < hl) { _b64[i] = head[i]; i = i + 1; }
+    let is *u8 as al = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let is i64 as o2 with mut = hl;
+    i = 0;
+    while (i + 2 < out.len) {
+        let is i64 as v = (cast(i64, out.ptr[i]) << 16) | (cast(i64, out.ptr[i + 1]) << 8) | cast(i64, out.ptr[i + 2]);
+        _b64[o2] = al[(v >> 18) & 63];
+        _b64[o2 + 1] = al[(v >> 12) & 63];
+        _b64[o2 + 2] = al[(v >> 6) & 63];
+        _b64[o2 + 3] = al[v & 63];
+        o2 = o2 + 4;
+        i = i + 3;
+    }
+    if (out.len - i == 1) {
+        let is i64 as v = cast(i64, out.ptr[i]) << 16;
+        _b64[o2] = al[(v >> 18) & 63];
+        _b64[o2 + 1] = al[(v >> 12) & 63];
+        _b64[o2 + 2] = cast(u8, 61);
+        _b64[o2 + 3] = cast(u8, 61);
+        o2 = o2 + 4;
+    } else if (out.len - i == 2) {
+        let is i64 as v = (cast(i64, out.ptr[i]) << 16) | (cast(i64, out.ptr[i + 1]) << 8);
+        _b64[o2] = al[(v >> 18) & 63];
+        _b64[o2 + 1] = al[(v >> 12) & 63];
+        _b64[o2 + 2] = al[(v >> 6) & 63];
+        _b64[o2 + 3] = cast(u8, 61);
+        o2 = o2 + 4;
+    }
+    cb.bytes_free(&out);
+    q[8] = cast(i64, _b64);
+    q[9] = o2;
+}
+
+// --- What a script asks ---
+
+let is *f64 as _scr with mut = cast(*f64, 0);
+let is i64 as _scrn with mut = 0;
+fn scratch(n as i64) as *f64 {
+    if (n > _scrn) {
+        _free(cast(*u8, _scr), _scrn * 8);
+        _scrn = n * 2 + 256;
+        _scr = cast(*f64, _alloc(_scrn * 8));
+        if (cast(i64, _scr) == 0) { _scrn = 0; }
+    }
+    return _scr;
+}
+
+// q: 0 numbers, 1 how many, 2 a string, 3 its length, 4 a source node (taken care of by the
+// caller), 5 bytes, 6 how many, 7 how many numbers back, 8 a string back, 9 its length, 10.. the
+// numbers back.
+fn run(op as i64, n as *dom.Node, q as *i64, owner as *u8) as i64 {
+    let is *f64 as h = cast(*f64, q[0]);
+    let is i64 as count = q[1];
+    if (op == 9) { _measure(q, h, cast(*u8, q[2]), q[3]); return 1; }
+    let is *Canvas as c = _sync(n, owner);
+    if (cast(i64, c) == 0) { return 0; }
+    if (op == 0) {
+        if (count > 0 && h[0] != 0.0 && c.opaque == 0) {
+            c.opaque = 1;
+            _opaque_fill(c);
+        }
+        return 1;
+    }
+    if (op == 1) {
+        // Set, even to what it was: as new.
+        _size(c, c.w, c.h);
+        return 1;
+    }
+    if (op == 2) { _save(c); return 1; }
+    if (op == 3) { _restore(c); return 1; }
+    if (op == 4) {
+        let is Paint as p;
+        let is i64 as at = _paint(&p, h, HEAD);
+        _draw(c, h, &p, &h[at + 1], count - at - 1, cast(i32, cast(i64, h[at])));
+        return 1;
+    }
+    if (op == 5) {
+        let is Paint as p;
+        let is i64 as at = _paint(&p, h, HEAD);
+        let is Stroke as st;
+        let is i64 as next = _stroke_args(&st, h, at);
+        if (next < 0) { return 0; }
+        _stroke_out(&st, &h[next], count - next);
+        _draw(c, h, &p, _o, _on, raster.NONZERO);
+        return 1;
+    }
+    if (op == 6) {
+        _clip(c, &h[1], count - 1, cast(i32, cast(i64, h[0])));
+        return 1;
+    }
+    if (op == 8) { _text(c, h, count, cast(*u8, q[2]), q[3]); return 1; }
+    if (op == 10) {
+        return _inside(&h[3], count - 3, h[0], h[1], cast(i64, h[2]));
+    }
+    if (op == 11) {
+        let is Stroke as st;
+        let is i64 as next = _stroke_args(&st, h, 2);
+        if (next < 0) { return 0; }
+        _stroke_out(&st, &h[next], count - next);
+        // Each piece of the outline is wound one way: inside any is inside it.
+        return _inside(_o, _on, h[0], h[1], 0);
+    }
+    if (op == 12) {
+        _get(c, cast(i64, h[0]), cast(i64, h[1]), cast(i64, h[2]), cast(i64, h[3]), cast(*u8, q[5]), q[6]);
+        return 1;
+    }
+    if (op == 13) {
+        _put_data(c, cast(*u8, q[5]), q[6], cast(i64, h[0]), cast(i64, h[1]), cast(i64, h[2]), cast(i64, h[3]),
+                  cast(i64, h[4]), cast(i64, h[5]), cast(i64, h[6]), cast(i64, h[7]));
+        return 1;
+    }
+    if (op == 14) { _data_url(c, cast(i64, h[0]), h[1], q); return 1; }
+    return 0;
+}

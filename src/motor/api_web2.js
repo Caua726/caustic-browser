@@ -128,3 +128,23 @@ V(sub,"digest",function(alg,data){try{var n=String(typeof alg==="string"?alg:alg
 Object.defineProperty(crypto,"subtle",{value:sub,enumerable:true,configurable:true});
 }
 }catch(e){if(typeof __reportUncaught==="function")__reportUncaught(e)}})(globalThis);
+// Trusted Types: what libraries ask for before they write HTML. Nothing here enforces a policy, as
+// nothing asks for it to be enforced unless a page's headers do.
+(function(){try{
+var G=globalThis,make=function(n){var f=function(){throw new TypeError("Illegal constructor")};Object.defineProperty(f,"name",{value:n});Object.defineProperty(f.prototype,"toString",{value:function(){return this.__v},writable:true,configurable:true});Object.defineProperty(f.prototype,"toJSON",{value:function(){return this.__v},writable:true,configurable:true});Object.defineProperty(f.prototype,Symbol.toStringTag,{value:n,configurable:true});Object.defineProperty(G,n,{value:f,writable:true,configurable:true});return f};
+var TH=make("TrustedHTML"),TS=make("TrustedScript"),TU=make("TrustedScriptURL");
+var wrap=function(F,v){var o=Object.create(F.prototype);Object.defineProperty(o,"__v",{value:String(v)});return o};
+var P=function TrustedTypePolicy(){throw new TypeError("Illegal constructor")},Fy=function TrustedTypePolicyFactory(){throw new TypeError("Illegal constructor")};
+var maker=function(k,F){return function(s){var r=this.__r[k];if(typeof r!=="function")throw new TypeError("Failed to execute '"+k+"' on 'TrustedTypePolicy': Policy "+this.name+"'s TrustedTypePolicyOptions did not specify a '"+k+"' member.");var a=[String(s)];for(var i=1;i<arguments.length;i++)a.push(arguments[i]);var v=r.apply(undefined,a);return wrap(F,v===undefined||v===null?"":v)}};
+["createHTML",TH,"createScript",TS,"createScriptURL",TU].forEach(function(x,i,l){if(i%2===0)Object.defineProperty(P.prototype,x,{value:maker(x,l[i+1]),writable:true,enumerable:true,configurable:true})});
+Object.defineProperty(Fy.prototype,Symbol.toStringTag,{value:"TrustedTypePolicyFactory",configurable:true});Object.defineProperty(P.prototype,Symbol.toStringTag,{value:"TrustedTypePolicy",configurable:true});
+var fp=Fy.prototype,def=function(k,f){Object.defineProperty(fp,k,{value:f,writable:true,enumerable:true,configurable:true})};
+def("createPolicy",function(n,r){var p=Object.create(P.prototype);Object.defineProperty(p,"name",{value:String(n),enumerable:true});Object.defineProperty(p,"__r",{value:r||{}});if(String(n)==="default")Object.defineProperty(this,"defaultPolicy",{value:p,configurable:true});return p});
+def("isHTML",function(v){return v instanceof TH});def("isScript",function(v){return v instanceof TS});def("isScriptURL",function(v){return v instanceof TU});
+def("getAttributeType",function(){return null});def("getPropertyType",function(){return null});
+Object.defineProperty(fp,"emptyHTML",{get:function(){return wrap(TH,"")},enumerable:true,configurable:true});
+Object.defineProperty(fp,"emptyScript",{get:function(){return wrap(TS,"")},enumerable:true,configurable:true});
+Object.defineProperty(fp,"defaultPolicy",{value:null,writable:true,enumerable:true,configurable:true});
+Object.defineProperty(G,"TrustedTypePolicy",{value:P,writable:true,configurable:true});Object.defineProperty(G,"TrustedTypePolicyFactory",{value:Fy,writable:true,configurable:true});
+Object.defineProperty(G,"trustedTypes",{value:Object.create(fp),writable:true,enumerable:true,configurable:true});
+}catch(e){if(typeof __reportUncaught==="function")__reportUncaught(e)}})();

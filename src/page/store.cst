@@ -1,6 +1,8 @@
 // page/store.cst — what scripts keep from one visit to the next, for each origin: localStorage,
 // IndexedDB and the Cache API come here as named pieces of text. Everything is held in memory once
-// read and written through to a file of its own, under the profile.
+// read and written through to a file of its own, under the profile. A piece that only grows, as
+// what has changed in a database since it was last written whole, is added to where it lies, and
+// read back only when it is asked for.
 
 use "std/env.cst" as env;
 use "std/mem.cst" as mem;
@@ -12,6 +14,7 @@ struct Item {
     len as i64;
     room as i64;
     version as i64;
+    stale as i64;       // what is in memory is no longer all there is: read it again
     next as *Item;
 }
 let is *Item as _items with mut = cast(*Item, 0);
@@ -154,15 +157,49 @@ fn _find(origin as *u8, on as i64, name as *u8, nn as i64) as *Item {
 // The piece, or null when there is none.
 fn get(origin as *u8, on as i64, name as *u8, nn as i64, out_n as *i64) as *u8 {
     let is *Item as it = _find(origin, on, name, nn);
-    if (it == null || it.len < 0) { return cast(*u8, 0); }
+    if (it == null) { return cast(*u8, 0); }
+    if (it.stale == 1) {
+        it.stale = 0;
+        it.len = -1;
+        _load(origin, on, name, nn, it);
+    }
+    if (it.len < 0) { return cast(*u8, 0); }
     *out_n = it.len;
     if (it.data == null) { return ""; }
     return it.data;
 }
 // A null value takes it away.
+// More on the end of a piece, which stays on disk until someone asks for it.
+fn add(origin as *u8, on as i64, name as *u8, nn as i64, v as *u8, vn as i64) as void {
+    let is *Item as it = _find(origin, on, name, nn);
+    if (it == null) { return; }
+    let is [4096]u8 as path;
+    let is i64 as a with mut = _dir_of(cast(*u8, &path), origin, on);
+    if (a == 0) { return; }
+    _make_dirs(cast(*u8, &path), a);
+    a = _cat(cast(*u8, &path), a, "/");
+    _esc(cast(*u8, &path), a, name, nn);
+    let is i64 as fd = syscall(2, &path, 1089, 384);
+    if (fd < 0) { return; }
+    let is i64 as off with mut = 0;
+    while (off < vn) {
+        let is i64 as w = syscall(1, fd, cast(i64, v) + off, vn - off);
+        if (w <= 0) { break; }
+        off = off + w;
+    }
+    syscall(3, fd);
+    if (it.data != null) { syscall(11, it.data, it.room); }
+    it.data = cast(*u8, 0);
+    it.room = 0;
+    it.len = 0;
+    it.stale = 1;
+    it.version = _next_version;
+    _next_version = _next_version + 1;
+}
 fn put(origin as *u8, on as i64, name as *u8, nn as i64, v as *u8, vn as i64) as void {
     let is *Item as it = _find(origin, on, name, nn);
     if (it == null) { return; }
+    it.stale = 0;
     if (v == null) { it.len = -1; }
     else {
         _put_room(it, vn);

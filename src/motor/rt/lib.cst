@@ -116,6 +116,22 @@ fn arr_this(t as i64) as *Arr {
 fn n_push(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     if (arr_real(t) == 0) {
         let is i64 as argc = rt_argc;
+        // Something with a length no array could hold: its new properties go straight on it.
+        if (t != UNDEF && t != NULLV) {
+            let is f64 as lf with mut = to_num_f(rt_geti(t, S_length));
+            if (lf > 67108864.0) {
+                if (lf > 9007199254740991.0) { lf = 9007199254740991.0; }
+                lf = math.floor(lf);
+                if (lf + cast(f64, argc) > 9007199254740991.0) { return rt_error("TypeError", "Pushing elements on an array-like of that length is disallowed"); }
+                rt_argc = argc;
+                let is i64 as more = rt_rest(0, argc, a, b, c, d);
+                let is i64 as k with mut = 0;
+                while (k < argc) { rt_seti(t, box_num(lf + cast(f64, k)), cast(*Arr, more).data[k]); k = k + 1; }
+                let is i64 as nl = box_num(lf + cast(f64, argc));
+                rt_seti(t, S_length, nl);
+                return nl;
+            }
+        }
         let is i64 as tmp = arr_like(t);
         let is i64 as was = cast(*Arr, tmp).len;
         rt_argc = argc;
@@ -729,7 +745,16 @@ fn n_create(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 
     return o;
 }
 fn n_args_proto(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { return P_ARGS; }
+fn proto_step(o as i64) as i64 {
+    if (kind_of(o) == K_PROXY) { return n_get_proto(cast(*i64, 0), UNDEF, o, UNDEF, UNDEF, UNDEF); }
+    return cast(*Obj, o).proto;
+}
 fn n_get_proto(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    if (is_ptr(a) == 1 && kind_of(a) == K_PROXY) {
+        let is i64 as f = px_trap(a, "getPrototypeOf");
+        if (f != 0) { return rt_fcall(f, cast(*Obj, a).env[1], 1, cast(*Obj, a).env[0], UNDEF, UNDEF, UNDEF); }
+        return n_get_proto(e, t, cast(*Obj, a).env[0], b, c, d);
+    }
     if (is_ptr(a) == 1) {
         if (kind_of(a) == K_STR) { return P_STRING; }
         if (kind_of(a) == K_SYM) { return P_SYMBOL; }
@@ -741,9 +766,25 @@ fn n_get_proto(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i
     if (a == TRUEV || a == FALSEV) { return P_BOOLEAN; }
     return rt_error("TypeError", "Cannot convert undefined or null to object");
 }
-fn n_set_proto(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { rt_set_proto(a, b); return a; }
+fn n_set_proto(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    if (is_ptr(a) == 1 && kind_of(a) == K_PROXY) {
+        let is i64 as f = px_trap(a, "setPrototypeOf");
+        if (f != 0) {
+            if (rt_truthy(rt_fcall(f, cast(*Obj, a).env[1], 2, cast(*Obj, a).env[0], b, UNDEF, UNDEF)) == 0) { return rt_error("TypeError", "'setPrototypeOf' on proxy: trap returned falsish"); }
+            return a;
+        }
+        rt_set_proto(cast(*Obj, a).env[0], b);
+        return a;
+    }
+    rt_set_proto(a, b); return a; }
 fn define_one(o as i64, kv as i64, desc as i64) as void {
     if (is_obj(o) == 0) { rt_error("TypeError", "defineProperty on a non-object"); return; }
+    if (kind_of(o) == K_PROXY) {
+        let is i64 as f = px_trap(o, "defineProperty");
+        if (f == 0) { define_one(cast(*Obj, o).env[0], kv, desc); return; }
+        if (rt_truthy(rt_fcall(f, cast(*Obj, o).env[1], 3, cast(*Obj, o).env[0], key_of(kv), desc, UNDEF)) == 0) { rt_error("TypeError", "'defineProperty' on proxy: trap returned falsish"); }
+        return;
+    }
     let is i64 as key = key_of(kv);
     let is *Obj as ob = cast(*Obj, o);
     let is i64 as g = get_slow(desc, S_get, NOIC());
@@ -780,6 +821,24 @@ fn define_props(o as i64, descs as i64) as void {
 fn n_define_property(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { define_one(a, b, c); return a; }
 fn n_define_properties(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { define_props(a, b); return a; }
 fn n_get_own_desc(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    if (is_ptr(a) == 1 && kind_of(a) == K_PROXY) {
+        let is i64 as f = px_trap(a, "getOwnPropertyDescriptor");
+        if (f == 0) { return n_get_own_desc(e, t, cast(*Obj, a).env[0], b, c, d); }
+        let is i64 as ds = rt_fcall(f, cast(*Obj, a).env[1], 2, cast(*Obj, a).env[0], key_of(b), UNDEF, UNDEF);
+        if (is_obj(ds) == 0) { return UNDEF; }
+        // In the order, and with everything, a descriptor has.
+        let is i64 as o = obj_new();
+        if (rt_in(S_get, ds) == TRUEV || rt_in(S_set, ds) == TRUEV) {
+            rt_seti(o, S_get, rt_geti(ds, S_get));
+            rt_seti(o, S_set, rt_geti(ds, S_set));
+        } else {
+            rt_seti(o, S_value, rt_geti(ds, S_value));
+            rt_seti(o, S_writable, box_b(cast(i32, rt_truthy(rt_geti(ds, S_writable)) == 1)));
+        }
+        rt_seti(o, S_enumerable, box_b(cast(i32, rt_truthy(rt_geti(ds, S_enumerable)) == 1)));
+        rt_seti(o, S_configurable, box_b(cast(i32, rt_truthy(rt_geti(ds, S_configurable)) == 1)));
+        return o;
+    }
     let is i64 as key = key_of(b);
     if (own_has(a, key) == 0) { return UNDEF; }
     let is i64 as r = obj_new();
@@ -845,8 +904,8 @@ fn n_prop_is_enum(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) a
 }
 fn n_is_proto_of(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     if (is_obj(a) == 0) { return FALSEV; }
-    let is i64 as w with mut = cast(*Obj, a).proto;
-    while (is_ptr(w) == 1) { if (w == t) { return TRUEV; } w = cast(*Obj, w).proto; }
+    let is i64 as w with mut = proto_step(a);
+    while (is_ptr(w) == 1) { if (w == t) { return TRUEV; } w = proto_step(w); }
     return FALSEV;
 }
 // Date and Error say what they are with no tag on them to see.
@@ -1111,8 +1170,30 @@ fn proxy_del(p as i64, key as i64) as i64 {
 }
 fn proxy_keys(p as i64, only_enum as i64, syms as i64) as i64 {
     let is i64 as f = px_trap(p, "ownKeys");
-    if (f == 0 || syms == 1) { return own_keys(cast(*Obj, p).env[0], only_enum, syms); }
-    return rt_fcall(f, cast(*Obj, p).env[1], 1, cast(*Obj, p).env[0], UNDEF, UNDEF, UNDEF);
+    let is i64 as ask = px_trap(p, "getOwnPropertyDescriptor");
+    if (f == 0 && (ask == 0 || only_enum == 0)) { return own_keys(cast(*Obj, p).env[0], only_enum, syms); }
+    // What ownKeys lists, of the kind asked for and, for those that only want the enumerable ones,
+    // what the descriptor of each says.
+    let is i64 as list with mut = 0;
+    if (f != 0) { list = rt_fcall(f, cast(*Obj, p).env[1], 1, cast(*Obj, p).env[0], UNDEF, UNDEF, UNDEF); }
+    else { list = own_keys(cast(*Obj, p).env[0], 0, syms); }
+    if (is_ptr(list) == 0 || kind_of(list) != K_ARR) { return rt_error("TypeError", "CreateListFromArrayLike called on non-object"); }
+    let is i64 as r = arr_new(8);
+    let is i64 as i with mut = 0;
+    while (i < cast(*Arr, list).len) {
+        let is i64 as k = cast(*Arr, list).data[i];
+        let is i64 as issym = cast(i64, is_ptr(k) == 1 && kind_of(k) == K_SYM);
+        if (issym == syms) {
+            let is i64 as keep with mut = 1;
+            if (only_enum == 1) {
+                let is i64 as ds = n_get_own_desc(cast(*i64, 0), UNDEF, p, k, UNDEF, UNDEF);
+                keep = cast(i64, is_obj(ds) == 1 && rt_truthy(rt_geti(ds, lit("enumerable"))) == 1);
+            }
+            if (keep == 1) { arr_push(r, k); }
+        }
+        i = i + 1;
+    }
+    return r;
 }
 fn proxy_call(p as i64, this_v as i64, a0 as i64, a1 as i64, a2 as i64, a3 as i64) as i64 {
     let is i64 as args = rt_rest(0, rt_argc, a0, a1, a2, a3);

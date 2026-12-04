@@ -14,6 +14,9 @@ use "caustic-media/gpu/texture.cst" as texture;
 use "caustic-media/render/draw2d.cst" as draw2d;
 use "caustic-media/render/shapes2d.cst" as shapes;
 use "caustic-media/text/layout/model.cst" as model;
+use "caustic-media/text/outline/outline.cst" as coutline;
+use "caustic-media/text/outline/path.cst" as cpath;
+use "../paint/canvas2d.cst" as canvas2d;
 use "caustic-media/ui/tree.cst" as tree;
 use "caustic-media/ui/widget.cst" as widget;
 use "caustic-media/ui/geom.cst" as geom;
@@ -124,6 +127,7 @@ let is txt.Run as _mrun with mut;
 
 fn _init(t as *tree.Tree) as void {
     measure.set_backend(fn_ptr(_measure_text), cast(*u8, t));
+    canvas2d.set_text_backend(fn_ptr(_canvas_text), cast(*u8, t));
     webfont.attach(txt.of(t));
     if (_ready == 1) { return; }
     _kind = widget.kind("page_view", sizeof(Data));
@@ -679,6 +683,55 @@ fn _measure_text(user as *u8, q as *measure.Query) as void {
     q.width = _mrun.width;
     q.height = _mrun.height;
     q.ascent = txt.baseline(&_mrun);
+}
+
+// A canvas's text: where it goes, and its glyphs' outlines with the pen at 0 and the baseline at 0.
+let is cpath.Path as _cv_path with mut;
+let is i64 as _cv_path_ok with mut = 0;
+fn _canvas_text(user as *u8, q as *canvas2d.TextQ) as void {
+    let is *tree.Tree as t = cast(*tree.Tree, user);
+    let is *txt.Service as svc = txt.of(t);
+    if (cast(i64, svc) == 0) { return; }
+    let is txt.Style as st with mut = txt.style_of(tree.theme(t).fonts.body);
+    st.family = q.family;
+    st.size = q.size;
+    st.weight = q.weight;
+    st.italic = cast(i32, q.italic);
+    let is model.Params as pp = model.params();
+    if (txt.lay_plain(svc, &_mrun, q.text, q.len, &st, &pp) == 0) { return; }
+    let is f64 as base = txt.baseline(&_mrun);
+    q.width = _mrun.width;
+    q.ascent = base;
+    q.descent = _mrun.height - base;
+    if (_cv_path_ok == 0) {
+        _cv_path = cpath.open(65536);
+        _cv_path_ok = 1;
+    }
+    let is i64 as n = txt.glyph_count(&_mrun);
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        let is *txt.Glyph as g = txt.glyph(&_mrun, i);
+        let is *txt.Face as fc = txt.face(&_mrun, g.face);
+        let is *txt.Open as o = txt._open(svc, fc);
+        if (cast(i64, o) != 0 && o.face.upem > 0) {
+            cpath.clear(&_cv_path);
+            if (coutline.glyph(&o.r, g.id, &_cv_path) == 1) {
+                let is f64 as k = fc.px / cast(f64, o.face.upem);
+                let is f64 as ox = g.x;
+                let is f64 as oy = g.y - base;
+                let is cpath.Cursor as cur = cpath.cursor();
+                let is cpath.Seg as s;
+                while (cpath.next(&_cv_path, &cur, &s) != 0) {
+                    if (s.kind == cpath.MOVE) { canvas2d.text_move(ox + s.x1 * k, oy - s.y1 * k); }
+                    else if (s.kind == cpath.LINE) { canvas2d.text_line(ox + s.x1 * k, oy - s.y1 * k); }
+                    else if (s.kind == cpath.QUAD) { canvas2d.text_quad(ox + s.x1 * k, oy - s.y1 * k, ox + s.x2 * k, oy - s.y2 * k); }
+                    else if (s.kind == cpath.CUBIC) { canvas2d.text_cubic(ox + s.x1 * k, oy - s.y1 * k, ox + s.x2 * k, oy - s.y2 * k, ox + s.x3 * k, oy - s.y3 * k); }
+                    else { canvas2d.text_close(); }
+                }
+            }
+        }
+        i = i + 1;
+    }
 }
 
 // --- Events ---
@@ -1475,14 +1528,28 @@ fn _image(svc as *txt.Service, p as *painter.Painter, c as *dl.Cmd, x as f64, y 
         return;
     }
     let is *dl.Image as im = c.img;
+    if (im.live != 0) {
+        if (im.width <= 0) { return; }
+        if (im.tex != 0 && (im.tex_w != im.width || im.tex_h != im.height) && cast(i64, svc) != 0 && cast(i64, svc.d) != 0) {
+            if (im.tex > 0) { texture.destroy(svc.d, im.tex); }
+            im.tex = 0;
+        }
+    }
     if (im.tex == 0 && cast(i64, svc) != 0 && cast(i64, svc.d) != 0) {
         let is texture.Desc as td = texture.desc(im.width, im.height, texture.RGBA8, texture.SAMPLED);
         im.tex = texture.create(svc.d, &td);
+        im.tex_w = im.width;
+        im.tex_h = im.height;
+        im.rev_up = im.rev;
         if (im.tex != 0) { texture.upload(svc.d, im.tex, im.pixels, im.width * im.height * 4); }
         // One that will not fit on the card is not tried again every frame.
         else { im.tex = 0 - 1; }
     }
     if (im.tex <= 0) { return; }
+    if (im.live != 0 && im.rev_up != im.rev) {
+        texture.upload(svc.d, im.tex, im.pixels, im.width * im.height * 4);
+        im.rev_up = im.rev;
+    }
     // A picture that moves: the frame it is on, if the texture has not got it yet.
     if (cast(i64, im.anim) != 0 && im.frame_up != im.frame) {
         texture.upload(svc.d, im.tex, im.pixels, im.width * im.height * 4);

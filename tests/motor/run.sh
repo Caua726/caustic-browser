@@ -147,6 +147,18 @@ m=re.search(r'<pre id="out">(.*?)</pre>',open(sys.argv[1],errors='replace').read
 print(html.unescape(m.group(1)).strip() if m else 'NO RESULT')
 P
 if diff -q $O/mod.txt tests/motor/mod/expected.txt >/dev/null; then echo "mod: same as Chromium"; else echo "mod: DIFFERS"; diff $O/mod.txt tests/motor/mod/expected.txt | head -20; fails=$((fails+1)); fi
+# A canvas's 2D context, against Chromium, a few values apart at most for how a blend rounds.
+Xvfb :88 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 & XP=$!
+build/motor/srv tests/motor/canvas 5198 & SP=$!
+sleep 0.5
+env -u WAYLAND_DISPLAY DISPLAY=:88 timeout 80 build/browser --run http://127.0.0.1:5198/ > $O/canvas.html 2>/dev/null
+kill $SP $XP 2>/dev/null
+uv run --no-project python - "$O/canvas.html" > $O/canvas.txt <<'P'
+import re,html,sys
+m=re.search(r'<pre id="out">(.*?)</pre>',open(sys.argv[1],errors='replace').read(),re.S)
+print(html.unescape(m.group(1)).strip() if m else 'NO RESULT')
+P
+if uv run --no-project python tests/motor/canvas/diff.py $O/canvas.txt tests/motor/canvas/expected.txt 4 > $O/canvas.diff; then echo "canvas: same as Chromium"; else echo "canvas: DIFFERS"; head -20 $O/canvas.diff; fails=$((fails+1)); fi
 # What pages take for granted, against Chromium.
 Xvfb :88 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 & XP=$!
 build/motor/srv tests/motor/more 5197 & SP=$!

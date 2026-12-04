@@ -39,6 +39,7 @@ use "../loader/fetcher.cst" as fetcher;
 use "../loader/webfont.cst" as webfont;
 use "../loader/url.cst" as url;
 use "../paint/display_list.cst" as dl;
+use "../paint/canvas2d.cst" as canvas2d;
 use "../paint/paint.cst" as paint;
 
 let is i64 as MAX_URL     with imut = 4096;
@@ -66,6 +67,7 @@ struct Loaded {
     n    as i64;
     ok   as i64;
     done as i64;     // the answer has come, whatever it was
+    away as i64;     // asked of, or answered from, another origin: a canvas that draws it can't be read
     img  as dl.Image;
     next as *Loaded;
 }
@@ -207,6 +209,7 @@ fn _copy_url(to as *u8, from as *u8) as void {
 // have to be gone before this, by whoever made them.
 fn unload(p as *Page) as void {
     _drop_frames(p);
+    canvas2d.page_gone(cast(*u8, p));
     if (p.started == 0) { return; }
     forms.files_forget(&p.doc);
     let is *Loaded as l with mut = p.images;
@@ -531,6 +534,9 @@ fn _fetch_image(p as *Page, u as *u8, n as i64) as void {
         r.data = cast(*u8, 0);
         r.len = 0;
         r.cap = 0;
+        r.rhead = cast(*u8, 0);
+        r.rhead_n = 0;
+        r.rhead_cap = 0;
         if (net.get_data(l.url, &r) == 0 && r.len > 0) {
             l.ok = image.decode(r.data, r.len, &l.img);
             if (l.ok == 0) { l.ok = svg_image.decode(r.data, r.len, &l.img); }
@@ -657,6 +663,17 @@ fn _sheet_told(p as *Page, x as *dom.Node, ok as i64) as void {
 }
 
 // Tells scripts about every picture whose answer has come. Their handlers may ask for more.
+// A picture a script is waiting on has come, and nothing has told it yet: one that was there at
+// once, a data: address, has no answer from the network to set it off.
+fn _img_ready(p as *Page) as i64 {
+    if (p.img_firing == 1 || p.in_scripts == 1 || p.js_dispatch == 0) { return 0; }
+    let is *ImgWatch as w with mut = p.img_watch;
+    while (w != null) {
+        if (w.fired == 0 && (w.sheet != 0 || (w.l != null && w.l.done == 1))) { return 1; }
+        w = w.next;
+    }
+    return 0;
+}
 fn _img_fire(p as *Page) as void {
     if (p.img_firing == 1 || p.in_scripts == 1 || p.js_dispatch == 0) { return; }
     p.img_firing = 1;
@@ -690,6 +707,16 @@ fn _js_img(user as *u8, node as *dom.Node, op as i64) as i64 {
     if (op == 0) {
         if (w != null) { w.fired = 0; }
         return 0;
+    }
+    // Whether a canvas that draws it is still its page's to read: nothing known, no.
+    if (op == 21) {
+        if (w == null || w.l == null || w.l.done == 0) { return 1; }
+        return w.l.away;
+    }
+    // The picture itself, for a canvas to draw.
+    if (op == 20) {
+        if (w == null || w.l == null || w.l.done == 0 || w.l.ok == 0) { return 0; }
+        return cast(i64, &w.l.img);
     }
     if (op >= 4) {
         // img.width and height: what the attribute says, or the picture's own size.
@@ -1831,6 +1858,7 @@ fn js_wait(p as *Page) as i64 {
     let is i64 as w with mut = jshost.next_timer(p.js_next);
     if (_msg_ready(p) == 1) { return 0; }
     if (_win_ready(p) == 1) { return 0; }
+    if (_img_ready(p) == 1) { return 0; }
     if (p.js_dispatch != 0 && p.js_vw > 0.0 && (p.vw != p.js_vw || p.vh != p.js_vh)) { return 0; }
     if (p.js_dispatch != 0 && p.win_fired == 0 && p.loaded == 1 && (w < 0 || w > 40)) { w = 40; }
     let is *Frame as fr with mut = p.frames;
@@ -1859,7 +1887,9 @@ fn js_step(p as *Page) as i64 {
     jshost.tick(&p.doc, p.js_tick);
     _deliver_messages(p);
     _js_sheets(p);
-    if (jshost.dirty != 0) { _load_images(p); _img_fire(p); r = 1; }
+    if (jshost.dirty != 0) { _load_images(p); }
+    _img_fire(p);
+    if (jshost.dirty != 0) { r = 1; }
     let is *Frame as fr with mut = p.frames;
     while (fr != null) {
         let is *Frame as next = fr.next;
@@ -1905,10 +1935,22 @@ fn settled(p as *Page) as i64 {
     return 1;
 }
 
+// 1 when both are of one origin, and there is one.
+fn _one_origin(a as *u8, b as *u8) as i64 {
+    let is i64 as n = _origin_len(a);
+    if (n == 0 || n != _origin_len(b)) { return 0; }
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        if (a[i] != b[i]) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
 fn _image_arrived(p as *Page, j as *fetcher.Job) as void {
     p.images_out = p.images_out - 1;
     _net_note("net: image ", cast(*u8, &j.url), j.r.status);
     let is *Loaded as l = cast(*Loaded, j.data);
+    l.away = cast(i64, _one_origin(cast(*u8, &p.url), l.url) == 0 || _one_origin(cast(*u8, &p.url), cast(*u8, &j.r.final)) == 0);
     if (j.ok == 1 && j.r.status >= 200 && j.r.status < 300 && j.r.len > 0) {
         l.ok = image.decode(j.r.data, j.r.len, &l.img);
         if (l.ok == 0) { l.ok = svg_image.decode(j.r.data, j.r.len, &l.img); }
@@ -2868,7 +2910,7 @@ fn _js_frame(user as *u8, op as i64, a as i64) as i64 {
         ws.abort(cast(*u8, p), q[0]);
         return 1;
     }
-    if (op == 20 || op == 21 || op == 22) {
+    if (op == 20 || op == 21 || op == 22 || op == 23) {
         let is *i64 as q = cast(*i64, a);
         let is [MAX_URL]u8 as org;
         _origin_copy(cast(*u8, &p.url), cast(*u8, &org), MAX_URL);
@@ -2881,6 +2923,10 @@ fn _js_frame(user as *u8, op as i64, a as i64) as i64 {
             let is *u8 as v = store.get(cast(*u8, &org), on, cast(*u8, q[0]), q[1], &vn);
             q[2] = cast(i64, v);
             q[3] = vn;
+            return 0;
+        }
+        if (op == 23) {
+            store.add(cast(*u8, &org), on, cast(*u8, q[0]), q[1], cast(*u8, q[2]), q[3]);
             return 0;
         }
         store.put(cast(*u8, &org), on, cast(*u8, q[0]), q[1], cast(*u8, q[2]), q[3]);
