@@ -442,6 +442,8 @@ fn n_random_u32(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as 
     if (syscall(318, &r, 4, 0) != 4) { return rt_error("Error", "no random source"); }
     return box_d(cast(f64, r[0] & 4294967295));
 }
+let is i64 as ready_held with mut = 0;
+let is i64 as load_waits with mut = 0;
 fn n_run_slot(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     // __runScriptSlot(number): one of this page's big scripts, compiled by itself, now.
     let is i64 as r = call(hc(H_FRAME), 7, int_of(a));
@@ -1684,6 +1686,7 @@ fn dom_init() as void {
         def_n(g, "__curScript", fn_ptr(n_cur_script));
         def_n(g, "__runScriptSlot", fn_ptr(n_run_slot));
         def_n(g, "__curSet", fn_ptr(n_cur_set));
+        def_n(g, "__holdReady", fn_ptr(n_hold_ready));
         def_n(g, "__storeGen", fn_ptr(n_store_gen));
         def_n(g, "__storeGet", fn_ptr(n_store_get));
         def_n(g, "__storeSet", fn_ptr(n_store_set));
@@ -1715,16 +1718,32 @@ fn js_main(host as *i64) as i64 {
     if (cast(i64, host_t) != 0) {
         // The document is as parsed as it will get by the time scripts run here.
         let is i64 as dw = wrap(doc_node);
-        doc_state = lit("interactive");
-        fire_event(dw, event_new(lit("readystatechange"), dw));
-        fire_event(dw, event_new(lit("DOMContentLoaded"), dw));
-        run_micro();
+        // Modules run after the page has first been drawn, and this comes after them.
+        if (ready_held == 0) {
+            doc_state = lit("interactive");
+            fire_event(dw, event_new(lit("readystatechange"), dw));
+            fire_event(dw, event_new(lit("DOMContentLoaded"), dw));
+            run_micro();
+        }
     }
     flush();
     return 0;
 }
+fn n_hold_ready(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    if (a == TRUEV) { ready_held = 1; return UNDEF; }
+    if (ready_held == 0) { return UNDEF; }
+    ready_held = 0;
+    let is i64 as dw = wrap(doc_node);
+    doc_state = lit("interactive");
+    fire_event(dw, event_new(lit("readystatechange"), dw));
+    fire_event(dw, event_new(lit("DOMContentLoaded"), dw));
+    run_micro();
+    if (load_waits == 1) { load_waits = 0; window_load(); }
+    return UNDEF;
+}
 // Everything the document asked for has come.
 fn window_load() as void {
+    if (ready_held == 1) { load_waits = 1; return; }
     let is i64 as dw = wrap(doc_node);
     doc_state = lit("complete");
     fire_event(dw, event_new(lit("readystatechange"), dw));

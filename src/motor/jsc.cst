@@ -399,6 +399,7 @@ fn NONE() as *u8 { return cast(*u8, 0); }
 let is i64 as no_in with mut = 0;
 let is i64 as in_gen with mut = 0;
 let is i64 as in_async with mut = 0;
+let is i64 as mod_tla with mut = 0;
 
 fn skip_template() as void {
     while (pos < src_len) {
@@ -693,7 +694,14 @@ fn obj_key(p as *N) as void {
     if (tk == T_STR) { p.s = tk_s; p.flag = tk_sl; p.st = 1; next(); return; }
     if (tk == T_NUM) {
         let is f64 as d = tk_num;
-        if (cast(f64, cast(i64, d)) != d) { fail("fractional property key", NONE()); return; }
+        // Written as a number takes that number's name, which is only known by working it out.
+        if (cast(f64, cast(i64, d)) != d) {
+            let is *N as fk = nn(E_NUM);
+            fk.num = d;
+            p.b = fk;
+            next();
+            return;
+        }
         p.s = itos(cast(i64, d));
         next();
         return;
@@ -949,7 +957,8 @@ fn unary() as *N {
         u.a = unary();
         return u;
     }
-    if (in_async == 1 && is_kw("await") == 1) {
+    if ((in_async == 1 || in_async == 2) && is_kw("await") == 1) {
+        if (in_async == 2) { mod_tla = 1; }
         next();
         let is *N as w = nn(E_AWAIT);
         w.a = unary();
@@ -1568,6 +1577,18 @@ fn analyze(n as *N, sc as *Scope, f as *Func, lp as i64) as void {
             analyze(n.c, cs, f, lp);
         }
         if (is_null(n.d) == 0) { analyze(n.d, sc, f, lp); }
+        return;
+    }
+    if (k == E_ID && mod_nimp > 0 && mod_imports(n.s) == 1 && cast(i64, lookup(sc, n.s)) == 0) {
+        // A name imported is read from where it lives, each time, and called with no this.
+        let is *N as z = nn(E_NUM);
+        let is *N as m = nn(E_MEM);
+        m.a = id_node("__im");
+        m.s = n.s;
+        z.next = m;
+        n.k = E_SEQ;
+        n.list = z;
+        analyze(n, sc, f, lp);
         return;
     }
     if (k == E_ID) {
@@ -2251,10 +2272,10 @@ fn make_lazy(n as *N) as *u8 {
     return fmt("rt_fn_lazy(lz_base + %, %)", itos(id), env_expr(), "", "");
 }
 fn make_fn_any(n as *N) as *u8 {
-    if (n.outl == 1 && lazy_on == 1 && nchunks < 8000) { return make_lazy(n); }
+    if (n.outl == 1 && lazy_on == 1 && with_n == 0 && nchunks < 8000) { return make_lazy(n); }
     if (lazy_on == 1 && (cur_unit == 0 || in_outl == 1) && n.iife == 0 && n.srce > 0 && cast(i64, class_fields_var) == 0) {
         let is i64 as size = n.srce - n.srcs;
-        if (size >= LAZY_MIN_SRC && size <= LAZY_MAX_SRC) { return make_lazy(n); }
+        if (size >= LAZY_MIN_SRC && size <= LAZY_MAX_SRC && with_n == 0) { return make_lazy(n); }
     }
     let is *u8 as name = compile_func(n);
     return fmt("fn_new(fn_ptr(%), %)", name, env_expr(), "", "");
@@ -3297,7 +3318,327 @@ fn outline_inside(prog as *N) as void {
         st = st.next;
     }
 }
+// ── Modules ──
+// A module is rewritten to a script that hands its imports, exports and body to __modDef in the
+// prelude, and that script is what is compiled: its body is one function, whose names are its own.
+let is i64 as MOD_MAX with imut = 8192;
+let is [8192]*u8 as mod_dep with mut;
+let is i64 as mod_ndep with mut = 0;
+let is [8192]*u8 as mod_il with mut;
+let is [8192]i64 as mod_id with mut;
+let is [8192]*u8 as mod_in with mut;
+let is i64 as mod_nimp with mut = 0;
+let is [8192]*u8 as mod_xn with mut;
+let is [8192]*u8 as mod_xl with mut;
+let is i64 as mod_nx with mut = 0;
+let is [8192]*u8 as mod_rn with mut;
+let is [8192]i64 as mod_rd with mut;
+let is [8192]*u8 as mod_rf with mut;
+let is i64 as mod_nr with mut = 0;
+let is [8192]i64 as mod_star with mut;
+let is i64 as mod_nstar with mut = 0;
+let is [24576]i64 as mod_ed with mut;
+let is [8192]*u8 as mod_er with mut;
+let is i64 as mod_ned with mut = 0;
+let is *u8 as mod_mem with mut = cast(*u8, 0);
+let is i64 as mod_mem_n with mut = 0;
+let is i64 as mod_mem_at with mut = 0;
+fn mod_imports(s as *u8) as i64 {
+    let is i64 as i with mut = 0;
+    while (i < mod_nimp) { if (seq(mod_il[i], s) == 1) { return 1; } i = i + 1; }
+    return 0;
+}
+// Names last as long as what is compiled from them, past the arena the first reading used.
+fn mod_keep(s as *u8) as *u8 {
+    let is i64 as n = slen(s);
+    let is *u8 as r = cast(*u8, cast(i64, mod_mem) + mod_mem_at);
+    if (mod_mem_at + n + 1 > mod_mem_n) { fail("module too large", NONE()); return ""; }
+    let is i64 as i with mut = 0;
+    while (i < n) { r[i] = s[i]; i = i + 1; }
+    r[n] = cast(u8, 0);
+    mod_mem_at = mod_mem_at + n + 1;
+    return r;
+}
+fn mod_room(n as i64) as i64 {
+    if (n >= MOD_MAX) { fail("module too large", NONE()); return 0; }
+    return 1;
+}
+fn mod_edit(st as i64, en as i64, rep as *u8) as void {
+    if (mod_room(mod_ned) == 0) { return; }
+    mod_ed[mod_ned * 2] = st;
+    mod_ed[mod_ned * 2 + 1] = en;
+    mod_er[mod_ned] = rep;
+    mod_ned = mod_ned + 1;
+}
+fn mod_dep_of(s as *u8) as i64 {
+    let is i64 as i with mut = 0;
+    while (i < mod_ndep) { if (seq(mod_dep[i], s) == 1) { return i; } i = i + 1; }
+    if (mod_room(mod_ndep) == 0) { return 0; }
+    mod_dep[mod_ndep] = mod_keep(s);
+    mod_ndep = mod_ndep + 1;
+    return mod_ndep - 1;
+}
+fn mod_export(name as *u8, local as *u8) as void {
+    if (mod_room(mod_nx) == 0) { return; }
+    mod_xn[mod_nx] = mod_keep(name);
+    mod_xl[mod_nx] = mod_keep(local);
+    mod_nx = mod_nx + 1;
+}
+fn mod_from() as i64 {
+    if (eat_kw("from") == 0 || tk != T_STR) { fail("expected a module after from", NONE()); return 0; }
+    let is i64 as d = mod_dep_of(tk_s);
+    next();
+    if (is_kw("with") == 1 || is_kw("assert") == 1) {
+        next();
+        expect("{");
+        while (is_p("}") == 0 && tk != T_EOF) { next(); }
+        expect("}");
+    }
+    return d;
+}
+fn mod_import() as void {
+    let is i64 as st = tk_start;
+    next();
+    if (tk == T_STR) {
+        mod_dep_of(tk_s);
+        next();
+    } else {
+        let is i64 as first with mut = mod_nimp;
+        if (tk == T_ID) {
+            if (mod_room(mod_nimp) == 0) { return; }
+            mod_il[mod_nimp] = mod_keep(tk_s); mod_in[mod_nimp] = "default"; mod_nimp = mod_nimp + 1;
+            next();
+            eat(",");
+        }
+        if (eat("*") == 1) {
+            eat_kw("as");
+            if (mod_room(mod_nimp) == 0) { return; }
+            mod_il[mod_nimp] = mod_keep(tk_s); mod_in[mod_nimp] = "*"; mod_nimp = mod_nimp + 1;
+            next();
+        } else if (eat("{") == 1) {
+            while (is_p("}") == 0 && tk != T_EOF && failed == 0) {
+                let is *u8 as name = mod_keep(tk_s);
+                let is *u8 as local with mut = name;
+                next();
+                if (eat_kw("as") == 1) { local = mod_keep(tk_s); next(); }
+                if (mod_room(mod_nimp) == 0) { return; }
+                mod_il[mod_nimp] = local; mod_in[mod_nimp] = name; mod_nimp = mod_nimp + 1;
+                if (eat(",") == 0) { break; }
+            }
+            expect("}");
+        }
+        let is i64 as d = mod_from();
+        while (first < mod_nimp) { mod_id[first] = d; first = first + 1; }
+    }
+    eat(";");
+    mod_edit(st, tk_prev_end, "");
+}
+fn mod_skip_ws(p0 as i64) as i64 {
+    let is i64 as p with mut = p0;
+    while (p < src_len && (at(p) == 32 || at(p) == 10 || at(p) == 9 || at(p) == 13)) { p = p + 1; }
+    return p;
+}
+fn mod_word_is(p as i64, w as *u8) as i64 {
+    let is i64 as i with mut = 0;
+    while (cast(i64, w[i]) != 0) { if (at(p + i) != cast(i64, w[i])) { return 0; } i = i + 1; }
+    return cast(i64, is_id0(at(p + i)) == 0);
+}
+// The name a function or class declaration starts here with, or nothing.
+fn mod_decl_name() as *u8 {
+    let is i64 as p with mut = tk_start;
+    if (mod_word_is(p, "async") == 1) { p = mod_skip_ws(p + 5); }
+    if (mod_word_is(p, "function") == 1) {
+        p = mod_skip_ws(p + 8);
+        if (at(p) == 42) { p = mod_skip_ws(p + 1); }
+    } else if (mod_word_is(p, "class") == 1) {
+        p = mod_skip_ws(p + 5);
+        if (mod_word_is(p, "extends") == 1) { return cast(*u8, 0); }
+    } else { return cast(*u8, 0); }
+    if (is_id0(at(p)) == 0) { return cast(*u8, 0); }
+    let is i64 as e with mut = p;
+    while (e < src_len && (is_id0(at(e)) == 1 || (at(e) >= 48 && at(e) <= 57))) { e = e + 1; }
+    return dupn(cast(*u8, cast(i64, src) + p), e - p);
+}
+fn mod_pat(n as *N) as void {
+    if (is_null(n) == 1) { return; }
+    if (n.k == E_ID) { mod_export(n.s, n.s); return; }
+    if (n.k == E_ASSIGN || n.k == E_SPREAD || n.k == E_PROP) { mod_pat(n.a); return; }
+    if (n.k == E_ARR || n.k == E_OBJ) {
+        let is *N as x with mut = n.list;
+        while (is_null(x) == 0) { mod_pat(x); x = x.next; }
+    }
+}
+fn mod_exports() as void {
+    let is i64 as st = tk_start;
+    next();
+    if (eat_kw("default") == 1) {
+        let is *u8 as nm = mod_decl_name();
+        if (cast(i64, nm) != 0) {
+            mod_edit(st, tk_start, "");
+            mod_export("default", nm);
+            stmt();
+            return;
+        }
+        mod_edit(st, tk_start, "var __default__ = ");
+        mod_export("default", "__default__");
+        assign();
+        mod_edit(tk_prev_end, tk_prev_end, ";");
+        eat(";");
+        return;
+    }
+    if (eat("*") == 1) {
+        let is *u8 as as_name with mut = cast(*u8, 0);
+        if (eat_kw("as") == 1) { as_name = mod_keep(tk_s); next(); }
+        let is i64 as d = mod_from();
+        if (cast(i64, as_name) != 0) {
+            if (mod_room(mod_nr) == 0) { return; }
+            mod_rn[mod_nr] = as_name; mod_rd[mod_nr] = d; mod_rf[mod_nr] = "*"; mod_nr = mod_nr + 1;
+        } else {
+            if (mod_room(mod_nstar) == 0) { return; }
+            mod_star[mod_nstar] = d; mod_nstar = mod_nstar + 1;
+        }
+        eat(";");
+        mod_edit(st, tk_prev_end, "");
+        return;
+    }
+    if (eat("{") == 1) {
+        let is i64 as first_x = mod_nx;
+        while (is_p("}") == 0 && tk != T_EOF && failed == 0) {
+            let is *u8 as local = mod_keep(tk_s);
+            let is *u8 as name with mut = local;
+            next();
+            if (eat_kw("as") == 1) { name = mod_keep(tk_s); next(); }
+            mod_export(name, local);
+            if (eat(",") == 0) { break; }
+        }
+        expect("}");
+        if (is_kw("from") == 1) {
+            let is i64 as d = mod_from();
+            let is i64 as rx with mut = first_x;
+            while (rx < mod_nx && failed == 0) {
+                if (mod_room(mod_nr) == 0) { return; }
+                mod_rn[mod_nr] = mod_xn[rx]; mod_rd[mod_nr] = d; mod_rf[mod_nr] = mod_xl[rx]; mod_nr = mod_nr + 1;
+                rx = rx + 1;
+            }
+            mod_nx = first_x;
+        }
+        eat(";");
+        mod_edit(st, tk_prev_end, "");
+        return;
+    }
+    mod_edit(st, tk_start, "");
+    let is *u8 as dn = mod_decl_name();
+    if (cast(i64, dn) != 0) { mod_export(dn, dn); stmt(); return; }
+    let is *N as s = stmt();
+    if (s.k == S_VAR) {
+        let is *N as d with mut = s.list;
+        while (is_null(d) == 0) { mod_pat(d.b); d = d.next; }
+    }
+}
+fn mod_str(s as *u8) as void {
+    buf_put(cur, "\"", 1);
+    let is i64 as i with mut = 0;
+    while (cast(i64, s[i]) != 0) {
+        let is i64 as c = cast(i64, s[i]);
+        if (c == 34) { buf_put(cur, "\\\"", 2); }
+        else if (c == 92) { buf_put(cur, "\\\\", 2); }
+        else if (c == 10) { buf_put(cur, "\\n", 2); }
+        else if (c == 13) { buf_put(cur, "\\r", 2); }
+        else { buf_put(cur, cast(*u8, cast(i64, s) + i), 1); }
+        i = i + 1;
+    }
+    buf_put(cur, "\"", 1);
+}
+fn mod_marked(s as *u8) as i64 {
+    let is *u8 as m = "\"__module__\";";
+    let is i64 as i with mut = 0;
+    while (cast(i64, m[i]) != 0) { if (s[i] != m[i]) { return 0; } i = i + 1; }
+    return 1;
+}
+// The script a module is, written next to it. Lasts until the next module.
+fn module_rewrite(source as *u8, n as i64, out_n as *i64) as *u8 {
+    if (cast(i64, mod_mem) != 0) { syscall(11, mod_mem, mod_mem_n); }
+    mod_mem_n = n * 2 + 1048576;
+    mod_mem = cast(*u8, _map(mod_mem_n));
+    mod_mem_at = 0;
+    mod_ndep = 0; mod_nimp = 0; mod_nx = 0; mod_nr = 0; mod_nstar = 0; mod_ned = 0; mod_tla = 0;
+    reset();
+    src = source; src_len = n; pos = 0;
+    in_async = 2;
+    next();
+    while (tk != T_EOF && failed == 0) {
+        if (is_kw("import") == 1 && peek_p("(") == 0 && peek_p(".") == 0) { mod_import(); }
+        else if (is_kw("export") == 1) { mod_exports(); }
+        else { stmt(); }
+    }
+    in_async = 0;
+    if (failed == 1) { mod_nimp = 0; return cast(*u8, 0); }
+    let is Buf as b with mut;
+    b.p = cast(*u8, 0); b.n = 0; b.cap = 0;
+    let is *Buf as held = cur;
+    cur = &b;
+    e0("__modDef([");
+    let is i64 as i with mut = 0;
+    while (i < mod_ndep) { mod_str(mod_dep[i]); e0(","); i = i + 1; }
+    e0("],[");
+    i = 0;
+    while (i < mod_nimp) { e0("["); mod_str(mod_il[i]); e1(",%,", itos(mod_id[i])); mod_str(mod_in[i]); e0("],"); i = i + 1; }
+    e0("],[");
+    i = 0;
+    while (i < mod_nr) { e0("["); mod_str(mod_rn[i]); e1(",%,", itos(mod_rd[i])); mod_str(mod_rf[i]); e0("],"); i = i + 1; }
+    e0("],[");
+    i = 0;
+    while (i < mod_nstar) { e1("%,", itos(mod_star[i])); i = i + 1; }
+    e0("],[");
+    i = 0;
+    while (i < mod_nx) { mod_str(mod_xn[i]); e0(","); i = i + 1; }
+    e0("],");
+    if (mod_tla == 1) { e0("async "); }
+    e0("function(__ex,__im,__import,__import_meta){\"use strict\";");
+    i = 0;
+    while (i < mod_nx) { e0("__ex("); mod_str(mod_xn[i]); e1(",function(){return %});", mod_xl[i]); i = i + 1; }
+    let is i64 as from with mut = 0;
+    i = 0;
+    while (i < mod_ned) {
+        let is i64 as st = mod_ed[i * 2];
+        buf_put(cur, cast(*u8, cast(i64, source) + from), st - from);
+        buf_put(cur, mod_er[i], slen(mod_er[i]));
+        from = mod_ed[i * 2 + 1];
+        i = i + 1;
+    }
+    buf_put(cur, cast(*u8, cast(i64, source) + from), n - from);
+    e0("\n});\n");
+    cur = held;
+    let is *u8 as r = cast(*u8, cast(i64, mod_mem) + mod_mem_at);
+    if (mod_mem_at + b.n + 1 > mod_mem_n) {
+        // Outside the room kept for names, one of its own.
+        let is *u8 as big = cast(*u8, _map(b.n + 1));
+        i = 0;
+        while (i < b.n) { big[i] = b.p[i]; i = i + 1; }
+        big[b.n] = cast(u8, 0);
+        *out_n = b.n;
+        return big;
+    }
+    i = 0;
+    while (i < b.n) { r[i] = b.p[i]; i = i + 1; }
+    r[b.n] = cast(u8, 0);
+    mod_mem_at = mod_mem_at + b.n + 1;
+    *out_n = b.n;
+    return r;
+}
 fn translate(source as *u8, n as i64, out_n as *i64) as *u8 {
+    let is i64 as ml = 13;
+    if (n > ml && mod_marked(source) == 1) {
+        let is i64 as tn with mut = 0;
+        let is *u8 as t = module_rewrite(cast(*u8, cast(i64, source) + ml), n - ml, &tn);
+        if (cast(i64, t) == 0) { return cast(*u8, 0); }
+        let is *u8 as r = translate_plain(t, tn, out_n);
+        mod_nimp = 0;
+        return r;
+    }
+    return translate_plain(source, n, out_n);
+}
+fn translate_plain(source as *u8, n as i64, out_n as *i64) as *u8 {
     reset();
     src = source; src_len = n; pos = 0;
     next();

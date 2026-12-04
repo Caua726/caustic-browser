@@ -1076,14 +1076,17 @@ fn _sheet_arrived(p as *Page, j as *fetcher.Job) as void {
 // write to the document is then seen by the first layout and asks for its own images.
 fn _ask_scripts(p as *Page) as void {
     let is *dom.Node as root = p.doc.node;
+    let is i64 as any_module with mut = 0;
     let is *dom.Node as x with mut = _next_element(root, root);
     while (x != null) {
         if (x.ns == dom.NS_HTML && x.tag == tg.SCRIPT) {
             let is *dom.Attr as ty = dom.find_attr(x, "type", 4);
             let is i64 as wanted with mut = 0;
             if (ty == null || ty.value_len == 0) { wanted = 1; }
-            else if (decl.eq(ty.value, ty.value_len, "module") == 1) { wanted = 2; }
+            else if (decl.eq(ty.value, ty.value_len, "module") == 1) { any_module = 1; }
             else if (decl.eq(ty.value, ty.value_len, "text/javascript") == 1) { wanted = 1; }
+            // For what cannot run modules, which this can.
+            if (wanted == 1 && dom.find_attr(x, "nomodule", 8) != null) { wanted = 0; }
             if (wanted != 0) {
                 let is *ScriptSlot as sl = cast(*ScriptSlot, arena.alloc(&p.docs_a, sizeof(ScriptSlot)));
                 sl.node = x;
@@ -1108,6 +1111,17 @@ fn _ask_scripts(p as *Page) as void {
             }
         }
         x = _next_element(root, x);
+    }
+    // After every other script. They fetch what they need themselves.
+    if (any_module == 1) {
+        let is *ScriptSlot as ml = cast(*ScriptSlot, arena.alloc(&p.docs_a, sizeof(ScriptSlot)));
+        ml.node = cast(*dom.Node, 0);
+        ml.text = "__runModules();\n";
+        ml.n = 16;
+        ml.module = 0;
+        ml.next = cast(*ScriptSlot, 0);
+        if (p.scripts_last == null) { p.scripts_first = ml; } else { p.scripts_last.next = ml; }
+        p.scripts_last = ml;
     }
 }
 
@@ -1516,8 +1530,16 @@ fn _js_mark_sheets(p as *Page) as void {
 // run now if the text is here. Scripts it runs in turn can add more.
 fn _js_script_found(p as *Page, x as *dom.Node) as void {
     let is *dom.Attr as ty = dom.find_attr(x, "type", 4);
+    if (ty != null && decl.eq(ty.value, ty.value_len, "module") == 1) {
+        x.flags = x.flags | FLAG_SHEET_SEEN;
+        let is i64 as was_m = jshost.dirty;
+        jshost.script(&p.doc, p.js_script, "__modEl(document.currentScript);", 32, x, 2);
+        if (was_m != 0) { jshost.dirty = 1; }
+        return;
+    }
     if (ty != null && ty.value_len != 0 && decl.eq(ty.value, ty.value_len, "text/javascript") == 0
         && decl.eq(ty.value, ty.value_len, "application/javascript") == 0) { return; }
+    if (dom.find_attr(x, "nomodule", 8) != null) { return; }
     let is *dom.Attr as src = dom.find_attr(x, "src", 3);
     if (src != null) {
         x.flags = x.flags | FLAG_SHEET_SEEN;
