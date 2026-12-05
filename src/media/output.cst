@@ -6,9 +6,11 @@
 
 use "caustic-media/audio/audio.cst" as audio;
 use "std/env.cst" as env;
+use "pulse.cst" as pulse;
 
 struct Out {
-    kind as i64;      // 0 nothing yet, 1 the card, 2 the time alone
+    kind as i64;      // 0 nothing yet, 1 the card, 2 the time alone, 3 a sound server
+    srv  as pulse.Pulse;
     dev  as audio.device.Device;
     hz   as i64;
     next as i64;      // the time alone: when what was written ends
@@ -26,10 +28,18 @@ fn ensure(o as *Out, hz as i64) as void {
     o.kind = 2;
     o.next = 0;
     if (env.getenv("CAUSTIC_NO_AUDIO") != null) { return; }
+    if (pulse.open(&o.srv, hz) == 1) { o.kind = 3; return; }
     o.dev = audio.open_simple(cast(i32, hz), cast(i32, 2));
     if (audio.is_open(&o.dev) == 1) { o.kind = 1; }
 }
 fn write(o as *Out, stereo as *u8, frames as i64) as void {
+    if (o.kind == 3) {
+        if (pulse.write(&o.srv, stereo, frames * 4) == 1) { return; }
+        // The server went away. The time goes on without it.
+        pulse.close(&o.srv);
+        o.kind = 2;
+        o.next = 0;
+    }
     if (o.kind == 1) {
         let is i64 as done with mut = 0;
         while (done < frames) {
@@ -58,11 +68,21 @@ fn write(o as *Out, stereo as *u8, frames as i64) as void {
 // How long what was written takes to be heard.
 fn latency_ns(o as *Out) as i64 {
     if (o.kind == 1) { return o.dev.buffer_size * 1000000000 / o.hz; }
+    if (o.kind == 3) { return pulse.latency_ns(&o.srv, o.hz); }
     return 0;
 }
-fn flush(o as *Out) as void { if (o.kind == 2) { o.next = 0; } }
-fn idle(o as *Out) as void { if (o.kind == 2) { o.next = 0; } }
+// What was written and not yet heard is of no interest now: the place changed.
+fn flush(o as *Out) as void {
+    if (o.kind == 2) { o.next = 0; }
+    if (o.kind == 3) { pulse.flush(&o.srv); }
+}
+// Nothing to play for now, as when paused.
+fn idle(o as *Out) as void {
+    if (o.kind == 2) { o.next = 0; }
+    if (o.kind == 3) { pulse.cork(&o.srv, 1); }
+}
 fn close(o as *Out) as void {
     if (o.kind == 1) { audio.close(&o.dev); }
+    if (o.kind == 3) { pulse.close(&o.srv); }
     o.kind = 0;
 }

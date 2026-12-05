@@ -1,0 +1,310 @@
+// media/pulse.cst — samples to a sound server, in PulseAudio's own protocol over its socket.
+//
+// PipeWire speaks it too, so this is what plays on a desktop whichever of them it runs, and it
+// takes nothing from either. Samples go inline; there is no shared memory here. The protocol is
+// a header of five numbers, then for a command a list of typed values, and the server says how
+// much it wants to be sent. It has been stable for years, and this asks for version 13, which
+// has everything used here and spares the later fields.
+
+use "std/env.cst" as env;
+
+let is i64 as CMD_ERROR with imut = 0;
+let is i64 as CMD_REPLY with imut = 2;
+let is i64 as CMD_CREATE_PLAYBACK with imut = 3;
+let is i64 as CMD_AUTH with imut = 8;
+let is i64 as CMD_SET_CLIENT_NAME with imut = 9;
+let is i64 as CMD_CORK with imut = 41;
+let is i64 as CMD_FLUSH with imut = 42;
+let is i64 as CMD_REQUEST with imut = 61;
+let is i64 as PROTOCOL with imut = 13;
+let is i64 as NONE with imut = 4294967295;
+
+struct Pulse {
+    fd      as i64;
+    channel as i64;
+    want    as i64;   // what the server has asked for and not had
+    latency as i64;   // bytes it holds on to
+    seq     as i64;
+    corked  as i64;
+    out     as [1024]u8;
+    n       as i64;
+}
+
+fn _be32(p as *u8, v as i64) as void {
+    p[0] = cast(u8, (v >> 24) & 255);
+    p[1] = cast(u8, (v >> 16) & 255);
+    p[2] = cast(u8, (v >> 8) & 255);
+    p[3] = cast(u8, v & 255);
+}
+fn _rd32(p as *u8) as i64 {
+    return (cast(i64, p[0]) << 24) | (cast(i64, p[1]) << 16) | (cast(i64, p[2]) << 8) | cast(i64, p[3]);
+}
+fn _b(c as *Pulse, v as i64) as void { c.out[c.n] = cast(u8, v); c.n = c.n + 1; }
+fn _u32(c as *Pulse, v as i64) as void {
+    _b(c, 76);
+    _be32(cast(*u8, cast(i64, &c.out) + c.n), v);
+    c.n = c.n + 4;
+}
+fn _bool(c as *Pulse, v as i64) as void { if (v == 1) { _b(c, 49); } else { _b(c, 48); } }
+fn _str(c as *Pulse, s as *u8) as void {
+    _b(c, 116);
+    let is i64 as i with mut = 0;
+    while (s[i] != 0) { _b(c, cast(i64, s[i])); i = i + 1; }
+    _b(c, 0);
+}
+fn _null(c as *Pulse) as void { _b(c, 78); }
+fn _bytes(c as *Pulse, s as *u8, n as i64) as void {
+    _b(c, 120);
+    _be32(cast(*u8, cast(i64, &c.out) + c.n), n);
+    c.n = c.n + 4;
+    let is i64 as i with mut = 0;
+    while (i < n) { _b(c, cast(i64, s[i])); i = i + 1; }
+}
+// A list of properties, of one: a name, its length with the end, its bytes with the end.
+fn _props(c as *Pulse, key as *u8, val as *u8) as void {
+    _b(c, 80);
+    _str(c, key);
+    let is i64 as n with mut = 0;
+    while (val[n] != 0) { n = n + 1; }
+    _u32(c, n + 1);
+    _bytes(c, val, n + 1);
+    _null(c);
+}
+fn _begin(c as *Pulse, cmd as i64) as i64 {
+    c.n = 0;
+    c.seq = c.seq + 1;
+    _u32(c, cmd);
+    _u32(c, c.seq);
+    return c.seq;
+}
+fn _all(fd as i64, p as *u8, n as i64) as i64 {
+    let is i64 as done with mut = 0;
+    while (done < n) {
+        let is i64 as w = syscall(1, fd, cast(i64, p) + done, n - done);
+        if (w == -4) { continue; }
+        if (w <= 0) { return 0; }
+        done = done + w;
+    }
+    return 1;
+}
+fn _read_all(fd as i64, p as *u8, n as i64) as i64 {
+    let is i64 as done with mut = 0;
+    while (done < n) {
+        let is i64 as r = syscall(0, fd, cast(i64, p) + done, n - done);
+        if (r == -4) { continue; }
+        if (r <= 0) { return 0; }
+        done = done + r;
+    }
+    return 1;
+}
+fn _head(fd as i64, len as i64, channel as i64) as i64 {
+    let is [20]u8 as h with mut;
+    _be32(cast(*u8, &h), len);
+    _be32(cast(*u8, cast(i64, &h) + 4), channel);
+    _be32(cast(*u8, cast(i64, &h) + 8), 0);
+    _be32(cast(*u8, cast(i64, &h) + 12), 0);
+    _be32(cast(*u8, cast(i64, &h) + 16), 0);
+    return _all(fd, cast(*u8, &h), 20);
+}
+fn _send(c as *Pulse) as i64 {
+    if (_head(c.fd, c.n, NONE) == 0) { return 0; }
+    return _all(c.fd, cast(*u8, &c.out), c.n);
+}
+// What the server said, one thing. Its reply to a command is left in `reply`; what it says of its
+// own accord is dealt with here. 0 when the connection is gone.
+let is i64 as REPLY_ROOM with imut = 2048;
+fn _take(c as *Pulse, reply as *u8, got as *i64) as i64 {
+    let is [20]u8 as h with mut;
+    if (_read_all(c.fd, cast(*u8, &h), 20) == 0) { return 0; }
+    let is i64 as len = _rd32(cast(*u8, &h));
+    let is i64 as chan = _rd32(cast(*u8, cast(i64, &h) + 4));
+    if (len < 0 || len > 67108864) { return 0; }
+    let is [2048]u8 as tmp with mut;
+    let is i64 as keep with mut = len;
+    if (keep > REPLY_ROOM) { keep = REPLY_ROOM; }
+    if (_read_all(c.fd, cast(*u8, &tmp), keep) == 0) { return 0; }
+    let is i64 as left with mut = len - keep;
+    while (left > 0) {
+        let is [4096]u8 as junk with mut;
+        let is i64 as k with mut = left;
+        if (k > 4096) { k = 4096; }
+        if (_read_all(c.fd, cast(*u8, &junk), k) == 0) { return 0; }
+        left = left - k;
+    }
+    if (chan != NONE || keep < 10) { return 1; }
+    let is i64 as cmd = _rd32(cast(*u8, cast(i64, &tmp) + 1));
+    if (cmd == CMD_REQUEST && keep >= 20) {
+        c.want = c.want + _rd32(cast(*u8, cast(i64, &tmp) + 16));
+        return 1;
+    }
+    if ((cmd == CMD_REPLY || cmd == CMD_ERROR) && cast(i64, reply) != 0) {
+        let is i64 as i with mut = 0;
+        while (i < keep) { reply[i] = tmp[i]; i = i + 1; }
+        *got = keep;
+        return 2 + cmd;
+    }
+    return 1;
+}
+// The reply to what was just sent. 1 when it is one, 0 when it refused or is gone.
+fn _reply(c as *Pulse, seq as i64, reply as *u8, got as *i64) as i64 {
+    while (1 == 1) {
+        let is i64 as r = _take(c, reply, got);
+        if (r == 0) { return 0; }
+        if (r >= 2) {
+            if (_rd32(cast(*u8, cast(i64, reply) + 6)) == seq) { return cast(i64, r == 2 + CMD_REPLY); }
+        }
+    }
+    return 0;
+}
+fn _cat(to as *u8, room as i64, a as *u8, b as *u8) as i64 {
+    let is i64 as n with mut = 0;
+    let is i64 as i with mut = 0;
+    while (a[i] != 0 && n + 1 < room) { to[n] = a[i]; n = n + 1; i = i + 1; }
+    i = 0;
+    while (b[i] != 0 && n + 1 < room) { to[n] = b[i]; n = n + 1; i = i + 1; }
+    to[n] = cast(u8, 0);
+    return n;
+}
+fn _connect(path as *u8) as i64 {
+    let is i64 as fd = syscall(41, 1, 524289, 0);
+    if (fd < 0) { return 0 - 1; }
+    let is [110]u8 as sa with mut;
+    let is i64 as i with mut = 0;
+    while (i < 110) { sa[i] = cast(u8, 0); i = i + 1; }
+    sa[0] = cast(u8, 1);
+    i = 0;
+    while (path[i] != 0 && i < 107) { sa[i + 2] = path[i]; i = i + 1; }
+    if (syscall(42, fd, cast(i64, &sa), 110) < 0) { syscall(3, fd); return 0 - 1; }
+    return fd;
+}
+fn _socket_path(to as *u8, room as i64) as i64 {
+    let is *u8 as server = env.getenv("PULSE_SERVER");
+    if (server != null) {
+        // Only a local socket, written either way it can be.
+        let is *u8 as s with mut = server;
+        if (s[0] == 117 && s[1] == 110 && s[2] == 105 && s[3] == 120 && s[4] == 58) { s = cast(*u8, cast(i64, s) + 5); }
+        if (s[0] != 47) { return 0; }
+        _cat(to, room, s, "");
+        return 1;
+    }
+    let is *u8 as run = env.getenv("XDG_RUNTIME_DIR");
+    if (run == null) { return 0; }
+    _cat(to, room, run, "/pulse/native");
+    return 1;
+}
+fn _cookie(to as *u8) as void {
+    let is i64 as i with mut = 0;
+    while (i < 256) { to[i] = cast(u8, 0); i = i + 1; }
+    let is *u8 as home = env.getenv("HOME");
+    if (home == null) { return; }
+    let is [512]u8 as path with mut;
+    _cat(cast(*u8, &path), 512, home, "/.config/pulse/cookie");
+    let is i64 as fd = syscall(2, cast(i64, &path), 0, 0);
+    if (fd < 0) { return; }
+    syscall(0, fd, cast(i64, to), 256);
+    syscall(3, fd);
+}
+// A stream of two channels at this rate, or 0.
+fn open(c as *Pulse, hz as i64) as i64 {
+    c.fd = 0 - 1;
+    c.seq = 0;
+    c.want = 0;
+    c.corked = 0;
+    let is [512]u8 as path with mut;
+    if (_socket_path(cast(*u8, &path), 512) == 0) { return 0; }
+    c.fd = _connect(cast(*u8, &path));
+    if (c.fd < 0) { return 0; }
+    let is [2048]u8 as reply with mut;
+    let is i64 as got with mut = 0;
+    let is [256]u8 as cookie with mut;
+    _cookie(cast(*u8, &cookie));
+    let is i64 as seq with mut = _begin(c, CMD_AUTH);
+    _u32(c, PROTOCOL);
+    _bytes(c, cast(*u8, &cookie), 256);
+    if (_send(c) == 0 || _reply(c, seq, cast(*u8, &reply), &got) == 0) { close(c); return 0; }
+    seq = _begin(c, CMD_SET_CLIENT_NAME);
+    _props(c, "application.name", "Caustic Browser");
+    if (_send(c) == 0 || _reply(c, seq, cast(*u8, &reply), &got) == 0) { close(c); return 0; }
+    // A tenth of a second in hand, asked for a little at a time.
+    let is i64 as bytes_s = hz * 4;
+    let is i64 as tlength = bytes_s / 10;
+    seq = _begin(c, CMD_CREATE_PLAYBACK);
+    _b(c, 97); _b(c, 3); _b(c, 2);
+    _be32(cast(*u8, cast(i64, &c.out) + c.n), hz);
+    c.n = c.n + 4;
+    _b(c, 109); _b(c, 2); _b(c, 1); _b(c, 2);
+    _u32(c, NONE);
+    _null(c);
+    _u32(c, NONE);
+    _bool(c, 0);
+    _u32(c, tlength);
+    _u32(c, bytes_s / 50);
+    _u32(c, bytes_s / 50);
+    _u32(c, 0);
+    _b(c, 118); _b(c, 2);
+    _be32(cast(*u8, cast(i64, &c.out) + c.n), 65536);
+    c.n = c.n + 4;
+    _be32(cast(*u8, cast(i64, &c.out) + c.n), 65536);
+    c.n = c.n + 4;
+    let is i64 as f with mut = 0;
+    while (f < 7) { _bool(c, 0); f = f + 1; }
+    _bool(c, 0);
+    _bool(c, 1);
+    _props(c, "media.name", "Page audio");
+    if (_send(c) == 0 || _reply(c, seq, cast(*u8, &reply), &got) == 0) { close(c); return 0; }
+    // channel, stream, how much it wants now, then maxlength, tlength: each a tag and four bytes.
+    if (got < 10 + 5 * 5) { close(c); return 0; }
+    let is i64 as base = cast(i64, &reply) + 10;
+    c.channel = _rd32(cast(*u8, base + 1));
+    c.want = _rd32(cast(*u8, base + 11));
+    c.latency = _rd32(cast(*u8, base + 21));
+    if (c.latency <= 0 || c.latency > bytes_s) { c.latency = tlength; }
+    return 1;
+}
+fn _waiting(fd as i64, ms as i64) as i64 {
+    let is [1]i64 as p with mut;
+    *cast(*i32, &p) = cast(i32, fd);
+    *cast(*i16, cast(i64, &p) + 4) = cast(i16, 1);
+    *cast(*i16, cast(i64, &p) + 6) = cast(i16, 0);
+    let is i64 as r = syscall(7, cast(i64, &p), 1, ms);
+    return cast(i64, r > 0);
+}
+// Blocks until it has all been taken. 0 when the server has gone.
+fn write(c as *Pulse, data as *u8, bytes_n as i64) as i64 {
+    if (c.corked == 1) { cork(c, 0); }
+    let is i64 as done with mut = 0;
+    while (done < bytes_n) {
+        while (_waiting(c.fd, 0) == 1) { if (_take(c, cast(*u8, 0), cast(*i64, 0)) == 0) { return 0; } }
+        if (c.want <= 0) {
+            if (_take(c, cast(*u8, 0), cast(*i64, 0)) == 0) { return 0; }
+            continue;
+        }
+        let is i64 as k with mut = bytes_n - done;
+        if (k > c.want) { k = c.want; }
+        if (k > 65536) { k = 65536; }
+        if (_head(c.fd, k, c.channel) == 0) { return 0; }
+        if (_all(c.fd, cast(*u8, cast(i64, data) + done), k) == 0) { return 0; }
+        done = done + k;
+        c.want = c.want - k;
+    }
+    return 1;
+}
+// Replies to these are of no interest; _take passes over them.
+fn cork(c as *Pulse, on as i64) as void {
+    if (c.corked == on) { return; }
+    c.corked = on;
+    _begin(c, CMD_CORK);
+    _u32(c, c.channel);
+    _bool(c, on);
+    _send(c);
+}
+fn flush(c as *Pulse) as void {
+    _begin(c, CMD_FLUSH);
+    _u32(c, c.channel);
+    _send(c);
+}
+fn latency_ns(c as *Pulse, hz as i64) as i64 { return c.latency * 1000000000 / (hz * 4); }
+fn close(c as *Pulse) as void {
+    if (c.fd >= 0) { syscall(3, c.fd); }
+    c.fd = 0 - 1;
+}

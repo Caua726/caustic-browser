@@ -8,7 +8,7 @@ var AC=function(o,k,g,s){Object.defineProperty(o,k,{get:g,set:s,configurable:tru
 var tag=function(C,n){Object.defineProperty(C.prototype,Symbol.toStringTag,{value:n,configurable:true})};
 var ET=G.__miniTarget,fireAll=G.__miniFire;
 var DE=function(m,n){return new DOMException(m,n)};
-var OPEN=1,CLOSE=2,SOURCE=3,FEED=4,WANT=5,END=6,PLAY=7,SEEK=8,INFO=9,RANGES=10,VOLUME=11,RATE=12,REMOVE=13,RESET=14,OFFSET=15,SRCSEEK=16,MSEEND=17,SRCCLOSE=18,POSTER=19,EVICT=20,TOUCH=21;
+var OPEN=1,CLOSE=2,SOURCE=3,FEED=4,WANT=5,END=6,PLAY=7,SEEK=8,INFO=9,RANGES=10,VOLUME=11,RATE=12,REMOVE=13,RESET=14,OFFSET=15,SRCSEEK=16,MSEEND=17,SRCCLOSE=18,POSTER=19,EVICT=20,TOUCH=21,BAR=22;
 var P=HTMLMediaElement.prototype,VP=HTMLVideoElement.prototype;
 
 // ── What can play ──
@@ -121,6 +121,7 @@ var openPlayer=function(s){
   if(s.rate!==1)__media(RATE,s.id,Math.round(s.rate*1000));
   if(live.indexOf(s)<0)live.push(s);
   armTick();
+  bar(s);
   return true;
 };
 var failed=function(s,code,msg){
@@ -219,6 +220,12 @@ var showPoster=function(el,s){
   im.src=u;
 };
 
+var bar=function(s){
+  if(s.id<0)return;
+  var d=s.ms?s.ms._d:s.dur;
+  __media(BAR,s.id,s.el.hasAttribute("controls")?(d===d&&d!==Infinity&&d>0?d*1e9:0):-1);
+  if(s.el.hasAttribute("controls"))armTick();
+};
 // ── Looking at the player ──
 var tickArmed=false;
 // Nothing to look at for something paused with all it needs: no timers then.
@@ -254,6 +261,7 @@ var tickOne=function(s){
     if(s.ms&&!isNaN(s.ms._d))s.dur=s.ms._d;
     s.rs=1;
     fire(el,"durationchange");fire(el,"loadedmetadata");
+    bar(s);
   }
   if(s.rs>=1){
     if(fresh&&s.seeking){s.seeking=false;s.cur=t;s.ended=false;fire(el,"seeked");fire(el,"timeupdate")}
@@ -351,6 +359,7 @@ V(P,"pause",function pause(){
   if(!s.paused){
     s.paused=true;
     if(s.id>=0){__media(PLAY,s.id,0);__media(INFO,s.id,0,info);if(!s.seeking)s.cur=info[0]/1e9}
+    bar(s);
     fire(this,"timeupdate");fire(this,"pause");
     settle(s,false,DE("The play() request was interrupted by a call to pause().","AbortError"));
   }
@@ -379,7 +388,7 @@ AC(P,"volume",function(){return st(this).vol},function(v){
   var s=st(this);if(s.vol===v)return;s.vol=v;if(s.id>=0)__media(VOLUME,s.id,Math.round(v*256));fire(this,"volumechange");
 });
 AC(P,"muted",function(){return st(this).muted},function(v){
-  v=!!v;var s=st(this);if(s.muted===v)return;s.muted=v;if(s.id>=0)__media(VOLUME,s.id,v?-1:-2);fire(this,"volumechange");
+  v=!!v;var s=st(this);if(s.muted===v)return;s.muted=v;if(s.id>=0)__media(VOLUME,s.id,v?-1:-2);bar(s);fire(this,"volumechange");
 });
 AC(P,"defaultMuted",function(){return this.hasAttribute("muted")},function(v){if(v)this.setAttribute("muted","");else this.removeAttribute("muted")});
 AC(P,"playbackRate",function(){return st(this).rate},function(v){
@@ -411,8 +420,9 @@ V(P,"setAttribute",function setAttribute(n,v){
   if(k==="src")load(this);
   else if(k==="muted"&&!st(this).began){st(this).muted=true}
   else if(k==="poster"){var s=st(this);showPoster(this,s)}
+  else if(k==="controls"){bar(st(this))}
 });
-V(P,"removeAttribute",function removeAttribute(n){rmAttr.apply(this,arguments)});
+V(P,"removeAttribute",function removeAttribute(n){rmAttr.apply(this,arguments);if(String(n).toLowerCase()==="controls")bar(st(this))});
 AC(VP,"videoWidth",function(){return st(this).w});
 AC(VP,"videoHeight",function(){return st(this).h});
 AC(VP,"poster",function(){var a=this.getAttribute("poster");if(!a)return "";try{return new URL(a,document.baseURI||location.href).href}catch(e){return a}},function(v){this.setAttribute("poster",String(v))});
@@ -436,7 +446,11 @@ V(VP,"cancelVideoFrameCallback",function cancelVideoFrameCallback(){});
 var ctl=function(e){
   var el=e.target;
   if(!el||!(el instanceof HTMLMediaElement)||!el.hasAttribute("controls")||e.defaultPrevented)return;
-  var r=el.getBoundingClientRect(),y=e.clientY-r.top,x=e.clientX-r.left,s=ensure(el),inBar=y>=r.height-36;
+  var r=el.getBoundingClientRect(),s=ensure(el),W=r.width,H=r.height,ox=0,oy=0;
+  // The picture keeps its shape in the middle of the box, and the bar is the picture's.
+  if(el.localName==="video"&&s.w>0&&s.h>0){var k=Math.min(W/s.w,H/s.h);ox=(W-s.w*k)/2;oy=(H-s.h*k)/2;W=s.w*k;H=s.h*k}
+  r={width:W,height:H};
+  var y=e.clientY-el.getBoundingClientRect().top-oy,x=e.clientX-el.getBoundingClientRect().left-ox,inBar=y>=H-36&&y<=H;
   if(!inBar){if(el.localName==="video"){if(s.paused)el.play();else el.pause()}return}
   if(x<36){if(s.paused)el.play();else el.pause();return}
   if(x>r.width-36){el.muted=!el.muted;return}
