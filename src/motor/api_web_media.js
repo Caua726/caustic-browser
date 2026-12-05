@@ -50,6 +50,9 @@ var mseOk=function(t){
   // What takes longer than its own time to decode is better not offered at all.
   if(+o.params.width>1920||+o.params.height>1080)return false;
   if(o.params.eotf&&o.params.eotf!=="bt709")return false;
+  if(o.params.channels&&+o.params.channels>2)return false;
+  if(+o.params.framerate>120||+o.params.bitrate>200000000)return false;
+  if(o.params.cryptoblockformat&&o.params.cryptoblockformat!=="subsample")return false;
   return true;
 };
 G.__canPlayMedia=canPlay;
