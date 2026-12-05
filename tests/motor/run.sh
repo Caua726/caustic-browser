@@ -150,6 +150,18 @@ m=re.search(r'<pre id="out">(.*?)</pre>',open(sys.argv[1],errors='replace').read
 print(html.unescape(m.group(1)) if m else 'NO RESULT')
 P2
 if diff -q $O/media.txt tests/motor/media/expected.txt >/dev/null; then echo "media: as the spec says"; else echo "media: DIFFERS"; diff $O/media.txt tests/motor/media/expected.txt | head -10 | cut -c1-160; fails=$((fails+1)); fi
+# WebAssembly, every number instruction over its edge cases and the API around it, against Node.
+Xvfb :88 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 & XP=$!
+build/motor/srv tests/motor/wasm 5173 & SP=$!
+sleep 0.5
+env -u WAYLAND_DISPLAY DISPLAY=:88 timeout 40 build/browser --run http://127.0.0.1:5173/ > $O/wasm.html 2>/dev/null
+kill $SP $XP 2>/dev/null
+uv run --no-project python - "$O/wasm.html" > $O/wasm.txt <<'P2'
+import re,html,sys
+m=re.search(r'<pre id="out">(.*?)</pre>',open(sys.argv[1],errors='replace').read(),re.S)
+print(html.unescape(m.group(1)) if m else 'NO RESULT')
+P2
+if diff -q $O/wasm.txt tests/motor/wasm/expected.txt >/dev/null; then echo "wasm: same as Node"; else echo "wasm: DIFFERS"; diff $O/wasm.txt tests/motor/wasm/expected.txt | head -10 | cut -c1-160; fails=$((fails+1)); fi
 # Web Animations: what they compute, what they say and when, against Chromium.
 Xvfb :88 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 & XP=$!
 build/motor/srv tests/motor/waapi 5188 & SP=$!

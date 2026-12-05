@@ -7,7 +7,7 @@ __def(Error.prototype,"toString",function(){var n=this.name,m=this.message;n=n==
 __def(Error,"captureStackTrace",function(o){if(o===null||typeof o!=="object"&&typeof o!=="function")throw new TypeError("Invalid argument");__stk(o)});
 globalThis.Error=Error;
 var __errors=["TypeError","RangeError","SyntaxError","ReferenceError","EvalError","URIError"];
-for(var __i=0;__i<__errors.length;__i++){(function(n){var E=function(m,o){if(!new.target)return new E(m,o);__errInit(this,m,o)};E.prototype=Object.create(Error.prototype);__def(E.prototype,"constructor",E);__def(E.prototype,"name",n);globalThis[n]=E})(__errors[__i])}
+for(var __i=0;__i<__errors.length;__i++){(function(n){var E=function(m,o){if(!new.target)return new E(m,o);__errInit(this,m,o)};E.prototype=Object.create(Error.prototype);Object.defineProperty(E,"name",{value:n,configurable:true});Object.setPrototypeOf(E,Error);__def(E.prototype,"constructor",E);__def(E.prototype,"name",n);globalThis[n]=E})(__errors[__i])}
 var __am=function(k,f){__def(Array.prototype,k,f)};
 __am("forEach",function(f,t){for(var i=0;i<this.length;i++){var v=this[i];if(v===undefined&&!(i in this))continue;f.call(t,v,i,this)}});
 __am("map",function(f,t){var r=[],n=this.length;for(var i=0;i<n;i++){var v=this[i];if(v===undefined&&!(i in this)){r.length=i+1;continue}r[i]=f.call(t,v,i,this)}if(r.length<n)r.length=n;return r});

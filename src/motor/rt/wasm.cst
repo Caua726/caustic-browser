@@ -1,0 +1,1336 @@
+// ── WebAssembly: an interpreter, in the runtime ──
+// A function is turned, the first time it is called, into a list of words: an instruction and what
+// it needs, with its branches already worked out, so the loop in wasm_exec.cst decodes nothing.
+// What a page sees of it is api_web_wasm.js, which comes here through __wasm.
+struct WType { np as i64; nr as i64; params as *u8; results as *u8; }
+struct WMem { base as i64; size as i64; max as i64; reserved as i64; buf as i64; }
+struct WTable { e as *i64; n as i64; max as i64; cap as i64; kind as i64; }
+struct WInst {
+    mod as *WMod;
+    funcs as **WFunc;
+    tables as **WTable;
+    globals as **i64;
+    mem0 as *WMem;
+    data_gone as *u8;
+    elem_gone as *u8;
+}
+struct WFunc {
+    kind as i64;       // 0 wasm, 1 a script's
+    ty as *WType;
+    nparams as i64;
+    nres as i64;
+    nlocals as i64;
+    need as i64;       // how many slots it can take at most
+    code as *i64;
+    inst as *WInst;
+    body as i64;       // where it starts in the module's bytes
+    body_end as i64;
+    js as i64;         // the script's function
+    wrap as i64;       // what scripts call it by
+    index as i64;
+}
+struct WImport { mod_p as i64; mod_n as i64; name_p as i64; name_n as i64; kind as i64; a as i64; b as i64; c as i64; }
+struct WExport { name_p as i64; name_n as i64; kind as i64; index as i64; }
+struct WGlobalDef { ty as i64; mut_ as i64; init as i64; }
+struct WLimits { min as i64; max as i64; kind as i64; }
+struct WSeg { mode as i64; index as i64; offset as i64; start as i64; n as i64; fn_list as i64; exprs as i64; }
+struct WMod {
+    bytes as i64; len as i64;
+    types as *WType; ntypes as i64;
+    imports as *WImport; nimports as i64;
+    nifuncs as i64; nitables as i64; nimems as i64; niglobals as i64;
+    ftypes as *i64; nfuncs as i64;
+    tables as *WLimits; ntables as i64;
+    mems as *WLimits; nmems as i64;
+    globals as *WGlobalDef; nglobals as i64;
+    exports as *WExport; nexports as i64;
+    start as i64;
+    elems as *WSeg; nelems as i64;
+    datas as *WSeg; ndatas as i64;
+    bodies as i64; nbodies as i64;
+}
+let is i64 as W_FRAMES with imut = 196608;
+let is i64 as W_STACK with imut = 8388608;
+let is *i64 as w_frames with mut = cast(*i64, 0);
+let is i64 as w_fd with mut = 0;
+let is i64 as w_sp with mut = 0;
+let is i64 as w_stack_end with mut = 0;
+let is i64 as w_min64 with imut = 0 - 9223372036854775807 - 1;
+let is i64 as w_refs with mut = 10;
+fn w_map(n as i64) as i64 {
+    let is i64 as p = syscall(9, 0, n, 3, 34, -1, 0);
+    if (p < 0 && p > -4096) { return 0; }
+    return p;
+}
+fn w_ready() as void {
+    if (cast(i64, w_frames) != 0) { return; }
+    w_frames = cast(*i64, w_map(W_FRAMES * 8));
+    w_sp = w_map(W_STACK * 8);
+    w_stack_end = w_sp + W_STACK * 8 - 65536;
+}
+fn w_trap(msg as *u8) as i64 { return rt_error("__WasmRuntimeError", msg); }
+// ── Numbers the machine has no one instruction for here ──
+fn w_lsr(x as i64, n as i64) as i64 {
+    if (n == 0) { return x; }
+    return (x >> n) & ((1 << (64 - n)) - 1);
+}
+fn w_udiv(a as i64, b as i64) as i64 {
+    if (b < 0) { return cast(i64, cast(u64, a) >= cast(u64, b)); }
+    if (a >= 0) { return a / b; }
+    let is i64 as q = (w_lsr(a, 1) / b) << 1;
+    let is i64 as r = a - q * b;
+    if (cast(u64, r) >= cast(u64, b)) { return q + 1; }
+    return q;
+}
+fn w_clz(x as i64) as i64 {
+    if (x == 0) { return 64; }
+    let is i64 as n with mut = 0;
+    let is i64 as v with mut = x;
+    while (v > 0) { v = v << 1; n = n + 1; }
+    return n;
+}
+fn w_ctz64(x as i64) as i64 {
+    if (x == 0) { return 64; }
+    let is i64 as n with mut = 0;
+    let is i64 as v with mut = x;
+    while ((v & 1) == 0) { v = w_lsr(v, 1); n = n + 1; }
+    return n;
+}
+fn w_ctz32(x as i64) as i64 { if (x == 0) { return 32; } return w_ctz64(x); }
+fn w_pop(x as i64) as i64 {
+    let is i64 as n with mut = 0;
+    let is i64 as v with mut = x;
+    while (v != 0) { v = v & (v - 1); n = n + 1; }
+    return n;
+}
+fn w_rotl32(x as i64, n as i64) as i64 {
+    if (n == 0) { return x; }
+    return ((x << n) | (x >> (32 - n))) & 4294967295;
+}
+fn w_rotl64(x as i64, n as i64) as i64 {
+    if (n == 0) { return x; }
+    return (x << n) | w_lsr(x, 64 - n);
+}
+fn w_f32(p as i64) as f64 { return cast(f64, *cast(*f32, p)); }
+fn w_f32_set(p as i64, v as f64) as void {
+    *cast(*i64, p) = 0;
+    *cast(*f32, p) = cast(f32, v);
+}
+fn w_nearest(x as f64) as f64 {
+    if (x != x || x == 0.0) { return x; }
+    let is f64 as a = math.floor(x);
+    let is f64 as d = x - a;
+    let is f64 as r with mut = a;
+    if (d > 0.5) { r = a + 1.0; }
+    else if (d == 0.5) {
+        let is f64 as half = a / 2.0;
+        if (math.floor(half) != half) { r = a + 1.0; }
+    }
+    if (r == 0.0 && x < 0.0) { return x * 0.0; }
+    return r;
+}
+fn w_is_neg(x as f64) as i64 { let is f64 as v with mut = x; return cast(i64, *cast(*i64, &v) < 0); }
+fn w_min(a as f64, b as f64) as f64 {
+    if (a != a) { return a; }
+    if (b != b) { return b; }
+    if (a == 0.0 && b == 0.0) { if (w_is_neg(a) == 1) { return a; } return b; }
+    if (a < b) { return a; }
+    return b;
+}
+fn w_max(a as f64, b as f64) as f64 {
+    if (a != a) { return a; }
+    if (b != b) { return b; }
+    if (a == 0.0 && b == 0.0) { if (w_is_neg(a) == 1) { return b; } return a; }
+    if (a > b) { return a; }
+    return b;
+}
+fn w_trunc(x as f64, lo as f64, hi as f64) as i64 {
+    if (x != x) { w_trap("float unrepresentable in integer range"); }
+    if (!(x > lo && x < hi)) { w_trap("float unrepresentable in integer range"); }
+    return cast(i64, x);
+}
+fn w_trunc64s(x as f64) as i64 {
+    if (x != x || !(x >= (0.0 - 9223372036854775808.0) && x < 9223372036854775808.0)) { w_trap("float unrepresentable in integer range"); }
+    return cast(i64, x);
+}
+fn w_d_u64(x as f64) as i64 {
+    if (x < 9223372036854775808.0) { return cast(i64, x); }
+    return cast(i64, x - 9223372036854775808.0) + w_min64;
+}
+fn w_trunc64u(x as f64) as i64 {
+    if (x != x || !(x > (0.0 - 1.0) && x < 18446744073709551616.0)) { w_trap("float unrepresentable in integer range"); }
+    return w_d_u64(x);
+}
+fn w_sat(x as f64, lo as f64, hi as f64, mn as i64, mx as i64) as i64 {
+    if (x != x) { return 0; }
+    if (x <= lo) { return mn; }
+    if (x >= hi) { return mx; }
+    return cast(i64, x);
+}
+fn w_sat64s(x as f64) as i64 {
+    if (x != x) { return 0; }
+    if (x < (0.0 - 9223372036854775808.0)) { return w_min64; }
+    if (x >= 9223372036854775808.0) { return w_min64 - 1; }
+    return cast(i64, x);
+}
+fn w_sat64u(x as f64) as i64 {
+    if (x != x || x <= 0.0) { return 0; }
+    if (x >= 18446744073709551616.0) { return 0 - 1; }
+    return w_d_u64(x);
+}
+fn w_u64_f64(x as i64) as f64 {
+    if (x >= 0) { return cast(f64, x); }
+    // Halved keeping the low bit, so it rounds as it would have.
+    let is i64 as h = w_lsr(x, 1) | (x & 1);
+    return cast(f64, h) * 2.0;
+}
+// To a single, directly: by way of a double it would round twice.
+fn w_f32_from_i64(p as i64, x as i64) as void {
+    *cast(*i64, p) = 0;
+    *cast(*f32, p) = cast(f32, x);
+}
+fn w_f32_from_u64(p as i64, x as i64) as void {
+    *cast(*i64, p) = 0;
+    if (x >= 0) { *cast(*f32, p) = cast(f32, x); return; }
+    let is i64 as h = w_lsr(x, 1) | (x & 1);
+    let is f32 as v = cast(f32, h);
+    *cast(*f32, p) = v + v;
+}
+fn w_same_type(a as *WType, b as *WType) as i64 {
+    if (a == b) { return 1; }
+    if (a.np != b.np || a.nr != b.nr) { return 0; }
+    let is i64 as i with mut = 0;
+    while (i < a.np) { if (a.params[i] != b.params[i]) { return 0; } i = i + 1; }
+    i = 0;
+    while (i < a.nr) { if (a.results[i] != b.results[i]) { return 0; } i = i + 1; }
+    return 1;
+}
+// ── Reading a module ──
+let is *u8 as w_err with mut = cast(*u8, 0);
+let is i64 as w_p with mut = 0;
+let is i64 as w_end with mut = 0;
+fn w_bad(msg as *u8) as i64 { if (cast(i64, w_err) == 0) { w_err = msg; } w_p = w_end; return 0; }
+fn w_byte() as i64 {
+    if (w_p >= w_end) { return w_bad("unexpected end"); }
+    let is i64 as b = cast(i64, *cast(*u8, w_p));
+    w_p = w_p + 1;
+    return b;
+}
+fn w_u() as i64 {
+    let is i64 as r with mut = 0;
+    let is i64 as sh with mut = 0;
+    while (1 == 1) {
+        let is i64 as b = w_byte();
+        r = r | ((b & 127) << sh);
+        sh = sh + 7;
+        if ((b & 128) == 0 || cast(i64, w_err) != 0 || sh > 63) { return r; }
+    }
+    return r;
+}
+fn w_s() as i64 {
+    let is i64 as r with mut = 0;
+    let is i64 as sh with mut = 0;
+    while (1 == 1) {
+        let is i64 as b = w_byte();
+        r = r | ((b & 127) << sh);
+        sh = sh + 7;
+        if ((b & 128) == 0 || cast(i64, w_err) != 0) {
+            if (sh < 64 && (b & 64) != 0) { r = r | ((0 - 1) << sh); }
+            return r;
+        }
+    }
+    return r;
+}
+fn w_limits(l as *WLimits) as void {
+    let is i64 as flag = w_u();
+    l.min = w_u();
+    l.max = 0 - 1;
+    if ((flag & 1) != 0) { l.max = w_u(); }
+}
+// A constant expression: where it starts. It is run when something is instantiated.
+fn w_skip_const() as i64 {
+    let is i64 as at = w_p;
+    let is i64 as op with mut = w_byte();
+    while (op != 11 && cast(i64, w_err) == 0) {
+        if (op == 65 || op == 66 || op == 35 || op == 210) { w_s(); }
+        else if (op == 67) { w_p = w_p + 4; }
+        else if (op == 68) { w_p = w_p + 8; }
+        else if (op == 208) { w_byte(); }
+        else if (op != 106 && op != 107 && op != 108 && op != 124 && op != 125 && op != 126) { return w_bad("a constant expression holds something else"); }
+        op = w_byte();
+    }
+    return at;
+}
+fn w_tab(n as i64, size as i64) as i64 {
+    if (n > 16777216) { return w_bad("too many"); }
+    return w_map((n + 1) * size);
+}
+fn w_parse(p0 as i64, n as i64) as *WMod {
+    w_err = cast(*u8, 0);
+    let is *WMod as m = cast(*WMod, w_map(sizeof(WMod)));
+    m.bytes = w_map(n + 16);
+    let is i64 as i with mut = 0;
+    while (i < n) { *cast(*u8, m.bytes + i) = *cast(*u8, p0 + i); i = i + 1; }
+    m.len = n;
+    m.start = 0 - 1;
+    w_p = m.bytes;
+    w_end = m.bytes + n;
+    if (n < 8 || *cast(*i32, w_p) != cast(i32, 1836278016) || *cast(*i32, w_p + 4) != cast(i32, 1)) {
+        w_bad("expected magic word 00 61 73 6d and version 1");
+        return m;
+    }
+    w_p = w_p + 8;
+    let is i64 as all_end = w_end;
+    let is i64 as ftype_i with mut = 0;
+    while (w_p < all_end && cast(i64, w_err) == 0) {
+        w_end = all_end;
+        let is i64 as id = w_byte();
+        let is i64 as size = w_u();
+        let is i64 as sec_end = w_p + size;
+        if (sec_end > all_end) { w_bad("a section runs past the end"); break; }
+        w_end = sec_end;
+        if (id == 1) {
+            m.ntypes = w_u();
+            m.types = cast(*WType, w_tab(m.ntypes, sizeof(WType)));
+            i = 0;
+            while (i < m.ntypes && cast(i64, w_err) == 0) {
+                if (w_byte() != 96) { w_bad("only function types are known"); break; }
+                let is *WType as t = &m.types[i];
+                t.np = w_u();
+                t.params = cast(*u8, w_p);
+                w_p = w_p + t.np;
+                t.nr = w_u();
+                t.results = cast(*u8, w_p);
+                w_p = w_p + t.nr;
+                i = i + 1;
+            }
+        } else if (id == 2) {
+            m.nimports = w_u();
+            m.imports = cast(*WImport, w_tab(m.nimports, sizeof(WImport)));
+            i = 0;
+            while (i < m.nimports && cast(i64, w_err) == 0) {
+                let is *WImport as im = &m.imports[i];
+                im.mod_n = w_u(); im.mod_p = w_p; w_p = w_p + im.mod_n;
+                im.name_n = w_u(); im.name_p = w_p; w_p = w_p + im.name_n;
+                im.kind = w_byte();
+                if (im.kind == 0) { im.a = w_u(); m.nifuncs = m.nifuncs + 1; }
+                else if (im.kind == 1) { im.a = w_byte(); let is WLimits as l with mut; w_limits(&l); im.b = l.min; im.c = l.max; m.nitables = m.nitables + 1; }
+                else if (im.kind == 2) { let is WLimits as l with mut; w_limits(&l); im.b = l.min; im.c = l.max; m.nimems = m.nimems + 1; }
+                else if (im.kind == 3) { im.a = w_byte(); im.b = w_byte(); m.niglobals = m.niglobals + 1; }
+                else { w_bad("an import of an unknown kind"); }
+                i = i + 1;
+            }
+        } else if (id == 3) {
+            m.nfuncs = w_u();
+            m.ftypes = cast(*i64, w_tab(m.nfuncs, 8));
+            i = 0;
+            while (i < m.nfuncs && cast(i64, w_err) == 0) { m.ftypes[i] = w_u(); i = i + 1; }
+        } else if (id == 4) {
+            m.ntables = w_u();
+            m.tables = cast(*WLimits, w_tab(m.ntables, sizeof(WLimits)));
+            i = 0;
+            while (i < m.ntables && cast(i64, w_err) == 0) { m.tables[i].kind = w_byte(); w_limits(&m.tables[i]); i = i + 1; }
+        } else if (id == 5) {
+            m.nmems = w_u();
+            m.mems = cast(*WLimits, w_tab(m.nmems, sizeof(WLimits)));
+            i = 0;
+            while (i < m.nmems && cast(i64, w_err) == 0) { w_limits(&m.mems[i]); i = i + 1; }
+        } else if (id == 6) {
+            m.nglobals = w_u();
+            m.globals = cast(*WGlobalDef, w_tab(m.nglobals, sizeof(WGlobalDef)));
+            i = 0;
+            while (i < m.nglobals && cast(i64, w_err) == 0) {
+                m.globals[i].ty = w_byte();
+                m.globals[i].mut_ = w_byte();
+                m.globals[i].init = w_skip_const();
+                i = i + 1;
+            }
+        } else if (id == 7) {
+            m.nexports = w_u();
+            m.exports = cast(*WExport, w_tab(m.nexports, sizeof(WExport)));
+            i = 0;
+            while (i < m.nexports && cast(i64, w_err) == 0) {
+                let is *WExport as ex0 = &m.exports[i];
+                ex0.name_n = w_u(); ex0.name_p = w_p; w_p = w_p + ex0.name_n;
+                ex0.kind = w_byte();
+                ex0.index = w_u();
+                i = i + 1;
+            }
+        } else if (id == 8) {
+            m.start = w_u();
+        } else if (id == 9) {
+            m.nelems = w_u();
+            m.elems = cast(*WSeg, w_tab(m.nelems, sizeof(WSeg)));
+            i = 0;
+            while (i < m.nelems && cast(i64, w_err) == 0) {
+                let is *WSeg as e = &m.elems[i];
+                let is i64 as flag = w_u();
+                e.mode = 0;
+                if ((flag & 1) != 0) { e.mode = 1; if ((flag & 2) != 0) { e.mode = 2; } }
+                if ((flag & 1) == 0) {
+                    if ((flag & 2) != 0) { e.index = w_u(); }
+                    e.offset = w_skip_const();
+                }
+                if ((flag & 3) != 0) { w_byte(); }
+                e.exprs = cast(i64, (flag & 4) != 0);
+                e.n = w_u();
+                e.start = w_p;
+                let is i64 as k with mut = 0;
+                while (k < e.n && cast(i64, w_err) == 0) {
+                    if (e.exprs == 1) { w_skip_const(); } else { w_u(); }
+                    k = k + 1;
+                }
+                i = i + 1;
+            }
+        } else if (id == 10) {
+            m.nbodies = w_u();
+            if (m.nbodies != m.nfuncs) { w_bad("function and code section have inconsistent lengths"); break; }
+            m.bodies = w_p;
+        } else if (id == 11) {
+            m.ndatas = w_u();
+            m.datas = cast(*WSeg, w_tab(m.ndatas, sizeof(WSeg)));
+            i = 0;
+            while (i < m.ndatas && cast(i64, w_err) == 0) {
+                let is *WSeg as e = &m.datas[i];
+                let is i64 as flag = w_u();
+                e.mode = flag & 1;
+                if (flag == 2) { e.index = w_u(); }
+                if ((flag & 1) == 0) { e.offset = w_skip_const(); }
+                e.n = w_u();
+                e.start = w_p;
+                w_p = w_p + e.n;
+                i = i + 1;
+            }
+        }
+        if (cast(i64, w_err) == 0) { w_p = sec_end; }
+    }
+    w_end = all_end;
+    return m;
+}
+// ── A function, turned into words ──
+struct WCtl { kind as i64; height as i64; np as i64; nr as i64; patch as i64; target as i64; else_at as i64; }
+let is *i64 as wc with mut = cast(*i64, 0);
+let is i64 as wc_n with mut = 0;
+let is i64 as wc_cap with mut = 0;
+fn wc_put(v as i64) as void {
+    if (wc_n >= wc_cap) {
+        let is i64 as nc with mut = wc_cap * 2;
+        if (nc == 0) { nc = 65536; }
+        let is i64 as q = w_map(nc * 8);
+        let is i64 as i with mut = 0;
+        while (i < wc_n) { *cast(*i64, q + i * 8) = wc[i]; i = i + 1; }
+        if (cast(i64, wc) != 0) { syscall(11, cast(i64, wc), wc_cap * 8); }
+        wc = cast(*i64, q);
+        wc_cap = nc;
+    }
+    wc[wc_n] = v;
+    wc_n = wc_n + 1;
+}
+// Past what an instruction carries, when it is not to be compiled.
+fn w_skip_imm(op as i64) as void {
+    if (op == 2 || op == 3 || op == 4) { w_s(); return; }
+    if (op == 12 || op == 13 || op == 16 || op == 32 || op == 33 || op == 34 || op == 35 || op == 36 || op == 37 || op == 38 || op == 210) { w_u(); return; }
+    if (op == 14) { let is i64 as n = w_u(); let is i64 as i with mut = 0; while (i <= n) { w_u(); i = i + 1; } return; }
+    if (op == 17) { w_u(); w_u(); return; }
+    if (op == 28) { let is i64 as n = w_u(); w_p = w_p + n; return; }
+    if (op >= 40 && op <= 62) { w_u(); w_u(); return; }
+    if (op == 63 || op == 64 || op == 208) { w_byte(); return; }
+    if (op == 65 || op == 66) { w_s(); return; }
+    if (op == 67) { w_p = w_p + 4; return; }
+    if (op == 68) { w_p = w_p + 8; return; }
+    if (op == 252) {
+        let is i64 as s = w_u();
+        if (s <= 7) { return; }
+        if (s == 8 || s == 10 || s == 12 || s == 14) { w_u(); w_u(); return; }
+        w_u();
+        return;
+    }
+}
+fn w_block_type(mt as *WMod, np as *i64, nr as *i64) as void {
+    let is i64 as b = cast(i64, *cast(*u8, w_p));
+    if (b == 64) { w_p = w_p + 1; *np = 0; *nr = 0; return; }
+    if ((b & 192) == 64) { w_p = w_p + 1; *np = 0; *nr = 1; return; }
+    let is i64 as ti = w_s();
+    if (ti < 0 || ti >= mt.ntypes) { w_bad("a block of an unknown type"); return; }
+    *np = mt.types[ti].np;
+    *nr = mt.types[ti].nr;
+}
+// A branch to the label so many blocks out: its slots are at `slot`, a chain until the label is placed.
+fn w_label(ctl as *WCtl, depth as i64, nctl as i64, at as i64) as void {
+    let is *WCtl as t = &ctl[nctl - 1 - depth];
+    if (t.kind == 2) { *cast(*i64, cast(i64, wc) + at * 8) = t.target; return; }
+    wc[at] = t.patch;
+    t.patch = at;
+}
+fn w_arity(t as *WCtl) as i64 { if (t.kind == 2) { return t.np; } return t.nr; }
+let is i64 as WC_DEPTH with imut = 4096;
+fn w_compile_body(f as *WFunc, emit as i64) as i64 {
+    let is *WInst as inst = f.inst;
+    let is *WMod as mt = inst.mod;
+    w_p = f.body;
+    w_end = f.body_end;
+    // Its locals.
+    let is i64 as nl with mut = f.nparams;
+    let is i64 as groups = w_u();
+    let is i64 as gi with mut = 0;
+    while (gi < groups && cast(i64, w_err) == 0) {
+        let is i64 as cnt = w_u();
+        w_byte();
+        nl = nl + cnt;
+        if (nl > 50000) { return w_bad("too many locals"); }
+        gi = gi + 1;
+    }
+    f.nlocals = nl;
+    wc_n = 0;
+    let is i64 as ctl_mem = w_map(WC_DEPTH * sizeof(WCtl));
+    let is *WCtl as ctl = cast(*WCtl, ctl_mem);
+    let is i64 as nctl with mut = 1;
+    ctl[0].kind = 0; ctl[0].height = 0; ctl[0].np = 0; ctl[0].nr = f.nres; ctl[0].patch = 0 - 1; ctl[0].else_at = 0 - 1;
+    let is i64 as h with mut = 0;
+    let is i64 as maxh with mut = 0;
+    while (nctl > 0 && cast(i64, w_err) == 0) {
+        if (w_p >= w_end) { w_bad("a function has no end"); break; }
+        let is i64 as op = w_byte();
+        if (op == 11 || op == 5) {
+            let is *WCtl as t = &ctl[nctl - 1];
+            if (op == 5) {
+                // The way out of the then part, then where the else starts.
+                if (t.kind != 3) { w_bad("else without if"); break; }
+                wc_put(7);
+                wc_put(t.patch);
+                t.patch = wc_n - 1;
+                if (t.else_at >= 0) { wc[t.else_at] = wc_n; t.else_at = 0 - 1; }
+                h = t.height + t.np;
+                continue;
+            }
+            if (t.else_at >= 0) { wc[t.else_at] = wc_n; }
+            let is i64 as q with mut = t.patch;
+            while (q >= 0) { let is i64 as nx = wc[q]; wc[q] = wc_n; q = nx; }
+            h = t.height + t.nr;
+            nctl = nctl - 1;
+            continue;
+        }
+        if (op == 2 || op == 3 || op == 4) {
+            let is i64 as np with mut = 0;
+            let is i64 as nr with mut = 0;
+            w_block_type(mt, &np, &nr);
+            if (nctl >= WC_DEPTH) { w_bad("blocks nested too deep"); break; }
+            let is *WCtl as t = &ctl[nctl];
+            nctl = nctl + 1;
+            t.np = np; t.nr = nr; t.patch = 0 - 1; t.else_at = 0 - 1;
+            if (op == 4) { h = h - 1; }
+            t.height = h - np;
+            t.target = wc_n;
+            t.kind = op - 1;
+            if (op == 4) {
+                t.kind = 3;
+                wc_put(6);
+                t.else_at = wc_n;
+                wc_put(0);
+            }
+            continue;
+        }
+        let is i64 as dead with mut = 0;
+        if (op == 0) { wc_put(18); dead = 1; }
+        else if (op == 1) { }
+        else if (op == 12 || op == 13) {
+            let is i64 as d = w_u();
+            if (d >= nctl) { w_bad("a branch goes nowhere"); break; }
+            let is *WCtl as t = &ctl[nctl - 1 - d];
+            let is i64 as keep = w_arity(t);
+            if (op == 13) { h = h - 1; }
+            if (h - keep == t.height) {
+                if (op == 12) { wc_put(7); } else { wc_put(5); }
+                let is i64 as at = wc_n;
+                wc_put(0);
+                w_label(ctl, d, nctl, at);
+            } else {
+                if (op == 12) { wc_put(8); } else { wc_put(9); }
+                let is i64 as at = wc_n;
+                wc_put(0);
+                wc_put(keep);
+                wc_put(t.height);
+                w_label(ctl, d, nctl, at);
+            }
+            if (op == 12) { dead = 1; }
+        } else if (op == 14) {
+            let is i64 as n = w_u();
+            h = h - 1;
+            wc_put(10);
+            wc_put(n);
+            let is i64 as bi with mut = 0;
+            while (bi <= n && cast(i64, w_err) == 0) {
+                let is i64 as d = w_u();
+                if (d >= nctl) { w_bad("a branch goes nowhere"); break; }
+                let is *WCtl as t = &ctl[nctl - 1 - d];
+                let is i64 as at = wc_n;
+                wc_put(0);
+                wc_put(w_arity(t));
+                wc_put(t.height);
+                w_label(ctl, d, nctl, at);
+                bi = bi + 1;
+            }
+            dead = 1;
+        } else if (op == 15) { wc_put(11); dead = 1; }
+        else if (op == 16) {
+            let is i64 as i = w_u();
+            if (i >= mt.nifuncs + mt.nfuncs) { w_bad("a call to no function"); break; }
+            let is *WFunc as g = inst.funcs[i];
+            wc_put(12);
+            wc_put(cast(i64, g));
+            h = h - g.nparams + g.nres;
+        } else if (op == 17) {
+            let is i64 as ti = w_u();
+            let is i64 as tb = w_u();
+            if (ti >= mt.ntypes || tb >= mt.nitables + mt.ntables) { w_bad("an indirect call to nowhere"); break; }
+            wc_put(13);
+            wc_put(cast(i64, &mt.types[ti]));
+            wc_put(cast(i64, inst.tables[tb]));
+            h = h - 1 - mt.types[ti].np + mt.types[ti].nr;
+        } else if (op == 26) { wc_put(14); h = h - 1; }
+        else if (op == 27 || op == 28) {
+            if (op == 28) { let is i64 as vn = w_u(); w_p = w_p + vn; }
+            wc_put(15);
+            h = h - 2;
+        } else if (op == 32 || op == 33 || op == 34) {
+            let is i64 as i = w_u();
+            if (i >= nl) { w_bad("a local that is not there"); break; }
+            wc_put(op - 31);
+            wc_put(i);
+            if (op == 32) { h = h + 1; } else if (op == 33) { h = h - 1; }
+        } else if (op == 35 || op == 36) {
+            let is i64 as i = w_u();
+            if (i >= mt.niglobals + mt.nglobals) { w_bad("a global that is not there"); break; }
+            wc_put(op - 19);
+            wc_put(cast(i64, inst.globals[i]));
+            if (op == 35) { h = h + 1; } else { h = h - 1; }
+        } else if (op == 37 || op == 38) {
+            let is i64 as i = w_u();
+            wc_put(op - 14);
+            wc_put(cast(i64, inst.tables[i]));
+            if (op == 38) { h = h - 2; }
+        } else if (op >= 40 && op <= 62) {
+            let is i64 as align = w_u();
+            let is i64 as off = w_u();
+            if (mt.nimems + mt.nmems == 0) { w_bad("memory instruction with no memory"); break; }
+            wc_put(op);
+            wc_put(off);
+            if (op >= 54) { h = h - 2; }
+        } else if (op == 63) { w_byte(); wc_put(19); h = h + 1; }
+        else if (op == 64) { w_byte(); wc_put(20); }
+        else if (op == 65) { wc_put(4); wc_put(w_s() & 4294967295); h = h + 1; }
+        else if (op == 66) { wc_put(4); wc_put(w_s()); h = h + 1; }
+        else if (op == 67) { wc_put(4); wc_put(cast(i64, *cast(*u32, w_p))); w_p = w_p + 4; h = h + 1; }
+        else if (op == 68) { wc_put(4); wc_put(*cast(*i64, w_p)); w_p = w_p + 8; h = h + 1; }
+        else if (op >= 69 && op <= 196) {
+            wc_put(op);
+            if ((op >= 70 && op <= 79) || (op >= 81 && op <= 102) || (op >= 106 && op <= 120) || (op >= 124 && op <= 138) || (op >= 146 && op <= 152) || (op >= 160 && op <= 166)) { h = h - 1; }
+        } else if (op == 208) { w_byte(); wc_put(4); wc_put(0); h = h + 1; }
+        else if (op == 209) { wc_put(27); }
+        else if (op == 210) {
+            let is i64 as i = w_u();
+            wc_put(4);
+            wc_put(cast(i64, inst.funcs[i]));
+            h = h + 1;
+        } else if (op == 252) {
+            let is i64 as s = w_u();
+            if (s <= 7) { wc_put(512 + s); }
+            else if (s == 8 || s == 12) {
+                let is i64 as a = w_u();
+                let is i64 as b = w_u();
+                wc_put(21); wc_put(s); wc_put(a); wc_put(b);
+                h = h - 3;
+            } else if (s == 9 || s == 13) { let is i64 as a = w_u(); wc_put(22); wc_put(s); wc_put(a); }
+            else if (s == 10 || s == 14) {
+                let is i64 as a = w_u();
+                let is i64 as b = w_u();
+                wc_put(21); wc_put(s); wc_put(a); wc_put(b);
+                h = h - 3;
+            } else if (s == 11 || s == 17) {
+                let is i64 as a = w_u();
+                wc_put(21); wc_put(s); wc_put(a); wc_put(0);
+                h = h - 3;
+            } else if (s == 15) { let is i64 as a = w_u(); wc_put(26); wc_put(cast(i64, inst.tables[a])); h = h - 1; }
+            else if (s == 16) { let is i64 as a = w_u(); wc_put(25); wc_put(cast(i64, inst.tables[a])); h = h + 1; }
+            else { w_bad("an instruction this does not know"); break; }
+        } else { w_bad("an instruction this does not know"); break; }
+        if (h > maxh) { maxh = h; }
+        if (dead == 1) {
+            // What follows, up to the end of the block or its else, cannot run.
+            let is i64 as depth with mut = 0;
+            while (cast(i64, w_err) == 0 && w_p < w_end) {
+                let is i64 as at = w_p;
+                let is i64 as o2 = w_byte();
+                if (o2 == 2 || o2 == 3 || o2 == 4) { depth = depth + 1; w_s(); continue; }
+                if (o2 == 11) {
+                    if (depth == 0) { w_p = at; break; }
+                    depth = depth - 1;
+                    continue;
+                }
+                if (o2 == 5 && depth == 0) { w_p = at; break; }
+                w_skip_imm(o2);
+            }
+        }
+    }
+    syscall(11, ctl_mem, WC_DEPTH * sizeof(WCtl));
+    if (cast(i64, w_err) != 0) { return 0; }
+    wc_put(11);
+    f.need = nl + maxh + 16;
+    return 1;
+}
+fn w_compile(f as *WFunc) as void {
+    w_err = cast(*u8, 0);
+    if (w_compile_body(f, 1) == 0) { rt_error("__WasmRuntimeError", w_err); return; }
+    let is i64 as code = w_map(wc_n * 8 + 8);
+    let is i64 as i with mut = 0;
+    while (i < wc_n) {
+        *cast(*i64, code + i * 8) = wc[i];
+        i = i + 1;
+    }
+    // Jumps were kept as word numbers: the loop wants them in bytes.
+    w_fix_jumps(code, wc_n);
+    f.code = cast(*i64, code);
+}
+fn w_fix_jumps(code as i64, n as i64) as void {
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        let is i64 as op = *cast(*i64, code + i * 8);
+        if (op == 5 || op == 6 || op == 7) {
+            *cast(*i64, code + (i + 1) * 8) = *cast(*i64, code + (i + 1) * 8) * 8;
+            i = i + 2;
+        } else if (op == 8 || op == 9) {
+            *cast(*i64, code + (i + 1) * 8) = *cast(*i64, code + (i + 1) * 8) * 8;
+            i = i + 4;
+        } else if (op == 10) {
+            let is i64 as cnt = *cast(*i64, code + (i + 1) * 8);
+            let is i64 as k with mut = 0;
+            while (k <= cnt) {
+                let is i64 as s = code + (i + 2 + k * 3) * 8;
+                *cast(*i64, s) = *cast(*i64, s) * 8;
+                k = k + 1;
+            }
+            i = i + 2 + (cnt + 1) * 3;
+        } else if (op == 1 || op == 2 || op == 3 || op == 4 || op == 12 || op == 16 || op == 17 || op == 23 || op == 24 || op == 25 || op == 26 || (op >= 40 && op <= 62)) { i = i + 2; }
+        else if (op == 13 || op == 22) { i = i + 3; }
+        else if (op == 21) { i = i + 4; }
+        else { i = i + 1; }
+    }
+}
+// ── Memories and tables ──
+fn w_mem_new(pages as i64, max0 as i64) as *WMem {
+    let is *WMem as m = cast(*WMem, w_map(sizeof(WMem)));
+    let is i64 as lim with mut = max0;
+    if (lim < 0 || lim > 65536) { lim = 65536; }
+    m.max = lim;
+    m.reserved = lim * 65536;
+    if (m.reserved == 0) { m.reserved = 65536; }
+    m.base = syscall(9, 0, m.reserved, 0, 16418, -1, 0);
+    if (m.base < 0 && m.base > -4096) { return cast(*WMem, 0); }
+    m.size = 0;
+    if (pages > 0 && w_mem_grow(m, pages) < 0) { return cast(*WMem, 0); }
+    return m;
+}
+fn w_mem_grow(m as *WMem, by0 as i64) as i64 {
+    let is i64 as by = by0 & 4294967295;
+    let is i64 as was = m.size / 65536;
+    if (was + by > m.max) { return 0 - 1; }
+    if (by > 0 && syscall(10, m.base + m.size, by * 65536, 3) != 0) { return 0 - 1; }
+    m.size = m.size + by * 65536;
+    // The buffer scripts hold is empty from now on, whoever grew it.
+    if (m.buf != 0) { cast(*Obj, m.buf).code = cast(*u8, 0); m.buf = 0; }
+    return was;
+}
+fn w_table_new(n as i64, max as i64, kind as i64) as *WTable {
+    let is *WTable as t = cast(*WTable, w_map(sizeof(WTable)));
+    t.n = n;
+    t.max = max;
+    t.kind = kind;
+    t.cap = n + 16;
+    t.e = cast(*i64, w_map(t.cap * 8));
+    return t;
+}
+fn w_table_grow(t as *WTable, by0 as i64, v as i64) as i64 {
+    let is i64 as by = by0 & 4294967295;
+    let is i64 as was = t.n;
+    if (t.max >= 0 && was + by > t.max) { return 0 - 1; }
+    if (was + by > 10000000) { return 0 - 1; }
+    if (was + by > t.cap) {
+        let is i64 as nc = (was + by) * 2;
+        let is *i64 as q = cast(*i64, w_map(nc * 8));
+        let is i64 as i with mut = 0;
+        while (i < was) { q[i] = t.e[i]; i = i + 1; }
+        syscall(11, cast(i64, t.e), t.cap * 8);
+        t.e = q;
+        t.cap = nc;
+    }
+    let is i64 as k with mut = 0;
+    while (k < by) { t.e[was + k] = v; k = k + 1; }
+    t.n = was + by;
+    return was;
+}
+fn w_const(inst as *WInst, at as i64) as i64 {
+    let is i64 as save_p = w_p;
+    let is i64 as save_e = w_end;
+    w_p = at;
+    w_end = inst.mod.bytes + inst.mod.len;
+    let is [16]i64 as st with mut;
+    let is i64 as n with mut = 0;
+    let is i64 as op with mut = w_byte();
+    while (op != 11) {
+        if (op == 65) { st[n] = w_s() & 4294967295; n = n + 1; }
+        else if (op == 66) { st[n] = w_s(); n = n + 1; }
+        else if (op == 67) { st[n] = cast(i64, *cast(*u32, w_p)); w_p = w_p + 4; n = n + 1; }
+        else if (op == 68) { st[n] = *cast(*i64, w_p); w_p = w_p + 8; n = n + 1; }
+        else if (op == 35) { st[n] = *inst.globals[w_u()]; n = n + 1; }
+        else if (op == 208) { w_byte(); st[n] = 0; n = n + 1; }
+        else if (op == 210) { st[n] = cast(i64, inst.funcs[w_u()]); n = n + 1; }
+        else if (op == 106) { n = n - 1; st[n - 1] = (st[n - 1] + st[n]) & 4294967295; }
+        else if (op == 107) { n = n - 1; st[n - 1] = (st[n - 1] - st[n]) & 4294967295; }
+        else if (op == 108) { n = n - 1; st[n - 1] = (st[n - 1] * st[n]) & 4294967295; }
+        else if (op == 124) { n = n - 1; st[n - 1] = st[n - 1] + st[n]; }
+        else if (op == 125) { n = n - 1; st[n - 1] = st[n - 1] - st[n]; }
+        else if (op == 126) { n = n - 1; st[n - 1] = st[n - 1] * st[n]; }
+        op = w_byte();
+    }
+    w_p = save_p;
+    w_end = save_e;
+    return st[0];
+}
+fn w_copy_bytes(to as i64, from as i64, n as i64) as void {
+    let is i64 as i with mut = 0;
+    if (to <= from) {
+        while (i + 8 <= n) { *cast(*i64, to + i) = *cast(*i64, from + i); i = i + 8; }
+        while (i < n) { *cast(*u8, to + i) = *cast(*u8, from + i); i = i + 1; }
+    } else {
+        i = n;
+        while (i >= 8) { i = i - 8; *cast(*i64, to + i) = *cast(*i64, from + i); }
+        while (i > 0) { i = i - 1; *cast(*u8, to + i) = *cast(*u8, from + i); }
+    }
+}
+fn w_elem_at(inst as *WInst, e as *WSeg, i as i64) as i64 {
+    let is i64 as save_p = w_p;
+    let is i64 as save_e = w_end;
+    w_p = e.start;
+    w_end = inst.mod.bytes + inst.mod.len;
+    let is i64 as k with mut = 0;
+    let is i64 as v with mut = 0;
+    while (k <= i) {
+        if (e.exprs == 1) {
+            let is i64 as at = w_skip_const();
+            if (k == i) { v = w_const(inst, at); }
+        } else {
+            let is i64 as fi = w_u();
+            if (k == i) { v = cast(i64, inst.funcs[fi]); }
+        }
+        k = k + 1;
+    }
+    w_p = save_p;
+    w_end = save_e;
+    return v;
+}
+fn w_misc(f as *WFunc, what as i64, a as i64, b as i64, d as i64, s as i64, n as i64) as void {
+    let is *WInst as inst = f.inst;
+    if (what == 8) {
+        let is *WSeg as seg = &inst.mod.datas[a];
+        let is i64 as have with mut = seg.n;
+        if (inst.data_gone[a] != 0) { have = 0; }
+        if (s + n > have || d + n > inst.mem0.size) { w_trap("memory access out of bounds"); }
+        w_copy_bytes(inst.mem0.base + d, seg.start + s, n);
+    } else if (what == 10) {
+        if (s + n > inst.mem0.size || d + n > inst.mem0.size) { w_trap("memory access out of bounds"); }
+        w_copy_bytes(inst.mem0.base + d, inst.mem0.base + s, n);
+    } else if (what == 11) {
+        if (d + n > inst.mem0.size) { w_trap("memory access out of bounds"); }
+        let is i64 as i with mut = 0;
+        let is u8 as v = cast(u8, s & 255);
+        while (i < n) { *cast(*u8, inst.mem0.base + d + i) = v; i = i + 1; }
+    } else if (what == 12) {
+        let is *WSeg as seg = &inst.mod.elems[a];
+        let is *WTable as t = inst.tables[b];
+        let is i64 as have with mut = seg.n;
+        if (inst.elem_gone[a] != 0) { have = 0; }
+        if (s + n > have || d + n > t.n) { w_trap("table index is out of bounds"); }
+        let is i64 as i with mut = 0;
+        while (i < n) { t.e[d + i] = w_elem_at(inst, seg, s + i); i = i + 1; }
+    } else if (what == 14) {
+        let is *WTable as td = inst.tables[a];
+        let is *WTable as ts = inst.tables[b];
+        if (s + n > ts.n || d + n > td.n) { w_trap("table index is out of bounds"); }
+        w_copy_bytes(cast(i64, td.e) + d * 8, cast(i64, ts.e) + s * 8, n * 8);
+    } else if (what == 17) {
+        let is *WTable as t = inst.tables[a];
+        if (d + n > t.n) { w_trap("table index is out of bounds"); }
+        let is i64 as i with mut = 0;
+        while (i < n) { t.e[d + i] = s; i = i + 1; }
+    }
+}
+fn w_drop_seg(f as *WFunc, what as i64, a as i64) as void {
+    if (what == 9) { f.inst.data_gone[a] = cast(u8, 1); } else { f.inst.elem_gone[a] = cast(u8, 1); }
+}
+// ── Crossing over ──
+// A value of a wasm type as a script sees it.
+fn w_to_js(ty as i64, v as i64) as i64 {
+    if (ty == 127) { return box_i((v << 32) >> 32); }
+    if (ty == 126) { return bn_from_i64(v); }
+    if (ty == 125) { let is i64 as t with mut = v; return box_num(w_f32(cast(i64, &t))); }
+    if (ty == 124) { let is i64 as t with mut = v; return box_num(*cast(*f64, &t)); }
+    if (ty == 112) { if (v == 0) { return NULLV; } return w_wrap(cast(*WFunc, v)); }
+    if (v == 0) { return NULLV; }
+    return cast(*Arr, w_refs).data[v - 1];
+}
+fn w_from_js(ty as i64, x as i64) as i64 {
+    if (ty == 127) { return cast(i64, to_i32(x)) & 4294967295; }
+    if (ty == 126) { return bn_to_u64(to_big(x)); }
+    if (ty == 125) { let is i64 as t with mut = 0; w_f32_set(cast(i64, &t), to_num_f(x)); return t; }
+    if (ty == 124) { let is f64 as d with mut = to_num_f(x); return *cast(*i64, &d); }
+    if (ty == 112) {
+        if (x == NULLV) { return 0; }
+        if (is_ptr(x) == 1 && kind_of(x) == K_FN && cast(*Obj, x).code == cast(*u8, fn_ptr(n_wasm_call))) { return *cast(*Obj, x).env; }
+        return rt_error("TypeError", "WebAssembly objects are opaque: a funcref must be null or an exported function");
+    }
+    if (x == NULLV) { return 0; }
+    arr_push(w_refs, x);
+    return cast(*Arr, w_refs).len;
+}
+// What scripts call an exported function by.
+fn w_wrap(f as *WFunc) as i64 {
+    if (f.wrap != 0) { return f.wrap; }
+    let is *i64 as env = cast(*i64, alloc(16));
+    env[0] = cast(i64, f);
+    f.wrap = fn_new(cast(*u8, fn_ptr(n_wasm_call)), env);
+    if (w_wraps != 10) { arr_push(w_wraps, f.wrap); }
+    return f.wrap;
+}
+let is i64 as w_wraps with mut = 10;
+// A function of a script's, called from wasm: its arguments are on the stack.
+fn w_host(f as *WFunc, sp0 as i64) as i64 {
+    let is *WType as t = f.ty;
+    let is i64 as args = sp0 - t.np * 8;
+    let is [4]i64 as a with mut;
+    a[0] = UNDEF; a[1] = UNDEF; a[2] = UNDEF; a[3] = UNDEF;
+    let is i64 as i with mut = 0;
+    while (i < t.np && i < 4) { a[i] = w_to_js(cast(i64, t.params[i]), *cast(*i64, args + i * 8)); i = i + 1; }
+    if (t.np > 4) {
+        if (cast(i64, rt_x) == 0) { rt_x = cast(*i64, os_map(rt_x_cap * 8)); }
+        i = 4;
+        while (i < t.np) { rt_x[i - 4] = w_to_js(cast(i64, t.params[i]), *cast(*i64, args + i * 8)); i = i + 1; }
+    }
+    w_sp = sp0;
+    rt_argc = t.np;
+    let is i64 as r = rt_call(f.js, UNDEF, a[0], a[1], a[2], a[3]);
+    if (t.nr == 0) { return args; }
+    if (t.nr == 1) {
+        *cast(*i64, args) = w_from_js(cast(i64, t.results[0]), r);
+        return args + 8;
+    }
+    // Several: whatever it returned, iterated. Scripts seldom do this.
+    let is i64 as list = rt_call(w_iter_to_array, UNDEF, r, UNDEF, UNDEF, UNDEF);
+    i = 0;
+    while (i < t.nr) {
+        *cast(*i64, args + i * 8) = w_from_js(cast(i64, t.results[i]), cast(*Arr, list).data[i]);
+        i = i + 1;
+    }
+    return args + t.nr * 8;
+}
+let is i64 as w_iter_to_array with mut = 10;
+fn n_wasm_call(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    let is *WFunc as f = cast(*WFunc, e[0]);
+    let is i64 as argc = rt_argc;
+    w_ready();
+    let is i64 as save_sp = w_sp;
+    let is i64 as save_fd = w_fd;
+    let is *WType as ty = f.ty;
+    if (w_sp + (ty.np + ty.nr + 64) * 8 >= w_stack_end) { return rt_error("RangeError", "Maximum call stack size exceeded"); }
+    let is i64 as i with mut = 0;
+    let is i64 as args = w_sp;
+    while (i < ty.np) {
+        let is i64 as v with mut = UNDEF;
+        if (i < argc) {
+            if (i == 0) { v = a; } else if (i == 1) { v = b; } else if (i == 2) { v = c; } else if (i == 3) { v = d; }
+            else { v = rt_x[i - 4]; }
+        }
+        *cast(*i64, args + i * 8) = w_from_js(cast(i64, ty.params[i]), v);
+        w_sp = args + (i + 1) * 8;
+        i = i + 1;
+    }
+    w_sp = args + ty.np * 8;
+    let is ex.Frame as fr;
+    let is i64 as code = ex.begin(&fr);
+    if (code != 0) {
+        w_sp = save_sp;
+        w_fd = save_fd;
+        ex.throw(code);
+        return UNDEF;
+    }
+    ex.enter(&fr);
+    if (f.kind == 1) {
+        w_sp = w_host(f, w_sp);
+    } else {
+        if (cast(i64, f.code) == 0) { w_compile(f); }
+        if (w_sp + f.need * 8 >= w_stack_end) { w_trap("out of stack"); }
+        w_exec(f);
+    }
+    ex.leave(&fr);
+    let is i64 as out with mut = UNDEF;
+    if (ty.nr == 1) { out = w_to_js(cast(i64, ty.results[0]), *cast(*i64, args)); }
+    else if (ty.nr > 1) {
+        out = arr_new(ty.nr);
+        i = 0;
+        while (i < ty.nr) { arr_push(out, w_to_js(cast(i64, ty.results[i]), *cast(*i64, args + i * 8))); i = i + 1; }
+    }
+    w_sp = save_sp;
+    w_fd = save_fd;
+    return out;
+}
+fn w_str(p as i64, n as i64) as i64 { return str_new(p, n); }
+fn w_valname(t as i64) as i64 {
+    if (t == 127) { return lit("i32"); }
+    if (t == 126) { return lit("i64"); }
+    if (t == 125) { return lit("f32"); }
+    if (t == 124) { return lit("f64"); }
+    if (t == 112) { return lit("anyfunc"); }
+    return lit("externref");
+}
+// Running what a module says to set up.
+fn w_instantiate(m as *WMod, imports as i64) as *WInst {
+    let is *WInst as inst = cast(*WInst, w_map(sizeof(WInst)));
+    inst.mod = m;
+    let is i64 as nf = m.nifuncs + m.nfuncs;
+    let is i64 as nt = m.nitables + m.ntables;
+    let is i64 as ng = m.niglobals + m.nglobals;
+    inst.funcs = cast(**WFunc, w_map((nf + 1) * 8));
+    inst.tables = cast(**WTable, w_map((nt + 1) * 8));
+    inst.globals = cast(**i64, w_map((ng + 1) * 8));
+    inst.data_gone = cast(*u8, w_map(m.ndatas + 8));
+    inst.elem_gone = cast(*u8, w_map(m.nelems + 8));
+    let is *Arr as imp = cast(*Arr, imports);
+    let is i64 as fi with mut = 0;
+    let is i64 as ti with mut = 0;
+    let is i64 as gi with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < m.nimports) {
+        let is *WImport as im = &m.imports[i];
+        let is i64 as v = imp.data[i];
+        if (im.kind == 0) {
+            let is *WType as t = &m.types[im.a];
+            // One of wasm's own comes back as itself, its type checked by the caller's side.
+            if (is_ptr(v) == 1 && kind_of(v) == K_FN && cast(*Obj, v).code == cast(*u8, fn_ptr(n_wasm_call))) {
+                inst.funcs[fi] = cast(*WFunc, *cast(*Obj, v).env);
+            } else {
+                let is *WFunc as f = cast(*WFunc, w_map(sizeof(WFunc)));
+                f.kind = 1; f.ty = t; f.nparams = t.np; f.nres = t.nr; f.inst = inst; f.js = v; f.index = fi;
+                inst.funcs[fi] = f;
+            }
+            fi = fi + 1;
+        } else if (im.kind == 1) { inst.tables[ti] = cast(*WTable, cast(i64, to_num_f(v))); ti = ti + 1; }
+        else if (im.kind == 2) { inst.mem0 = cast(*WMem, cast(i64, to_num_f(v))); }
+        else { inst.globals[gi] = cast(*i64, cast(i64, to_num_f(v))); gi = gi + 1; }
+        i = i + 1;
+    }
+    // Each body's place.
+    let is i64 as save_p = w_p;
+    let is i64 as save_e = w_end;
+    w_p = m.bodies;
+    w_end = m.bytes + m.len;
+    i = 0;
+    while (i < m.nfuncs) {
+        let is *WFunc as f = cast(*WFunc, w_map(sizeof(WFunc)));
+        let is *WType as t = &m.types[m.ftypes[i]];
+        f.kind = 0; f.ty = t; f.nparams = t.np; f.nres = t.nr; f.inst = inst; f.index = fi + i;
+        let is i64 as size = w_u();
+        f.body = w_p;
+        f.body_end = w_p + size;
+        // Enough to call it before it is compiled; compiling sets the rest.
+        f.nlocals = t.np;
+        w_p = w_p + size;
+        inst.funcs[fi + i] = f;
+        i = i + 1;
+    }
+    w_p = save_p;
+    w_end = save_e;
+    i = 0;
+    while (i < m.ntables) { inst.tables[ti + i] = w_table_new(m.tables[i].min, m.tables[i].max, m.tables[i].kind); i = i + 1; }
+    if (m.nmems > 0) { inst.mem0 = w_mem_new(m.mems[0].min, m.mems[0].max); }
+    i = 0;
+    while (i < m.nglobals) {
+        let is *i64 as cell = cast(*i64, w_map(16));
+        *cell = w_const(inst, m.globals[i].init);
+        inst.globals[gi + i] = cell;
+        i = i + 1;
+    }
+    return inst;
+}
+fn w_apply_segments(inst as *WInst) as void {
+    let is *WMod as m = inst.mod;
+    let is i64 as i with mut = 0;
+    while (i < m.nelems) {
+        let is *WSeg as e = &m.elems[i];
+        if (e.mode == 0) {
+            let is i64 as d = w_const(inst, e.offset);
+            let is *WTable as t = inst.tables[e.index];
+            if (d + e.n > t.n) { rt_error("__WasmRuntimeError", "table index is out of bounds"); }
+            let is i64 as k with mut = 0;
+            while (k < e.n) { t.e[d + k] = w_elem_at(inst, e, k); k = k + 1; }
+            inst.elem_gone[i] = cast(u8, 1);
+        } else if (e.mode == 2) { inst.elem_gone[i] = cast(u8, 1); }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < m.ndatas) {
+        let is *WSeg as e = &m.datas[i];
+        if (e.mode == 0) {
+            let is i64 as d = w_const(inst, e.offset);
+            if (cast(i64, inst.mem0) == 0 || d + e.n > inst.mem0.size) { rt_error("__WasmRuntimeError", "data segment does not fit"); }
+            w_copy_bytes(inst.mem0.base + d, e.start, e.n);
+            inst.data_gone[i] = cast(u8, 1);
+        }
+        i = i + 1;
+    }
+}
+// __wasm(op, a, b, c): numbers for what lives outside the heap, values for what does not.
+fn w_num(p as i64) as i64 { return box_num(cast(f64, p)); }
+fn w_ptr(v as i64) as i64 { return cast(i64, to_num_f(v)); }
+fn w_error_text() as i64 {
+    if (cast(i64, w_err) == 0) { return lit(""); }
+    return str_new(cast(i64, w_err), cstrlen(w_err));
+}
+fn w_buffer(m as *WMem) as i64 {
+    let is i64 as v = obj_with(P_ABUF, root_for(P_ABUF));
+    let is *Obj as o = cast(*Obj, v);
+    o.kind = K_ABUF;
+    o.env = cast(*i64, m.base);
+    o.code = cast(*u8, m.size);
+    m.buf = v;
+    return v;
+}
+fn n_wasm(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    w_ready();
+    let is i64 as op = cast(i64, to_i32(a));
+    if (op == 0) {
+        // Keepers: where wrappers go so they stay, references, and how to read an iterable.
+        w_refs = b; w_wraps = c; w_iter_to_array = d;
+        return UNDEF;
+    }
+    if (op == 1) {
+        // (bytes): a module, or 0 and the reason at op 2.
+        let is *Arr as ta = cast(*Arr, b);
+        let is *WMod as m = w_parse(cast(i64, ta.data), ta.len * ta_bytes(cast(i64, ta.env)));
+        if (cast(i64, w_err) != 0) { return box_i(0); }
+        // Everything compiles or nothing does; it is what validation has to say here.
+        let is i64 as ok = w_validate(m);
+        if (ok == 0) { return box_i(0); }
+        return w_num(cast(i64, m));
+    }
+    if (op == 2) { return w_error_text(); }
+    if (op == 3) {
+        // (module): its imports, as module, name, kind, then what that kind needs.
+        let is *WMod as m = cast(*WMod, w_ptr(b));
+        let is i64 as r = arr_new(m.nimports * 7 + 1);
+        let is i64 as i with mut = 0;
+        while (i < m.nimports) {
+            let is *WImport as im = &m.imports[i];
+            arr_push(r, w_str(im.mod_p, im.mod_n));
+            arr_push(r, w_str(im.name_p, im.name_n));
+            arr_push(r, box_i(im.kind));
+            arr_push(r, box_num(cast(f64, im.a)));
+            arr_push(r, box_num(cast(f64, im.b)));
+            arr_push(r, box_num(cast(f64, im.c)));
+            i = i + 1;
+        }
+        return r;
+    }
+    if (op == 4) {
+        // (module): its exports, as name, kind.
+        let is *WMod as m = cast(*WMod, w_ptr(b));
+        let is i64 as r = arr_new(m.nexports * 2 + 1);
+        let is i64 as i with mut = 0;
+        while (i < m.nexports) {
+            arr_push(r, w_str(m.exports[i].name_p, m.exports[i].name_n));
+            arr_push(r, box_i(m.exports[i].kind));
+            i = i + 1;
+        }
+        return r;
+    }
+    if (op == 5) {
+        // (module, values): an instance, set up as far as what can fail.
+        let is *WInst as inst = w_instantiate(cast(*WMod, w_ptr(b)), c);
+        return w_num(cast(i64, inst));
+    }
+    if (op == 6) {
+        // (instance): what it exports, in order: a function, or the number for the rest; and kinds.
+        let is *WInst as inst = cast(*WInst, w_ptr(b));
+        let is *WMod as m = inst.mod;
+        let is i64 as r = arr_new(m.nexports + 1);
+        let is i64 as i with mut = 0;
+        while (i < m.nexports) {
+            let is *WExport as x = &m.exports[i];
+            let is i64 as v with mut = UNDEF;
+            if (x.kind == 0) {
+                let is *WFunc as f = inst.funcs[x.index];
+                // A function that came from a script, exported again, goes through wasm's door.
+                v = w_wrap(f);
+            } else if (x.kind == 1) { v = w_num(cast(i64, inst.tables[x.index])); }
+            else if (x.kind == 2) { v = w_num(cast(i64, inst.mem0)); }
+            else { v = w_num(cast(i64, inst.globals[x.index])); }
+            arr_push(r, v);
+            i = i + 1;
+        }
+        return r;
+    }
+    if (op == 7) {
+        // (instance): segments, then the start function.
+        let is *WInst as inst = cast(*WInst, w_ptr(b));
+        w_apply_segments(inst);
+        if (inst.mod.start >= 0) {
+            let is i64 as sf = w_wrap(inst.funcs[inst.mod.start]);
+            rt_argc = 0;
+            rt_call(sf, UNDEF, UNDEF, UNDEF, UNDEF, UNDEF);
+        }
+        return UNDEF;
+    }
+    if (op == 8) { return w_num(cast(i64, w_mem_new(cast(i64, to_num_f(b)), cast(i64, to_num_f(c))))); }
+    if (op == 9) { return w_buffer(cast(*WMem, w_ptr(b))); }
+    if (op == 10) { return box_num(cast(f64, cast(*WMem, w_ptr(b)).size)); }
+    if (op == 11) { return box_num(cast(f64, w_mem_grow(cast(*WMem, w_ptr(b)), cast(i64, to_num_f(c))))); }
+    if (op == 12) {
+        // An ArrayBuffer whose memory has grown: it is empty now.
+        cast(*Obj, b).code = cast(*u8, 0);
+        return UNDEF;
+    }
+    if (op == 13) {
+        // (element kind 112 or 111, initial, maximum).
+        return w_num(cast(i64, w_table_new(cast(i64, to_num_f(c)), cast(i64, to_num_f(d)), cast(i64, to_num_f(b)))));
+    }
+    if (op == 14) { return box_num(cast(f64, cast(*WTable, w_ptr(b)).n)); }
+    if (op == 15) {
+        let is *WTable as tb = cast(*WTable, w_ptr(b));
+        let is i64 as i = cast(i64, to_num_f(c));
+        if (i < 0 || i >= tb.n) { return rt_error("RangeError", "WebAssembly.Table.get(): invalid address"); }
+        return w_to_js(tb.kind, tb.e[i]);
+    }
+    if (op == 16) {
+        let is *WTable as tb = cast(*WTable, w_ptr(b));
+        let is i64 as i = cast(i64, to_num_f(c));
+        if (i < 0 || i >= tb.n) { return rt_error("RangeError", "WebAssembly.Table.set(): invalid address"); }
+        tb.e[i] = w_from_js(tb.kind, d);
+        return UNDEF;
+    }
+    if (op == 17) {
+        let is *WTable as tb = cast(*WTable, w_ptr(b));
+        return box_num(cast(f64, w_table_grow(tb, cast(i64, to_num_f(c)), w_from_js(tb.kind, d))));
+    }
+    if (op == 18) {
+        // (value type, value): a global's cell.
+        let is *i64 as cell = cast(*i64, w_map(16));
+        *cell = w_from_js(cast(i64, to_num_f(b)), c);
+        return w_num(cast(i64, cell));
+    }
+    if (op == 19) { return w_to_js(cast(i64, to_num_f(c)), *cast(*i64, w_ptr(b))); }
+    if (op == 20) { *cast(*i64, w_ptr(b)) = w_from_js(cast(i64, to_num_f(c)), d); return UNDEF; }
+    if (op == 21) {
+        // (module, import or export of a global): its value type and whether it changes.
+        let is *WMod as m = cast(*WMod, w_ptr(b));
+        let is i64 as idx = cast(i64, to_num_f(c));
+        let is i64 as r = arr_new(2);
+        // An exported one: find it among the imported, then the module's own.
+        let is i64 as seen with mut = 0;
+        let is i64 as i with mut = 0;
+        while (i < m.nimports) {
+            if (m.imports[i].kind == 3) {
+                if (seen == idx) { arr_push(r, box_num(cast(f64, m.imports[i].a))); arr_push(r, box_num(cast(f64, m.imports[i].b))); return r; }
+                seen = seen + 1;
+            }
+            i = i + 1;
+        }
+        i = idx - seen;
+        arr_push(r, box_num(cast(f64, m.globals[i].ty)));
+        arr_push(r, box_num(cast(f64, m.globals[i].mut_)));
+        return r;
+    }
+    if (op == 22) {
+        // (module, export number): the index among things of its kind.
+        return box_num(cast(f64, cast(*WMod, w_ptr(b)).exports[cast(i64, to_num_f(c))].index));
+    }
+    if (op == 23) {
+        // Custom sections: (module, name) as an array of ArrayBuffers.
+        let is *WMod as m = cast(*WMod, w_ptr(b));
+        let is *Str as want = str_of(c);
+        let is i64 as r = arr_new(1);
+        let is i64 as p with mut = m.bytes + 8;
+        let is i64 as all = m.bytes + m.len;
+        while (p < all) {
+            w_p = p; w_end = all; w_err = cast(*u8, 0);
+            let is i64 as id = w_byte();
+            let is i64 as size = w_u();
+            let is i64 as body = w_p;
+            if (id == 0) {
+                let is i64 as nn0 = w_u();
+                let is i64 as np = w_p;
+                if (nn0 == want.len) {
+                    let is i64 as q with mut = 0;
+                    while (q < nn0 && *cast(*u8, np + q) == want.bytes[q]) { q = q + 1; }
+                    if (q == nn0) {
+                        let is i64 as dn = body + size - (np + nn0);
+                        let is i64 as ab = abuf_new(dn, P_ABUF);
+                        w_copy_bytes(cast(i64, cast(*Obj, ab).env), np + nn0, dn);
+                        arr_push(r, ab);
+                    }
+                }
+            }
+            p = body + size;
+        }
+        return r;
+    }
+    return UNDEF;
+}
+// A pass over every body, with nothing kept, to say whether the module can run at all.
+fn w_validate(m as *WMod) as i64 {
+    let is WInst as inst with mut;
+    let is i64 as nf = m.nifuncs + m.nfuncs;
+    let is i64 as nt = m.nitables + m.ntables;
+    let is i64 as ng = m.niglobals + m.nglobals;
+    inst.mod = m;
+    inst.funcs = cast(**WFunc, w_map((nf + 1) * 8));
+    inst.tables = cast(**WTable, w_map((nt + 1) * 8));
+    inst.globals = cast(**i64, w_map((ng + 1) * 8));
+    // Stand-ins: the functions' types are real, what they point at does not matter here.
+    let is i64 as stand = w_map((nf + 1) * sizeof(WFunc));
+    let is i64 as i with mut = 0;
+    let is i64 as fi with mut = 0;
+    while (i < m.nimports) {
+        if (m.imports[i].kind == 0) {
+            if (m.imports[i].a >= m.ntypes) { w_bad("an import of an unknown type"); return 0; }
+            let is *WFunc as f = cast(*WFunc, stand + fi * sizeof(WFunc));
+            f.ty = &m.types[m.imports[i].a]; f.nparams = f.ty.np; f.nres = f.ty.nr;
+            inst.funcs[fi] = f;
+            fi = fi + 1;
+        }
+        i = i + 1;
+    }
+    w_p = m.bodies;
+    w_end = m.bytes + m.len;
+    i = 0;
+    let is i64 as pos with mut = m.bodies;
+    let is i64 as first = fi;
+    while (i < m.nfuncs) {
+        if (m.ftypes[i] >= m.ntypes) { w_bad("a function of an unknown type"); return 0; }
+        let is *WFunc as f = cast(*WFunc, stand + (first + i) * sizeof(WFunc));
+        f.ty = &m.types[m.ftypes[i]]; f.nparams = f.ty.np; f.nres = f.ty.nr; f.inst = &inst;
+        inst.funcs[first + i] = f;
+        i = i + 1;
+    }
+    i = 0;
+    while (i < m.nfuncs) {
+        let is *WFunc as f = inst.funcs[first + i];
+        w_p = pos;
+        w_end = m.bytes + m.len;
+        let is i64 as size = w_u();
+        f.body = w_p;
+        f.body_end = w_p + size;
+        pos = w_p + size;
+        if (w_compile_body(f, 0) == 0) { return 0; }
+        i = i + 1;
+    }
+    syscall(11, stand, (nf + 1) * sizeof(WFunc));
+    return 1;
+}
