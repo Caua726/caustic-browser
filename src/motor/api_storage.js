@@ -230,15 +230,50 @@ var saveList=function(){if(has&&!opaque())__storeSet("idbnames",JSON.stringify(O
 var getDb=function(name){
   loadList();
   if(dbs[name])return dbs[name];
-  if(name in dbs&&has&&!opaque()){var t=__storeGet(dbKey(name));if(t){var d=fromText(t);d.conns=[];d.queue=[];d.running=null;d.deleting=false;d.pendingOpens=[];dbs[name]=d;return d}}
+  if(name in dbs&&has&&!opaque()){var t=__storeGet(dbKey(name));if(t){var d=fromText(t);d.conns=[];d.queue=[];d.running=null;d.deleting=false;d.pendingOpens=[];dbs[name]=d;replay(d,t.length);return d}}
   return null;
 };
 var newDb=function(name){var d={name:name,version:0,stores:Object.create(null),conns:[],queue:[],running:null,pendingOpens:[]};dbs[name]=d;return d};
+// A database lasts as the whole of it, written when its shape changes, and a list of what has been
+// done to it since, one transaction's worth at a time, so that a write costs what it wrote and not
+// what the database holds. When it is next opened the list is gone through, and if it has grown
+// past the whole, the whole is written again.
+var logKey=function(n){return dbKey(n)+"#log"};
+var dropDb=function(n){__storeSet(dbKey(n),null);__storeSet(logKey(n),null)};
 var saveDb=function(d){
   if(!has||opaque())return;
   var o={name:d.name,version:d.version,stores:d.stores};
   __storeSet(dbKey(d.name),toText(o));
+  __storeSet(logKey(d.name),null);
   saveList();
+};
+var jot=function(t,e){if(!t._log)V(t,"_log",[]);t._log.push(e)};
+var commitDb=function(d,t){
+  if(!has||opaque())return;
+  if(t._m==="versionchange"){saveDb(d);return}
+  var l=t._log;
+  if(!l||!l.length)return;
+  var seen=Object.create(null),out=[];
+  for(var i=0;i<l.length;i++){out.push(toText(l[i]));seen[l[i][1]]=true}
+  for(var n in seen){var s=d.stores[n];if(s&&s.auto)out.push(toText(["n",n,s.next]))}
+  __storeAdd(logKey(d.name),out.join("\n")+"\n");
+};
+var replay=function(d,whole){
+  var t=__storeGet(logKey(d.name));
+  if(!t)return;
+  var ls=t.split("\n");
+  for(var i=0;i<ls.length;i++){
+    if(!ls[i])continue;
+    // What a crash cut short was never finished: nothing after it can be either.
+    var e;try{e=fromText(ls[i])}catch(x){break}
+    var st=d.stores[e[1]];
+    if(!st)continue;
+    if(e[0]==="p")rawPut(st,e[2],e[3]);
+    else if(e[0]==="d")rawDel(st,e[2]);
+    else if(e[0]==="c"){st.recs=[];for(var m in st.idx)st.idx[m].recs=[]}
+    else if(e[0]==="n")st.next=e[2];
+  }
+  if(t.length>1048576&&t.length>whole)saveDb(d);
 };
 var findAt=function(a,k){var lo=0,hi=a.length;while(lo<hi){var m=(lo+hi)>>>1;if(cmp(a[m].k,k)<0)lo=m+1;else hi=m}return lo};
 var findIdx=function(a,k,p){var lo=0,hi=a.length;while(lo<hi){var m=(lo+hi)>>>1;var c=cmp(a[m].k,k);if(c===0)c=cmp(a[m].p,p);if(c<0)lo=m+1;else hi=m}return lo};
@@ -318,7 +353,7 @@ var txStep=function(t){
   if(t._state==="active"||t._state==="committing"){
     t._state="finished";t._active=false;
     var d=dbOf(t);
-    if(t._m!=="readonly")saveDb(d);
+    if(t._m!=="readonly")commitDb(d,t);
     if(t._upgrade){
       // A version change ends by finishing the open that started it.
       fireAll([t],new Event("complete"));
@@ -386,11 +421,21 @@ var storePut=function(t,s,value,key,noOverwrite){
     var ix=st.idx[n];
     if(ix.unique){var ks=indexAdd(ix,value,key);for(var i=0;i<ks.length;i++){var p=findAt(ix.recs,ks[i]);while(p<ix.recs.length&&cmp(ix.recs[p].k,ks[i])===0){if(cmp(ix.recs[p].p,key)!==0)throw DE("Unable to add key to index '"+n+"': at least one key does not satisfy the uniqueness requirements.","ConstraintError");p++}}}
   }
+  rawPut(st,key,value);
+  jot(t,["p",s.name,key,value]);
+  return key;
+};
+var rawPut=function(st,key,value){
+  var at=findAt(st.recs,key);
+  var exists=at<st.recs.length&&cmp(st.recs[at].k,key)===0;
   if(exists)removeFromIndexes(st,key);
   var rec={k:key,v:value};
   if(exists)st.recs[at]=rec;else st.recs.splice(at,0,rec);
   for(var m in st.idx){var ix2=st.idx[m],ks2=indexAdd(ix2,value,key);for(var j=0;j<ks2.length;j++){var q=findIdx(ix2.recs,ks2[j],key);ix2.recs.splice(q,0,{k:ks2[j],p:key})}}
-  return key;
+};
+var rawDel=function(st,key){
+  var a=findAt(st.recs,key);
+  if(a<st.recs.length&&cmp(st.recs[a].k,key)===0){removeFromIndexes(st,key);st.recs.splice(a,1)}
 };
 var removeFromIndexes=function(st,key){for(var n in st.idx){var ix=st.idx[n];for(var i=ix.recs.length-1;i>=0;i--)if(cmp(ix.recs[i].p,key)===0)ix.recs.splice(i,1)}};
 var OS=function IDBObjectStore(){throw new TypeError("Illegal constructor")};
@@ -446,8 +491,8 @@ V(OS.prototype,"getKey",function(q){if(arguments.length<1)throw new TypeError("F
 V(OS.prototype,"getAll",function(q,c){osCheck(this,"getAll");var range=rangeOf(q,"getAll' on 'IDBObjectStore"),o=this;return post(o._t,o,function(){return slice(sdata(o).recs,range,c,null,function(x){return __clone(x.v)})})});
 V(OS.prototype,"getAllKeys",function(q,c){osCheck(this,"getAllKeys");var range=rangeOf(q,"getAllKeys' on 'IDBObjectStore"),o=this;return post(o._t,o,function(){return slice(sdata(o).recs,range,c,null,function(x){return x.k})})});
 V(OS.prototype,"count",function(q){osCheck(this,"count");var range=rangeOf(q,"count' on 'IDBObjectStore"),o=this;return post(o._t,o,function(){return slice(sdata(o).recs,range,undefined,null,function(){return 1}).length})});
-V(OS.prototype,"delete",function(q){writing(this,"delete");if(q===undefined)throw DE("Failed to execute 'delete' on 'IDBObjectStore': No key or key range specified.","DataError");var range=rangeOf(q,"delete' on 'IDBObjectStore"),o=this,t=o._t;return post(t,o,function(){undoKeep(t,dbOf(t));var s=sdata(o);for(var i=s.recs.length-1;i>=0;i--)if(inRange(range,s.recs[i].k)){removeFromIndexes(s,s.recs[i].k);s.recs.splice(i,1)}return undefined})});
-V(OS.prototype,"clear",function(){writing(this,"clear");var o=this,t=o._t;return post(t,o,function(){undoKeep(t,dbOf(t));var s=sdata(o);s.recs=[];for(var n in s.idx)s.idx[n].recs=[];return undefined})});
+V(OS.prototype,"delete",function(q){writing(this,"delete");if(q===undefined)throw DE("Failed to execute 'delete' on 'IDBObjectStore': No key or key range specified.","DataError");var range=rangeOf(q,"delete' on 'IDBObjectStore"),o=this,t=o._t;return post(t,o,function(){undoKeep(t,dbOf(t));var s=sdata(o);for(var i=s.recs.length-1;i>=0;i--)if(inRange(range,s.recs[i].k)){jot(t,["d",o.name,s.recs[i].k]);removeFromIndexes(s,s.recs[i].k);s.recs.splice(i,1)}return undefined})});
+V(OS.prototype,"clear",function(){writing(this,"clear");var o=this,t=o._t;return post(t,o,function(){undoKeep(t,dbOf(t));var s=sdata(o);s.recs=[];for(var n in s.idx)s.idx[n].recs=[];jot(t,["c",o.name]);return undefined})});
 var dirOk=function(d,what){if(d===undefined)return"next";d=String(d);if(["next","nextunique","prev","prevunique"].indexOf(d)<0)throw new TypeError("Failed to execute '"+what+"': The provided value '"+d+"' is not a valid enum value of type IDBCursorDirection.");return d};
 V(OS.prototype,"openCursor",function(q,d){osCheck(this,"openCursor");d=dirOk(d,"openCursor' on 'IDBObjectStore");return openCur(this,this,rangeOf(q,"openCursor' on 'IDBObjectStore"),d,true,false)});
 V(OS.prototype,"openKeyCursor",function(q,d){osCheck(this,"openKeyCursor");d=dirOk(d,"openKeyCursor' on 'IDBObjectStore");return openCur(this,this,rangeOf(q,"openKeyCursor' on 'IDBObjectStore"),d,false,false)});
@@ -562,7 +607,7 @@ V(CU.prototype,"delete",function(){
   if(o._t._m==="readonly")throw DE("Failed to execute 'delete' on 'IDBCursor': The record may not be deleted inside a read-only transaction.","ReadOnlyError");
   if(c._go||!c._rec||!c._withV)throw DE("Failed to execute 'delete' on 'IDBCursor': The cursor is being iterated or has iterated past its end.","InvalidStateError");
   var t=o._t,pk=c._p;
-  return post(t,c,function(){undoKeep(t,dbOf(t));var s=sdata(o),a=findAt(s.recs,pk);if(a<s.recs.length&&cmp(s.recs[a].k,pk)===0){removeFromIndexes(s,pk);s.recs.splice(a,1)}return undefined});
+  return post(t,c,function(){undoKeep(t,dbOf(t));var s=sdata(o),a=findAt(s.recs,pk);if(a<s.recs.length&&cmp(s.recs[a].k,pk)===0){removeFromIndexes(s,pk);s.recs.splice(a,1);jot(t,["d",o.name,pk])}return undefined});
 });
 tag(CU,"IDBCursor");V(G,"IDBCursor",CU);tag(CV,"IDBCursorWithValue");V(G,"IDBCursorWithValue",CV);
 
@@ -623,7 +668,7 @@ var doOpen=function(name,ver,r){
     undoKeep(t,d);
     d.version=want;c._ver=want;
     V(t,"_upgrade",function(){c._up=null;task(function(){finish(c)})});
-    V(t,"_failOpen",function(){c._up=null;c._closed=true;var a=d.conns,i=a.indexOf(c);if(i>=0)a.splice(i,1);if(old===0){delete dbs[name];if(has&&!opaque())__storeSet(dbKey(name),null),saveList()}r._st="done";r._r=undefined;r._e=DE("Version change transaction was aborted in upgradeneeded event handler.","AbortError");r._tx=null;fireAll([r],new Event("error",{bubbles:true,cancelable:true}))});
+    V(t,"_failOpen",function(){c._up=null;c._closed=true;var a=d.conns,i=a.indexOf(c);if(i>=0)a.splice(i,1);if(old===0){delete dbs[name];if(has&&!opaque())dropDb(name),saveList()}r._st="done";r._r=undefined;r._e=DE("Version change transaction was aborted in upgradeneeded event handler.","AbortError");r._tx=null;fireAll([r],new Event("error",{bubbles:true,cancelable:true}))});
     r._tx=t;r._r=c;r._st="done";
     d.queue.unshift(t);
     d.running=null;
@@ -655,7 +700,7 @@ V(ff.prototype,"deleteDatabase",function(n){
   var r=rq(null,null,OR.prototype);
   task(function(){
     var d=getDb(n),old=d?d.version:0;
-    var go=function(){delete dbs[n];if(has&&!opaque()){__storeSet(dbKey(n),null);saveList()}r._st="done";r._r=undefined;fireAll([r],new VC("success",{oldVersion:old,newVersion:null}))};
+    var go=function(){delete dbs[n];if(has&&!opaque()){dropDb(n);saveList()}r._st="done";r._r=undefined;fireAll([r],new VC("success",{oldVersion:old,newVersion:null}))};
     if(d&&d.conns.length){d.conns.slice().forEach(function(x){fireAll([x],new VC("versionchange",{oldVersion:old,newVersion:null}))});if(d.conns.length){fireAll([r],new VC("blocked",{oldVersion:old,newVersion:null}));d.pendingOpens.push(go);return}}
     go();
   });
@@ -684,7 +729,31 @@ var boxOf=function(n){
   b={items:[]};boxes.set(n,b);return b;
 };
 var saveNames=function(){if(has&&!opaque())__storeSet("cachenames",JSON.stringify(Array.from(boxes.keys())))};
-var saveBox=function(n,b){if(has&&!opaque()){__storeSet(cbKey(n),toText(b));saveNames()}};
+// A cache's list is text; what each response holds is a piece of its own, as it came, read only when
+// it is asked for.
+var bodyKey=function(n,id){return cbKey(n)+"#"+id};
+var saveBox=function(n,b){
+  if(!has||opaque())return;
+  b.items.forEach(function(it){
+    if(it.body&&it.body.length&&it.bid===undefined){
+      b.nextId=(b.nextId||0)+1;
+      it.bid=b.nextId;
+      __storeBytes(bodyKey(n,it.bid),it.body,1);
+      delete it.body;
+    }
+  });
+  __storeSet(cbKey(n),toText(b));
+  saveNames();
+};
+var bodyOf=function(n,it){
+  if(it.bid===undefined)return it.body;
+  var k=bodyKey(n,it.bid),len=__storeBytes(k);
+  if(len<0)return new Uint8Array(0);
+  var u=new Uint8Array(len);
+  __storeBytes(k,u);
+  return u;
+};
+var dropBodies=function(n,gone){if(has&&!opaque())gone.forEach(function(it){if(it.bid!==undefined)__storeSet(bodyKey(n,it.bid),null)})};
 var noHash=function(u){var i=u.indexOf("#");return i<0?u:u.slice(0,i)};
 var reqOf=function(r,where){if(r instanceof Request)return r;return new Request(r)};
 var matches=function(it,q,o){
@@ -698,8 +767,8 @@ var matches=function(it,q,o){
   }
   return true;
 };
-var respOf=function(it){
-  var r=new Response(it.status===204||it.status===205||it.status===304||it.status===101?null:it.body,{status:it.status===0?200:it.status,statusText:it.statusText,headers:it.headers});
+var respOf=function(n,it){
+  var r=new Response(it.status===204||it.status===205||it.status===304||it.status===101?null:bodyOf(n,it),{status:it.status===0?200:it.status,statusText:it.statusText,headers:it.headers});
   Object.defineProperty(r,"_u",{value:it.respUrl||"",writable:true,configurable:true});
   Object.defineProperty(r,"_ty",{value:it.type||"default",writable:true,configurable:true});
   return r;
@@ -710,6 +779,7 @@ var putOne=function(c,q,resp,bodyU){
   var hs=[];resp.headers.forEach(function(v,k){hs.push([k,v])});
   var rh={};q.headers.forEach(function(v,k){rh[k]=v});
   var vary=(resp.headers.get("vary")||"").split(",").map(function(x){return x.trim().toLowerCase()}).filter(Boolean);
+  dropBodies(c._n,box.items.filter(function(it){return matches(it,q,{ignoreVary:false})}));
   box.items=box.items.filter(function(it){return !matches(it,q,{ignoreVary:false})});
   box.items.push({respUrl:resp.url,url:noHash(q.url),method:"GET",reqHeaders:rh,vary:vary,status:resp.status,statusText:resp.statusText,headers:hs,body:bodyU,type:resp.type});
   saveBox(c._n,box);
@@ -732,18 +802,19 @@ V(CA.prototype,"put",function(q,resp){
 });
 V(CA.prototype,"add",function(q){var c=this;return new Promise(function(ok,no){q=reqOf(q);if(!/^https?:/.test(q.url))throw new TypeError("Failed to execute 'add' on 'Cache': Request scheme '"+q.url.split(":")[0]+"' is unsupported");if(q.method!=="GET")throw new TypeError("Failed to execute 'add' on 'Cache': Request method '"+q.method+"' is unsupported");fetch(q).then(function(r){if(!r.ok)throw new TypeError("Failed to execute 'add' on 'Cache': Request failed");checkPut(q,r,"add");return r.arrayBuffer().then(function(b){putOne(c,q,r,new Uint8Array(b));ok(undefined)})}).catch(no)})});
 V(CA.prototype,"addAll",function(list){var c=this;return Promise.all(Array.from(list,function(x){return c.add(x)})).then(function(){})});
-V(CA.prototype,"match",function(q,o){var c=this;return new Promise(function(ok){q=reqOf(q);var b=boxOf(c._n),it=b.items.filter(function(x){return matches(x,q,o)})[0];ok(it?respOf(it):undefined)})});
-V(CA.prototype,"matchAll",function(q,o){var c=this;return new Promise(function(ok){var b=boxOf(c._n);if(q===undefined){ok(b.items.map(respOf));return}q=reqOf(q);ok(b.items.filter(function(x){return matches(x,q,o)}).map(respOf))})});
-V(CA.prototype,"delete",function(q,o){var c=this;return new Promise(function(ok){q=reqOf(q);var b=boxOf(c._n),n=b.items.length;b.items=b.items.filter(function(x){return !matches(x,q,o)});if(b.items.length!==n)saveBox(c._n,b);ok(b.items.length!==n)})});
+V(CA.prototype,"match",function(q,o){var c=this;return new Promise(function(ok){q=reqOf(q);var b=boxOf(c._n),it=b.items.filter(function(x){return matches(x,q,o)})[0];ok(it?respOf(c._n,it):undefined)})});
+V(CA.prototype,"matchAll",function(q,o){var c=this,rs=function(it){return respOf(c._n,it)};return new Promise(function(ok){var b=boxOf(c._n);if(q===undefined){ok(b.items.map(rs));return}q=reqOf(q);ok(b.items.filter(function(x){return matches(x,q,o)}).map(rs))})});
+V(CA.prototype,"delete",function(q,o){var c=this;return new Promise(function(ok){q=reqOf(q);var b=boxOf(c._n),n=b.items.length;dropBodies(c._n,b.items.filter(function(x){return matches(x,q,o)}));b.items=b.items.filter(function(x){return !matches(x,q,o)});if(b.items.length!==n)saveBox(c._n,b);ok(b.items.length!==n)})});
 V(CA.prototype,"keys",function(q,o){var c=this;return new Promise(function(ok){var b=boxOf(c._n),a=b.items;if(q!==undefined){q=reqOf(q);a=a.filter(function(x){return matches(x,q,o)})}ok(a.map(function(x){return new Request(x.url,{headers:x.reqHeaders})}))})});
 tag(CA,"Cache");V(G,"Cache",CA);
+var was_box=function(n){return boxes.has(n)?boxOf(n).items:[]};
 var CS=function CacheStorage(){throw new TypeError("Illegal constructor")};
 var mkCache=function(n){var c=Object.create(CA.prototype);V(c,"_n",n);return c};
 V(CS.prototype,"open",function(n){if(arguments.length<1)return Promise.reject(new TypeError("Failed to execute 'open' on 'CacheStorage': 1 argument required, but only 0 present."));n=String(n);loadBoxes();return new Promise(function(ok){if(!boxes.has(n)){boxes.set(n,{items:[]});saveNames()}ok(mkCache(n))})});
 V(CS.prototype,"has",function(n){n=String(n);loadBoxes();return Promise.resolve(boxes.has(n))});
-V(CS.prototype,"delete",function(n){n=String(n);loadBoxes();var was=boxes.delete(n);if(was&&has&&!opaque()){__storeSet(cbKey(n),null);saveNames()}return Promise.resolve(was)});
+V(CS.prototype,"delete",function(n){n=String(n);loadBoxes();var gone=was_box(n),was=boxes.delete(n);if(was&&has&&!opaque()){dropBodies(n,gone);__storeSet(cbKey(n),null);saveNames()}return Promise.resolve(was)});
 V(CS.prototype,"keys",function(){loadBoxes();return Promise.resolve(Array.from(boxes.keys()))});
-V(CS.prototype,"match",function(q,o){loadBoxes();var ns=o&&o.cacheName!==undefined?[String(o.cacheName)]:Array.from(boxes.keys());return new Promise(function(ok){q=reqOf(q);for(var i=0;i<ns.length;i++){if(!boxes.has(ns[i]))continue;var b=boxOf(ns[i]),it=b.items.filter(function(x){return matches(x,q,o)})[0];if(it){ok(respOf(it));return}}ok(undefined)})});
+V(CS.prototype,"match",function(q,o){loadBoxes();var ns=o&&o.cacheName!==undefined?[String(o.cacheName)]:Array.from(boxes.keys());return new Promise(function(ok){q=reqOf(q);for(var i=0;i<ns.length;i++){if(!boxes.has(ns[i]))continue;var b=boxOf(ns[i]),it=b.items.filter(function(x){return matches(x,q,o)})[0];if(it){ok(respOf(ns[i],it));return}}ok(undefined)})});
 tag(CS,"CacheStorage");V(G,"CacheStorage",CS);
 var cstore=Object.create(CS.prototype);
 Object.defineProperty(G,"caches",{get:function(){if(typeof location==="object"&&!G.isSecureContext)return undefined;return cstore},configurable:true,enumerable:true});

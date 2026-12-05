@@ -159,6 +159,22 @@ m=re.search(r'<pre id="out">(.*?)</pre>',open(sys.argv[1],errors='replace').read
 print(html.unescape(m.group(1)).strip() if m else 'NO RESULT')
 P
 if uv run --no-project python tests/motor/canvas/diff.py $O/canvas.txt tests/motor/canvas/expected.txt 4 > $O/canvas.diff; then echo "canvas: same as Chromium"; else echo "canvas: DIFFERS"; head -20 $O/canvas.diff; fails=$((fails+1)); fi
+# What lasts from one visit to the next, on one clean profile, against Chromium.
+Xvfb :88 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 & XP=$!
+build/motor/srv tests/motor/lasting 5199 & SP=$!
+sleep 0.5
+rm -rf $O/lasting-profile; : > $O/lasting.txt
+for v in 1 2; do
+env -u WAYLAND_DISPLAY DISPLAY=:88 CAUSTIC_PROFILE=$PWD/$O/lasting-profile timeout 80 build/browser --run "http://127.0.0.1:5199/?$v" > $O/lasting.html 2>/dev/null
+uv run --no-project python - "$O/lasting.html" >> $O/lasting.txt <<'P'
+import re,html,sys
+m=re.search(r'<pre id="out">(.*?)</pre>',open(sys.argv[1],errors='replace').read(),re.S)
+print(html.unescape(m.group(1)).strip() if m else 'NO RESULT')
+P
+done
+kill $SP $XP 2>/dev/null
+sleep 0.5
+if diff -q $O/lasting.txt tests/motor/lasting/expected.txt >/dev/null; then echo "lasting: same as Chromium"; else echo "lasting: DIFFERS"; diff $O/lasting.txt tests/motor/lasting/expected.txt | head -20; fails=$((fails+1)); fi
 # What pages take for granted, against Chromium.
 Xvfb :88 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 & XP=$!
 build/motor/srv tests/motor/more 5197 & SP=$!

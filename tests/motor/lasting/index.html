@@ -1,0 +1,71 @@
+<!doctype html><meta charset=utf-8><title>what lasts</title><pre id=out></pre><script>
+function rq(r){return new Promise(function(ok,no){r.onsuccess=function(){ok(r.result)};r.onerror=function(){no(r.error)}})}
+function tx(db,names,f){return new Promise(function(ok,no){var t=db.transaction(names,"readwrite");var r=f(t);t.oncomplete=function(){ok(r)};t.onabort=function(){ok("aborted")};t.onerror=function(e){e.preventDefault&&0}})}
+function open(v,up){var o=indexedDB.open("keep",v);if(up)o.onupgradeneeded=function(e){up(o.result,e)};return rq(o)}
+var L=[];function say(){document.getElementById("out").textContent=L.join("\n")}
+function dump(s){return rq(s.getAll()).then(function(a){return rq(s.getAllKeys()).then(function(k){return JSON.stringify(k)+" "+JSON.stringify(a)})})}
+function txt(r){return r?r.text():"none"}
+(async function(){
+ if(location.search==="?1"){
+  var db=await open(1,function(d){var s=d.createObjectStore("s");s.createIndex("byN","n");var a=d.createObjectStore("auto",{keyPath:"id",autoIncrement:true});d.createObjectStore("gone");d.createObjectStore("big")});
+  await tx(db,["s"],function(t){var s=t.objectStore("s");s.put({n:1,when:new Date(5e11),bytes:new Uint8Array([1,2,255]),nan:NaN,m:new Map([[1,2]])},"a");s.put({n:2},"b");s.put({n:3},"c");s.put({n:4},"d");s.put({n:5},"e")});
+  await tx(db,["s"],function(t){var s=t.objectStore("s");s.put({n:20},"b");s.delete("c");s.delete(IDBKeyRange.bound("x","z"))});
+  await tx(db,["s"],function(t){var s=t.objectStore("s");s.put({n:99},"lost");t.abort()});
+  await tx(db,["s"],function(t){var s=t.objectStore("s"),c=s.openCursor("d");c.onsuccess=function(){if(c.result)c.result.update({n:40})};var e=s.openCursor("e");e.onsuccess=function(){if(e.result)e.result.delete()}});
+  await tx(db,["auto"],function(t){var s=t.objectStore("auto");s.add({v:"one"});s.add({v:"two"})});
+  await tx(db,["big"],function(t){t.objectStore("big").put({big:7n},"bigint")});
+  await tx(db,["gone"],function(t){var s=t.objectStore("gone");s.put(1,"x");s.put(2,"y")});
+  await tx(db,["gone"],function(t){t.objectStore("gone").clear();t.objectStore("gone").put(3,"z")});
+  // Big, and one write more must not cost what the whole of it does.
+  var body="x".repeat(1000);
+  for(var r=0;r<4;r++)await tx(db,["big"],function(t){var s=t.objectStore("big");for(var i=0;i<2000;i++)s.put({i:i,b:body},r+":"+i)});
+  var t0=performance.now();
+  await tx(db,["s"],function(t){t.objectStore("s").put({n:1000},"one-more")});
+  L.push("one write on 8 MB is quick: "+(performance.now()-t0<500));
+  db.close();
+  var c=await caches.open("box");
+  await c.put("/text",new Response("hello",{headers:{"x-a":"1"}}));
+  await c.put("/bytes",new Response(new Uint8Array([0,128,255,10,13])));
+  await c.put("/empty",new Response(""));
+  await c.put("/replaced",new Response("old"));await c.put("/replaced",new Response("new"));
+  await c.put("/removed",new Response("gone"));await c.delete("/removed");
+  var mb=new Uint8Array(1000000);mb[999999]=7;
+  for(var k=0;k<4;k++){await c.put("/mb"+k,new Response(mb))}
+  t0=performance.now();await c.put("/mb-more",new Response(mb));
+  L.push("one put on 4 MB is quick: "+(performance.now()-t0<500));
+  var d2=await caches.open("doomed");await d2.put("/x",new Response("x"));await caches.delete("doomed");
+  L.push("first visit done");say();
+  return;
+ }
+ var db2=await open(1);
+ var t=db2.transaction(["s","auto","gone","big"]);
+ L.push("s: "+await dump(t.objectStore("s")));
+ var one=await rq(t.objectStore("s").get("a"));L.push("types: "+[one.when.getTime(),one.bytes.constructor.name,one.bytes[2],one.nan,one.m.get(1),(await rq(t.objectStore("big").get("bigint"))).big].join());
+ L.push("index: "+JSON.stringify(await rq(t.objectStore("s").index("byN").getAllKeys())));
+ L.push("auto: "+await dump(t.objectStore("auto")));
+ L.push("gone: "+await dump(t.objectStore("gone")));
+ L.push("big: "+await rq(t.objectStore("big").count())+" "+(await rq(t.objectStore("big").get("3:1999"))).i);
+ var w=db2.transaction(["auto"],"readwrite");var id=await rq(w.objectStore("auto").add({v:"three"}));L.push("auto goes on: "+id);
+ db2.close();
+ // A change of shape, then more, then deleting it all.
+ var db3=await open(2,function(d,e){d.createObjectStore("later");L.push("upgrade from "+e.oldVersion)});
+ await tx(db3,["later","s"],function(t){t.objectStore("later").put(1,"k");t.objectStore("s").delete("a")});
+ var r3=db3.transaction(["later","s"]);L.push("after shape: "+await rq(r3.objectStore("later").count())+" "+await rq(r3.objectStore("s").count()));
+ db3.close();
+ var c2=await caches.open("box");
+ var a=await c2.match("/text");L.push("text: "+await a.text()+" "+a.headers.get("x-a"));
+ L.push("bytes: "+Array.from(new Uint8Array(await (await c2.match("/bytes")).arrayBuffer())).join());
+ L.push("empty: ["+await (await c2.match("/empty")).text()+"]");
+ L.push("replaced: "+await (await c2.match("/replaced")).text());
+ L.push("removed: "+await txt(await c2.match("/removed")));
+ var u=new Uint8Array(await (await c2.match("/mb3")).arrayBuffer());L.push("mb: "+u.length+" "+u[999999]);
+ L.push("keys: "+(await c2.keys()).length+" "+(await caches.keys()).join()+" "+(await caches.has("doomed")));
+ L.push("all: "+(await c2.matchAll()).length);
+ say();
+ await rq(indexedDB.deleteDatabase("keep"));
+ var db4=await open(1,function(d,e){L.push("deleted: old "+e.oldVersion+" stores "+d.objectStoreNames.length);d.createObjectStore("z")});db4.close();
+ await caches.delete("box");
+ L.push("cache gone: "+(await caches.has("box")));
+ say();
+})().catch(function(e){L.push("ERR "+e);say()});
+</script>
