@@ -138,6 +138,18 @@ m=re.search(r'<pre id="out">(.*?)</pre>',open(sys.argv[1],errors='replace').read
 print(html.unescape(m.group(1)).strip() if m else 'NO RESULT')
 P
 if diff -q $O/shadow.txt tests/motor/shadow/expected.txt >/dev/null; then echo "shadow: same as Chromium"; else echo "shadow: differs"; fails=$((fails+1)); diff $O/shadow.txt tests/motor/shadow/expected.txt | cut -c1-200 | head -20; fi
+# What plays: <video>, <audio> and MediaSource, against what the spec says of a small file. No sound.
+Xvfb :88 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 & XP=$!
+build/motor/srv tests/motor/media 5177 & SP=$!
+sleep 0.5
+env -u WAYLAND_DISPLAY CAUSTIC_NO_AUDIO=1 DISPLAY=:88 timeout 40 build/browser --run http://127.0.0.1:5177/ > $O/media.html 2>/dev/null
+kill $SP $XP 2>/dev/null
+uv run --no-project python - "$O/media.html" > $O/media.txt <<'P2'
+import re,html,sys
+m=re.search(r'<pre id="out">(.*?)</pre>',open(sys.argv[1],errors='replace').read(),re.S)
+print(html.unescape(m.group(1)) if m else 'NO RESULT')
+P2
+if diff -q $O/media.txt tests/motor/media/expected.txt >/dev/null; then echo "media: as the spec says"; else echo "media: DIFFERS"; diff $O/media.txt tests/motor/media/expected.txt | head -10 | cut -c1-160; fails=$((fails+1)); fi
 # Web Animations: what they compute, what they say and when, against Chromium.
 Xvfb :88 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 & XP=$!
 build/motor/srv tests/motor/waapi 5188 & SP=$!

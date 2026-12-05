@@ -1,0 +1,68 @@
+// media/output.cst — where the sound goes.
+//
+// A sound server if there is one, the card itself if not, and failing both the time it would
+// have taken, so that everything else goes on the same. CAUSTIC_NO_AUDIO keeps it silent, for
+// tests that must not play through whatever the person running them is listening to.
+
+use "caustic-media/audio/audio.cst" as audio;
+use "std/env.cst" as env;
+
+struct Out {
+    kind as i64;      // 0 nothing yet, 1 the card, 2 the time alone
+    dev  as audio.device.Device;
+    hz   as i64;
+    next as i64;      // the time alone: when what was written ends
+}
+fn none(o as *Out) as void { o.kind = 0; o.hz = 0; o.next = 0; }
+fn _now() as i64 {
+    let is [2]i64 as ts;
+    syscall(228, 1, cast(i64, &ts));
+    return ts[0] * 1000000000 + ts[1];
+}
+fn ensure(o as *Out, hz as i64) as void {
+    if (o.kind != 0 && o.hz == hz) { return; }
+    close(o);
+    o.hz = hz;
+    o.kind = 2;
+    o.next = 0;
+    if (env.getenv("CAUSTIC_NO_AUDIO") != null) { return; }
+    o.dev = audio.open_simple(cast(i32, hz), cast(i32, 2));
+    if (audio.is_open(&o.dev) == 1) { o.kind = 1; }
+}
+fn write(o as *Out, stereo as *u8, frames as i64) as void {
+    if (o.kind == 1) {
+        let is i64 as done with mut = 0;
+        while (done < frames) {
+            let is i64 as r = audio.device.write_raw(&o.dev, cast(*u8, cast(i64, stereo) + done * 4), frames - done);
+            if (r <= 0) {
+                if (audio.device.prepare(&o.dev) < 0) { return; }
+                let is [2]i64 as ts;
+                ts[0] = 0; ts[1] = 2000000;
+                syscall(35, cast(i64, &ts), 0);
+                if (r < 0) { return; }
+            } else { done = done + r; }
+        }
+        return;
+    }
+    // Nowhere to play it: as long as it would have lasted, a little ahead of time.
+    let is i64 as now = _now();
+    if (o.next < now) { o.next = now; }
+    o.next = o.next + frames * 1000000000 / o.hz;
+    let is i64 as wait = o.next - now - 20000000;
+    if (wait > 0) {
+        let is [2]i64 as ts;
+        ts[0] = wait / 1000000000; ts[1] = wait % 1000000000;
+        syscall(35, cast(i64, &ts), 0);
+    }
+}
+// How long what was written takes to be heard.
+fn latency_ns(o as *Out) as i64 {
+    if (o.kind == 1) { return o.dev.buffer_size * 1000000000 / o.hz; }
+    return 0;
+}
+fn flush(o as *Out) as void { if (o.kind == 2) { o.next = 0; } }
+fn idle(o as *Out) as void { if (o.kind == 2) { o.next = 0; } }
+fn close(o as *Out) as void {
+    if (o.kind == 1) { audio.close(&o.dev); }
+    o.kind = 0;
+}

@@ -1,0 +1,1388 @@
+// media/player.cst — what plays behind a <video> or an <audio>.
+//
+// Scripts decide what a media element is doing and say so through the ops at the bottom of this
+// file; everything that takes time happens here. Bytes come in from wherever a script found them,
+// a fetch or a SourceBuffer, and a Source takes them apart into packets, which wait in a Store for
+// each stream, sorted by time. One thread decodes the video into a small ring of RGBA pictures
+// and another decodes the audio and writes it out, and whichever of them is writing sets the
+// clock. The page's own thread only moves the picture to the one the clock has reached.
+//
+// Nothing here touches the page's memory but the Image the layout already points at, and that
+// only from the page's thread.
+
+use "caustic-av/caustic_av.cst" as av;
+use "std/thread.cst" as thread;
+use "std/sync.cst" as sync;
+use "std/env.cst" as env;
+use "../paint/display_list.cst" as dl;
+use "../dom/dom.cst" as dom;
+use "output.cst" as output;
+
+let is i64 as NS with imut = 1000000000;
+let is i64 as RING with imut = 8;
+let is i64 as CHUNK with imut = 4194304;
+let is i64 as WINDOW with imut = 1048576;
+let is i64 as KIND_VIDEO with imut = 0;
+let is i64 as KIND_AUDIO with imut = 1;
+
+fn _map(n as i64) as *u8 {
+    let is i64 as p = syscall(9, 0, n, 3, 34, -1, 0);
+    if (p < 0 && p > -4096) { return cast(*u8, 0); }
+    return cast(*u8, p);
+}
+fn _unmap(p as *u8, n as i64) as void {
+    if (cast(i64, p) != 0) { syscall(11, cast(i64, p), n); }
+}
+fn _now() as i64 {
+    let is [2]i64 as ts;
+    syscall(228, 1, cast(i64, &ts));
+    return ts[0] * NS + ts[1];
+}
+fn _sleep_ms(ms as i64) as void {
+    let is [2]i64 as ts;
+    ts[0] = ms / 1000;
+    ts[1] = (ms % 1000) * 1000000;
+    syscall(35, cast(i64, &ts), 0);
+}
+fn _copy(to as *u8, from as *u8, n as i64) as void {
+    let is i64 as i with mut = 0;
+    while (i + 8 <= n) {
+        *cast(*i64, cast(i64, to) + i) = *cast(*i64, cast(i64, from) + i);
+        i = i + 8;
+    }
+    while (i < n) { to[i] = from[i]; i = i + 1; }
+}
+
+// ── What is waiting to be decoded ──
+// Packets live in chunks written once, so that a store of hours is not a mapping per packet; a
+// chunk goes when the last packet in it does.
+struct Chunk {
+    mem  as *u8;
+    cap  as i64;
+    used as i64;
+    live as i64;
+}
+struct Pkt {
+    data  as *u8;
+    len   as i64;
+    pts   as i64;
+    dur   as i64;
+    key   as i64;
+    chunk as *Chunk;
+}
+struct Store {
+    p     as *Pkt;
+    n     as i64;
+    cap   as i64;
+    cur   as *Chunk;
+    bytes as i64;
+}
+fn _chunk_new(want as i64) as *Chunk {
+    let is i64 as cap with mut = CHUNK;
+    if (want + 64 > cap) { cap = want + 64; }
+    let is *u8 as m = _map(cap);
+    if (cast(i64, m) == 0) { return cast(*Chunk, 0); }
+    let is *Chunk as c = cast(*Chunk, m);
+    c.mem = m;
+    c.cap = cap;
+    c.used = 64;
+    c.live = 0;
+    return c;
+}
+fn _chunk_drop(s as *Store, c as *Chunk) as void {
+    c.live = c.live - 1;
+    if (c.live <= 0 && c != s.cur) { _unmap(c.mem, c.cap); }
+}
+fn _store_free(s as *Store) as void {
+    let is i64 as i with mut = 0;
+    while (i < s.n) { _chunk_drop(s, s.p[i].chunk); i = i + 1; }
+    s.n = 0;
+    s.bytes = 0;
+    if (s.cur != null) {
+        if (s.cur.live <= 0) { _unmap(s.cur.mem, s.cur.cap); }
+        s.cur = cast(*Chunk, 0);
+    }
+}
+fn _store_room(s as *Store) as i64 {
+    if (s.n < s.cap) { return 1; }
+    let is i64 as nc with mut = s.cap * 2;
+    if (nc == 0) { nc = 1024; }
+    let is *Pkt as q = cast(*Pkt, _map(nc * sizeof(Pkt)));
+    if (cast(i64, q) == 0) { return 0; }
+    _copy(cast(*u8, q), cast(*u8, s.p), s.n * sizeof(Pkt));
+    _unmap(cast(*u8, s.p), s.cap * sizeof(Pkt));
+    s.p = q;
+    s.cap = nc;
+    return 1;
+}
+// The first packet at or after t.
+fn _store_at(s as *Store, t as i64) as i64 {
+    let is i64 as lo with mut = 0;
+    let is i64 as hi with mut = s.n;
+    while (lo < hi) {
+        let is i64 as m = (lo + hi) / 2;
+        if (s.p[m].pts < t) { lo = m + 1; } else { hi = m; }
+    }
+    return lo;
+}
+
+// ── A stream: one track on its way from the store to the screen or the speaker ──
+struct Frame {
+    px    as *u8;
+    w     as i64;
+    h     as i64;
+    cap   as i64;
+    pts   as i64;
+    dur   as i64;
+    state as i64;   // 0 free, 1 waiting to show, 2 showing
+}
+struct Stream {
+    kind    as i64;
+    have    as i64;
+    source  as i64;
+    st      as Store;
+    track   as av.codec.Track;
+    priv    as *u8;
+    idx     as i64;   // the next packet for the decoder, -1 when one must be looked for
+    era     as i64;
+    last_end as i64;
+    last_dur as i64;
+}
+struct Player {
+    img      as dl.Image;   // first: layout takes a node's media for its picture
+    node     as *dom.Node;
+    owner    as *u8;
+    used     as i64;
+    lock     as sync.Mutex;
+    v        as Stream;
+    a        as Stream;
+    ring     as [8]Frame;
+    shown    as i64;
+    quit     as i64;
+    started  as i64;
+    vth      as thread.Thread;
+    ath      as thread.Thread;
+    // The clock. base at the moment `at`; it runs while `running`, and never past `cap`.
+    playing  as i64;
+    running  as i64;
+    base     as i64;
+    at       as i64;
+    cap      as i64;
+    rate     as f64;
+    era      as i64;
+    target   as i64;
+    fresh    as i64;   // a picture is owed for the place just sought
+    fresh_up as i64;   // it has been shown, for a script to hear about
+    eos      as i64;
+    volume   as i64;   // 0..256
+    muted    as i64;
+    sized    as i64;   // the picture's size changed since a script last heard
+    decoded  as i64;
+    dropped  as i64;
+    verr     as i64;
+    aerr     as i64;
+    duration as i64;   // from the container, 0 when it did not say
+    audible  as i64;   // the audio thread is what sets the clock
+}
+struct Source {
+    pl      as *Player;
+    used    as i64;
+    d       as *av.demux.Demux;
+    win     as *u8;
+    cap     as i64;
+    vt      as i64;
+    at      as i64;
+    mse     as i64;
+    off     as i64;     // what is added to every time, as timestampOffset
+    init    as *u8;
+    init_n  as i64;
+    failed  as i64;
+    ended   as i64;
+    started as i64;
+    want    as i64;     // where the last fetch was asked to start
+    skip    as i64;     // what a server that ignored the range sends first and nobody wants
+}
+
+let is i64 as MAX_PLAYERS with imut = 64;
+let is i64 as MAX_SOURCES with imut = 128;
+let is [64]*Player as _players with mut;
+let is [128]*Source as _sources with mut;
+
+fn _player(id as i64) as *Player {
+    if (id < 0 || id >= MAX_PLAYERS) { return cast(*Player, 0); }
+    return _players[id];
+}
+fn _source(id as i64) as *Source {
+    if (id < 0 || id >= MAX_SOURCES) { return cast(*Source, 0); }
+    return _sources[id];
+}
+
+// ── The clock ──
+fn _clock_locked(pl as *Player) as i64 {
+    if (pl.running == 0 || pl.playing == 0) { return pl.base; }
+    let is i64 as t = pl.base + cast(i64, cast(f64, _now() - pl.at) * pl.rate);
+    if (t > pl.cap) { return pl.cap; }
+    return t;
+}
+fn _clock(pl as *Player) as i64 {
+    sync.mutex_lock(&pl.lock);
+    let is i64 as t = _clock_locked(pl);
+    sync.mutex_unlock(&pl.lock);
+    return t;
+}
+
+// ── Pictures ──
+// I420 to RGBA, limited range, a row of luma at a time over the chroma both rows of a pair share.
+let is [1024]u8 as _clamp with mut;
+let is i64 as _clamp_ready with mut = 0;
+fn _clamp_init() as void {
+    if (_clamp_ready == 1) { return; }
+    let is i64 as i with mut = 0;
+    while (i < 1024) {
+        let is i64 as v = i - 384;
+        if (v < 0) { _clamp[i] = cast(u8, 0); }
+        else if (v > 255) { _clamp[i] = cast(u8, 255); }
+        else { _clamp[i] = cast(u8, v); }
+        i = i + 1;
+    }
+    _clamp_ready = 1;
+}
+fn _convert(f as *av.frame.Frame, out as *u8, space as i64) as void {
+    let is i64 as w = f.width;
+    let is i64 as h = f.height;
+    // BT.709 from 720 lines up, and when the stream says so; BT.601 under them.
+    let is i64 as rv with mut = 409;
+    let is i64 as gu with mut = 100;
+    let is i64 as gv with mut = 208;
+    let is i64 as bu with mut = 516;
+    if (space == 2 || h >= 720) { rv = 459; gu = 55; gv = 136; bu = 541; }
+    let is i64 as row with mut = 0;
+    while (row < h) {
+        let is *u8 as ys = cast(*u8, cast(i64, f.y) + row * f.stride_y);
+        let is *u8 as us = cast(*u8, cast(i64, f.u) + (row >> 1) * f.stride_u);
+        let is *u8 as vs = cast(*u8, cast(i64, f.v) + (row >> 1) * f.stride_v);
+        let is *u8 as o = cast(*u8, cast(i64, out) + row * w * 4);
+        let is i64 as x with mut = 0;
+        while (x < w) {
+            let is i64 as u = cast(i64, us[x >> 1]) - 128;
+            let is i64 as v = cast(i64, vs[x >> 1]) - 128;
+            let is i64 as cr = rv * v + 128;
+            let is i64 as cg = 128 - gu * u - gv * v;
+            let is i64 as cb = bu * u + 128;
+            let is i64 as stop with mut = x + 2;
+            if (stop > w) { stop = w; }
+            while (x < stop) {
+                let is i64 as yy = (cast(i64, ys[x]) - 16) * 298;
+                let is *u8 as px = cast(*u8, cast(i64, o) + x * 4);
+                px[0] = _clamp[((yy + cr) >> 8) + 384];
+                px[1] = _clamp[((yy + cg) >> 8) + 384];
+                px[2] = _clamp[((yy + cb) >> 8) + 384];
+                px[3] = cast(u8, 255);
+                x = x + 1;
+            }
+        }
+        row = row + 1;
+    }
+}
+// A free slot of the ring, as big as w by h by now; -1 when all of them are taken.
+fn _ring_take(pl as *Player, w as i64, h as i64) as i64 {
+    let is i64 as i with mut = 0;
+    while (i < RING) {
+        let is *Frame as f = &pl.ring[i];
+        if (f.state == 0) {
+            let is i64 as need = w * h * 4;
+            if (f.cap < need) {
+                _unmap(f.px, f.cap);
+                f.px = _map(need);
+                f.cap = need;
+                if (cast(i64, f.px) == 0) { f.cap = 0; return 0 - 1; }
+            }
+            f.w = w;
+            f.h = h;
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn _ring_used(pl as *Player) as i64 {
+    let is i64 as n with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < RING) {
+        if (pl.ring[i].state == 1) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+// ── What a decoder needs of memory, grown when a stream asks for more ──
+struct Vp9Mem {
+    work    as *u8;
+    work_n  as i64;
+    bufs    as [9]*u8;
+    caps    as [9]i64;
+    thr     as *u8;
+    thr_n   as i64;
+}
+let is i64 as VP9_WORKERS with imut = 4;
+fn _vp9_open(dec as *av.decode.Decoder, vm as *Vp9Mem, t as *av.codec.Track) as i64 {
+    let is i64 as w with mut = t.width;
+    let is i64 as h with mut = t.height;
+    if (w <= 0) { w = 1280; }
+    if (h <= 0) { h = 720; }
+    let is i64 as need = av.decode.decode_vp9_work_size(w, h);
+    if (need <= 0) { return need; }
+    vm.work = _map(need);
+    vm.work_n = need;
+    let is i64 as r with mut = av.decode.decode_vp9_bind(dec, vm.work, need);
+    if (r < 0) { return r; }
+    let is i64 as fsz = av.decode.decode_vp9_frame_size(w, h);
+    if (fsz <= 0) { return fsz; }
+    let is i64 as i with mut = 0;
+    while (i < 9) {
+        vm.bufs[i] = _map(fsz);
+        vm.caps[i] = fsz;
+        r = av.decode.decode_vp9_add_buffer(dec, vm.bufs[i], fsz);
+        if (r < 0) { return r; }
+        i = i + 1;
+    }
+    let is i64 as tsz = av.decode.decode_vp9_threads_work_size(w, h, VP9_WORKERS);
+    if (tsz > 0) {
+        vm.thr = _map(tsz);
+        vm.thr_n = tsz;
+        r = av.decode.decode_vp9_bind_threads(dec, vm.thr, tsz, VP9_WORKERS);
+        if (r < 0) { return r; }
+    }
+    return 0;
+}
+// After a receive said there is not enough: 1 when a block grew and the packet can go again.
+fn _vp9_grow(dec as *av.decode.Decoder, vm as *Vp9Mem) as i64 {
+    let is i64 as wneed = av.decode.decode_vp9_work_need(dec);
+    if (wneed < 0) { return wneed; }
+    if (wneed > vm.work_n) {
+        let is *u8 as p = _map(wneed);
+        if (cast(i64, p) == 0) { return av.errno.I_OOM; }
+        let is i64 as r = av.decode.decode_vp9_bind(dec, p, wneed);
+        if (r < 0) { _unmap(p, wneed); return r; }
+        _unmap(vm.work, vm.work_n);
+        vm.work = p;
+        vm.work_n = wneed;
+        return 1;
+    }
+    let is i64 as fneed = av.decode.decode_vp9_frame_need(dec);
+    if (fneed < 0) { return fneed; }
+    if (fneed > 0) {
+        let is i64 as idx = av.decode.decode_vp9_free_buffer(dec);
+        if (idx < 0 || idx >= 9) { return av.errno.I_NOMEM; }
+        if (fneed <= vm.caps[idx]) { return 0; }
+        let is *u8 as p = _map(fneed);
+        if (cast(i64, p) == 0) { return av.errno.I_OOM; }
+        let is i64 as r = av.decode.decode_vp9_replace_buffer(dec, idx, p, fneed);
+        if (r < 0) { _unmap(p, fneed); return r; }
+        _unmap(vm.bufs[idx], vm.caps[idx]);
+        vm.bufs[idx] = p;
+        vm.caps[idx] = fneed;
+        return 1;
+    }
+    let is i64 as tneed = av.decode.decode_vp9_threads_need(dec);
+    if (tneed < 0) { return tneed; }
+    if (tneed > vm.thr_n) {
+        let is *u8 as p = _map(tneed);
+        if (cast(i64, p) == 0) { return av.errno.I_OOM; }
+        let is i64 as r = av.decode.decode_vp9_bind_threads(dec, p, tneed, VP9_WORKERS);
+        if (r < 0) { _unmap(p, tneed); return r; }
+        _unmap(vm.thr, vm.thr_n);
+        vm.thr = p;
+        vm.thr_n = tneed;
+        return 1;
+    }
+    return 0;
+}
+fn _time_of(pts as i64, num as i64, den as i64) as i64 {
+    if (den == 0 || num == 0) { return pts; }
+    if (num == 1 && den == NS) { return pts; }
+    return cast(i64, cast(f64, pts) * cast(f64, num) * 1000000000.0 / cast(f64, den));
+}
+
+// ── The video thread ──
+// Where to start for the place sought: the last key frame at or before it. -1 until there is one.
+fn _video_start(s as *Store, t as i64) as i64 {
+    let is i64 as i with mut = _store_at(s, t + 1000000);
+    if (i >= s.n) { i = s.n; }
+    i = i - 1;
+    while (i >= 0) {
+        if (s.p[i].key == 1) { return i; }
+        i = i - 1;
+    }
+    // What is there starts after the place: as near as it can get, if it is near.
+    if (s.n > 0 && s.p[0].key == 1 && s.p[0].pts < t + 500000000) { return 0; }
+    return 0 - 1;
+}
+// Too far behind to get there by decoding: the last key frame already due, if there is one ahead.
+fn _video_jump(s as *Store, idx as i64, clock as i64) as i64 {
+    let is i64 as i with mut = _store_at(s, clock) - 1;
+    while (i > idx) {
+        if (s.p[i].key == 1) { return i; }
+        i = i - 1;
+    }
+    return 0 - 1;
+}
+fn _video_main(arg as i64) as i64 {
+    let is *Player as pl = cast(*Player, arg);
+    let is *Stream as st = &pl.v;
+    let is *av.decode.Decoder as dec = cast(*av.decode.Decoder, _map(sizeof(av.decode.Decoder)));
+    let is *av.decode.Output as out = cast(*av.decode.Output, _map(sizeof(av.decode.Output)));
+    let is *Vp9Mem as vm = cast(*Vp9Mem, _map(sizeof(Vp9Mem)));
+    let is i64 as opened with mut = 0;
+    let is i64 as buf_n with mut = 1048576;
+    let is *u8 as buf with mut = _map(buf_n);
+    let is av.packet.Packet as pkt with mut;
+    let is i64 as seen_gen with mut = 0 - 1;
+    let is i64 as target with mut = 0;
+    let is i64 as must_reset with mut = 0;
+    _clamp_init();
+    while (pl.quit == 0) {
+        sync.mutex_lock(&pl.lock);
+        if (seen_gen != pl.era) {
+            seen_gen = pl.era;
+            target = pl.target;
+            st.idx = 0 - 1;
+            must_reset = 1;
+            let is i64 as fi with mut = 0;
+            while (fi < RING) {
+                if (pl.ring[fi].state == 1) { pl.ring[fi].state = 0; }
+                fi = fi + 1;
+            }
+        }
+        if (st.have == 0 || (st.idx < 0 && st.st.n == 0)) {
+            sync.mutex_unlock(&pl.lock);
+            _sleep_ms(5);
+            continue;
+        }
+        if (st.idx < 0) {
+            st.idx = _video_start(&st.st, target);
+            if (st.idx < 0) {
+                sync.mutex_unlock(&pl.lock);
+                _sleep_ms(5);
+                continue;
+            }
+        }
+        if (st.idx >= st.st.n || _ring_used(pl) >= RING - 2) {
+            // Sought past the last picture, with no more coming: the last one is all there is.
+            if (st.idx >= st.st.n && pl.eos == 1 && pl.fresh == 1 && _ring_used(pl) == 0) {
+                pl.fresh = 0;
+                pl.fresh_up = 1;
+            }
+            sync.mutex_unlock(&pl.lock);
+            _sleep_ms(3);
+            continue;
+        }
+        let is i64 as clock = _clock_locked(pl);
+        if (pl.fresh == 0 && st.idx < st.st.n && st.st.p[st.idx].pts < clock - 400000000) {
+            let is i64 as j = _video_jump(&st.st, st.idx, clock);
+            if (j >= 0) {
+                pl.dropped = pl.dropped + j - st.idx;
+                st.idx = j;
+            }
+        }
+        let is *Pkt as sp = &st.st.p[st.idx];
+        if (sp.len + 64 > buf_n) {
+            _unmap(buf, buf_n);
+            buf_n = sp.len * 2 + 64;
+            buf = _map(buf_n);
+        }
+        _copy(buf, sp.data, sp.len);
+        av.packet.packet_set(&pkt, buf, sp.len, cast(i32, 0), sp.pts, sp.pts, sp.dur, sp.key);
+        let is i64 as pkt_pts = sp.pts;
+        let is i64 as pkt_dur = sp.dur;
+        st.idx = st.idx + 1;
+        let is i64 as gen_now = seen_gen;
+        sync.mutex_unlock(&pl.lock);
+
+        if (opened == 0) {
+            if (av.av_decode_open(dec, &st.track) < 0 || _vp9_open(dec, vm, &st.track) < 0) {
+                pl.verr = 1;
+                _sleep_ms(50);
+                continue;
+            }
+            opened = 1;
+            must_reset = 1;
+        }
+        if (must_reset == 1) {
+            av.av_decode_reset(dec);
+            av.av_decode_discard_until(dec, target);
+            must_reset = 0;
+        }
+        let is i64 as tries with mut = 0;
+        let is i64 as again with mut = 1;
+        while (again == 1 && tries < 6) {
+            again = 0;
+            tries = tries + 1;
+            let is i64 as sr = av.av_decode_send(dec, &pkt);
+            if (sr < 0) { pl.verr = pl.verr + 1; break; }
+            let is i64 as more with mut = 1;
+            while (more == 1) {
+                let is i64 as r = av.av_decode_receive(dec, out);
+                if (r == 0) { more = 0; }
+                else if (r == av.errno.I_NOMEM) {
+                    let is i64 as g = _vp9_grow(dec, vm);
+                    if (g == 1) { again = 1; }
+                    more = 0;
+                } else if (r < 0) {
+                    pl.verr = pl.verr + 1;
+                    more = 0;
+                } else if (out.kind == av.decode.OUTPUT_VIDEO) {
+                    let is i64 as t with mut = pkt_pts;
+                    if (out.pts_valid == 1) { t = _time_of(out.pts, out.timebase_num, out.timebase_den); }
+                    pl.decoded = pl.decoded + 1;
+                    sync.mutex_lock(&pl.lock);
+                    let is i64 as late = cast(i64, pl.fresh == 0 && t + 40000000 < _clock_locked(pl));
+                    let is i64 as slot with mut = 0 - 1;
+                    while (late == 0 && slot < 0 && pl.quit == 0 && pl.era == gen_now) {
+                        slot = _ring_take(pl, out.video.width, out.video.height);
+                        if (slot < 0) {
+                            sync.mutex_unlock(&pl.lock);
+                            _sleep_ms(3);
+                            sync.mutex_lock(&pl.lock);
+                        }
+                    }
+                    if (late == 1) { pl.dropped = pl.dropped + 1; }
+                    if (slot >= 0) { pl.ring[slot].state = 3; }
+                    sync.mutex_unlock(&pl.lock);
+                    if (slot >= 0) {
+                        _convert(&out.video, pl.ring[slot].px, out.color_space);
+                        sync.mutex_lock(&pl.lock);
+                        pl.ring[slot].pts = t;
+                        pl.ring[slot].dur = pkt_dur;
+                        if (pl.era == gen_now) {
+                            pl.ring[slot].state = 1;
+                            if (pl.audible == 0 && t + pkt_dur > pl.cap) { pl.cap = t + pkt_dur; }
+                        } else { pl.ring[slot].state = 0; }
+                        sync.mutex_unlock(&pl.lock);
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+// ── The audio thread ──
+let is i64 as _no_sound with mut = 0 - 1;
+fn _audio_start(s as *Store, t as i64, preroll as i64) as i64 {
+    let is i64 as i with mut = _store_at(s, t - preroll) - 1;
+    if (i < 0) { i = 0; }
+    if (s.n == 0 || s.p[i].pts > t + 500000000) { return 0 - 1; }
+    return i;
+}
+fn _audio_main(arg as i64) as i64 {
+    let is *Player as pl = cast(*Player, arg);
+    let is *Stream as st = &pl.a;
+    let is *av.decode.Decoder as dec = cast(*av.decode.Decoder, _map(sizeof(av.decode.Decoder)));
+    let is *av.decode.Output as out = cast(*av.decode.Output, _map(sizeof(av.decode.Output)));
+    let is i64 as opened with mut = 0;
+    let is i64 as buf_n with mut = 262144;
+    let is *u8 as buf with mut = _map(buf_n);
+    let is i64 as mix_n with mut = 262144;
+    let is *i16 as mix with mut = cast(*i16, _map(mix_n));
+    let is av.packet.Packet as pkt with mut;
+    let is i64 as seen_gen with mut = 0 - 1;
+    let is i64 as target with mut = 0;
+    let is i64 as must_reset with mut = 0;
+    let is output.Out as dev with mut;
+    output.none(&dev);
+    while (pl.quit == 0) {
+        sync.mutex_lock(&pl.lock);
+        if (seen_gen != pl.era) {
+            seen_gen = pl.era;
+            target = pl.target;
+            st.idx = 0 - 1;
+            must_reset = 1;
+            output.flush(&dev);
+        }
+        if (st.have == 0 || pl.playing == 0) {
+            sync.mutex_unlock(&pl.lock);
+            output.idle(&dev);
+            _sleep_ms(5);
+            continue;
+        }
+        if (st.idx < 0) {
+            st.idx = _audio_start(&st.st, target, 80000000 + st.track.seek_pre_roll);
+            if (st.idx < 0) {
+                sync.mutex_unlock(&pl.lock);
+                _sleep_ms(5);
+                continue;
+            }
+        }
+        if (st.idx >= st.st.n) {
+            // Nothing left, and nothing more coming: what is left of the time belongs to the
+            // video, which the clock now runs for alone.
+            if (pl.eos == 1 && pl.audible == 1) {
+                pl.audible = 0;
+                pl.base = _clock_locked(pl);
+                pl.at = _now();
+                pl.cap = pl.base;
+                if (pl.v.have == 1 && pl.v.last_end > pl.cap) { pl.cap = pl.v.last_end; }
+                pl.running = 1;
+            }
+            sync.mutex_unlock(&pl.lock);
+            _sleep_ms(5);
+            continue;
+        }
+        let is *Pkt as sp = &st.st.p[st.idx];
+        if (sp.len + 64 > buf_n) {
+            _unmap(buf, buf_n);
+            buf_n = sp.len * 2 + 64;
+            buf = _map(buf_n);
+        }
+        _copy(buf, sp.data, sp.len);
+        av.packet.packet_set(&pkt, buf, sp.len, cast(i32, 0), sp.pts, sp.pts, sp.dur, sp.key);
+        let is i64 as pkt_pts = sp.pts;
+        st.idx = st.idx + 1;
+        let is i64 as gen_now = seen_gen;
+        let is i64 as vol with mut = pl.volume;
+        if (pl.muted == 1) { vol = 0; }
+        let is f64 as rate = pl.rate;
+        sync.mutex_unlock(&pl.lock);
+
+        if (opened == 0) {
+            if (av.av_decode_open(dec, &st.track) < 0) {
+                pl.aerr = 1;
+                _sleep_ms(50);
+                continue;
+            }
+            opened = 1;
+            must_reset = 1;
+        }
+        if (must_reset == 1) {
+            av.av_decode_reset(dec);
+            av.av_decode_discard_until(dec, target);
+            must_reset = 0;
+        }
+        if (av.av_decode_send(dec, &pkt) < 0) { pl.aerr = pl.aerr + 1; continue; }
+        let is i64 as more with mut = 1;
+        while (more == 1 && pl.quit == 0) {
+            let is i64 as r = av.av_decode_receive(dec, out);
+            if (r <= 0) {
+                if (r < 0) { pl.aerr = pl.aerr + 1; }
+                more = 0;
+            } else if (out.kind == av.decode.OUTPUT_AUDIO && out.audio.count > 0) {
+                let is i64 as frames = out.audio.count;
+                let is i64 as ch = out.audio.channels;
+                let is i64 as hz = out.audio.rate;
+                let is i64 as t with mut = pkt_pts;
+                if (out.pts_valid == 1) { t = _time_of(out.pts, out.timebase_num, out.timebase_den); }
+                let is i64 as want = cast(i64, cast(f64, frames) / rate) + 2;
+                if (want * 4 > mix_n) {
+                    _unmap(cast(*u8, mix), mix_n);
+                    mix_n = want * 8;
+                    mix = cast(*i16, _map(mix_n));
+                }
+                // Always two channels at the rate it came, what a player's speed does included.
+                let is *i16 as from = cast(*i16, out.audio.data);
+                let is i64 as n with mut = 0;
+                let is f64 as pos with mut = 0.0;
+                while (cast(i64, pos) < frames) {
+                    let is i64 as k = cast(i64, pos) * ch;
+                    let is i64 as l = cast(i64, from[k]);
+                    let is i64 as r2 with mut = l;
+                    if (ch > 1) { r2 = cast(i64, from[k + 1]); }
+                    mix[n * 2] = cast(i16, (l * vol) >> 8);
+                    mix[n * 2 + 1] = cast(i16, (r2 * vol) >> 8);
+                    n = n + 1;
+                    pos = pos + rate;
+                }
+                output.ensure(&dev, hz);
+                output.write(&dev, cast(*u8, mix), n);
+                let is i64 as end = t + frames * NS / hz;
+                let is i64 as behind = cast(i64, cast(f64, output.latency_ns(&dev)) * rate);
+                sync.mutex_lock(&pl.lock);
+                if (pl.era == gen_now) {
+                    pl.audible = 1;
+                    pl.base = end - behind;
+                    if (pl.base < t && pl.running == 0) { pl.base = t; }
+                    pl.at = _now();
+                    pl.cap = end;
+                    pl.running = 1;
+                }
+                sync.mutex_unlock(&pl.lock);
+            }
+        }
+    }
+    output.close(&dev);
+    return 0;
+}
+
+// ── What comes in ──
+fn _store_add(pl as *Player, st as *Stream, data as *u8, n as i64, pts as i64, dur0 as i64, key as i64) as i64 {
+    let is *Store as s = &st.st;
+    if (_store_room(s) == 0) { return 0; }
+    if (s.cur == null || s.cur.used + n > s.cur.cap) {
+        let is *Chunk as old = s.cur;
+        s.cur = _chunk_new(n);
+        if (s.cur == null) { s.cur = old; return 0; }
+        if (old != null && old.live <= 0) { _unmap(old.mem, old.cap); }
+    }
+    let is *Chunk as c = s.cur;
+    let is *u8 as to = cast(*u8, cast(i64, c.mem) + c.used);
+    _copy(to, data, n);
+    c.used = c.used + n;
+    c.live = c.live + 1;
+    let is i64 as dur with mut = dur0;
+    let is i64 as at with mut = s.n;
+    if (s.n > 0 && s.p[s.n - 1].pts >= pts) {
+        // It goes back over what was there, and takes the place of what it covers.
+        at = _store_at(s, pts);
+        let is i64 as ends with mut = pts + dur;
+        if (dur <= 0) { ends = pts + 1; }
+        let is i64 as to_i with mut = at;
+        while (to_i < s.n && s.p[to_i].pts < ends) {
+            s.bytes = s.bytes - s.p[to_i].len;
+            _chunk_drop(s, s.p[to_i].chunk);
+            to_i = to_i + 1;
+        }
+        let is i64 as gone = to_i - at;
+        if (gone > 0) {
+            let is i64 as i with mut = to_i;
+            while (i < s.n) { s.p[i - gone] = s.p[i]; i = i + 1; }
+            s.n = s.n - gone;
+            if (st.idx >= to_i) { st.idx = st.idx - gone; }
+            else if (st.idx > at) { st.idx = at; }
+        }
+        let is i64 as j with mut = s.n;
+        while (j > at) { s.p[j] = s.p[j - 1]; j = j - 1; }
+        if (st.idx >= at && st.idx >= 0 && at < s.n) { st.idx = st.idx + 1; }
+    }
+    // A block says when it starts and seldom how long it lasts: what follows it says that.
+    if (at > 0 && s.p[at - 1].dur <= 0) {
+        let is i64 as d = pts - s.p[at - 1].pts;
+        if (d > 0 && d < 5 * NS) { s.p[at - 1].dur = d; st.last_dur = d; }
+    }
+    if (dur <= 0) { dur = st.last_dur; }
+    let is *Pkt as q = &s.p[at];
+    q.data = to;
+    q.len = n;
+    q.pts = pts;
+    q.dur = dur;
+    q.key = key;
+    q.chunk = c;
+    s.n = s.n + 1;
+    s.bytes = s.bytes + n;
+    if (pts + dur > st.last_end) { st.last_end = pts + dur; }
+    return 1;
+}
+fn _take_track(src as *Source, st as *Stream, t as *av.codec.Track, id as i64) as void {
+    if (st.have == 1) { return; }
+    _copy(cast(*u8, &st.track), cast(*u8, t), sizeof(av.codec.Track));
+    if (t.priv_len > 0) {
+        st.priv = _map(t.priv_len + 16);
+        _copy(st.priv, t.priv, t.priv_len);
+        st.track.priv = st.priv;
+    }
+    st.track.codec_id = cast(*u8, 0);
+    st.track.codec_id_len = 0;
+    st.source = id;
+    st.have = 1;
+}
+fn _source_open(s as *Source) as i64 {
+    let is i64 as r = av.av_open_stream(s.d, s.win, s.cap, 0 - 1, cast(i64, s.mse == 0));
+    s.vt = 0 - 1;
+    s.at = 0 - 1;
+    s.started = 0;
+    return r;
+}
+// Once the tracks are known: which of them are ours, and that threads can start.
+fn _source_tracks(s as *Source, id as i64) as void {
+    let is *Player as pl = s.pl;
+    let is i64 as n = av.av_track_count(s.d);
+    let is i64 as i with mut = 0;
+    sync.mutex_lock(&pl.lock);
+    while (i < n) {
+        let is *av.codec.Track as t = av.av_track(s.d, i);
+        if (t.kind == av.codec.TRACK_VIDEO && t.codec == av.codec.CODEC_VP9 && s.vt < 0) {
+            s.vt = i;
+            _take_track(s, &pl.v, t, id);
+        } else if (t.kind == av.codec.TRACK_AUDIO && s.at < 0 &&
+                   (t.codec == av.codec.CODEC_OPUS || t.codec == av.codec.CODEC_MP3)) {
+            s.at = i;
+            _take_track(s, &pl.a, t, id);
+        }
+        i = i + 1;
+    }
+    if (s.d.kind == av.demux.DEMUX_MATROSKA && s.d.mk.duration > 0.0) { pl.duration = cast(i64, s.d.mk.duration); }
+    // Sound alone has no picture to wait for.
+    if (s.mse == 0 && pl.v.have == 0 && pl.fresh == 1) { pl.fresh = 0; pl.fresh_up = 1; }
+    sync.mutex_unlock(&pl.lock);
+    _threads_up(pl);
+}
+fn _threads_up(pl as *Player) as void {
+    if (pl.started == 1) { return; }
+    pl.started = 1;
+    thread.spawn(&pl.vth, cast(*u8, fn_ptr(_video_main)), cast(i64, pl));
+    thread.spawn(&pl.ath, cast(*u8, fn_ptr(_audio_main)), cast(i64, pl));
+}
+// Every packet there is in what has come so far.
+fn _drain(s as *Source, id as i64) as i64 {
+    let is av.packet.Packet as pkt with mut;
+    let is *Player as pl = s.pl;
+    while (1 == 1) {
+        let is i64 as r = av.av_next(s.d, &pkt);
+        if (r == 1) {
+            if (s.started == 0) { s.started = 1; _source_tracks(s, id); }
+            let is i64 as tr = cast(i64, pkt.track);
+            if (tr == s.vt || tr == s.at) {
+                let is *av.codec.Track as t = av.av_track(s.d, tr);
+                let is i64 as pts = _time_of(pkt.pts, t.timebase_num, t.timebase_den) + s.off;
+                let is i64 as dur = _time_of(pkt.duration, t.timebase_num, t.timebase_den);
+                sync.mutex_lock(&pl.lock);
+                if (tr == s.vt) { _store_add(pl, &pl.v, pkt.data, pkt.len, pts, dur, pkt.keyframe); }
+                else { _store_add(pl, &pl.a, pkt.data, pkt.len, pts, dur, 1); }
+                sync.mutex_unlock(&pl.lock);
+            }
+            continue;
+        }
+        if (s.started == 0 && s.d.opening == 0 && av.av_track_count(s.d) > 0) { s.started = 1; _source_tracks(s, id); }
+        if (r == 0) { s.ended = 1; return 0; }
+        return r;
+    }
+    return 0;
+}
+fn _push(s as *Source, id as i64, data as *u8, n0 as i64) as i64 {
+    let is i64 as done with mut = 0;
+    while (done < n0) {
+        let is i64 as r = _drain(s, id);
+        if (r != av.errno.I_AGAIN) { return r; }
+        let is i64 as off with mut = 0;
+        let is *u8 as ptr with mut = cast(*u8, 0);
+        let is i64 as room with mut = 0;
+        let is i64 as w = av.av_want(s.d, &off, &ptr, &room);
+        if (w == av.errno.I_NOMEM) {
+            let is i64 as nc = s.cap * 2;
+            let is *u8 as nw = _map(nc);
+            if (cast(i64, nw) == 0) { return av.errno.I_OOM; }
+            let is i64 as gr = av.av_grow(s.d, nw, nc);
+            if (gr < 0) { _unmap(nw, nc); return gr; }
+            _unmap(s.win, s.cap);
+            s.win = nw;
+            s.cap = nc;
+            continue;
+        }
+        if (w < 0) { return w; }
+        let is i64 as k with mut = n0 - done;
+        if (k > room) { k = room; }
+        _copy(ptr, cast(*u8, cast(i64, data) + done), k);
+        av.av_commit(s.d, k);
+        done = done + k;
+    }
+    let is i64 as last = _drain(s, id);
+    if (last == av.errno.I_AGAIN) { return 0; }
+    return last;
+}
+// The size of a Segment says how far its file goes, and what is appended is not a file: it jumps
+// about and comes back. Told it has no size, it ends at nothing.
+fn _vint_len(b as i64) as i64 {
+    let is i64 as mask with mut = 128;
+    let is i64 as n with mut = 1;
+    while (n <= 8) {
+        if ((b & mask) != 0) { return n; }
+        mask = mask >> 1;
+        n = n + 1;
+    }
+    return 0;
+}
+fn _unsize_segment(p as *u8, n as i64) as void {
+    if (n < 8) { return; }
+    let is i64 as lz = _vint_len(cast(i64, p[4]));
+    if (lz == 0 || 4 + lz > n) { return; }
+    let is i64 as hsize with mut = cast(i64, p[4]) & (255 >> lz);
+    let is i64 as i with mut = 1;
+    while (i < lz) { hsize = (hsize << 8) | cast(i64, p[4 + i]); i = i + 1; }
+    let is i64 as seg = 4 + lz + hsize;
+    if (seg + 5 > n) { return; }
+    if (p[seg] != 24 || p[seg + 1] != 83 || p[seg + 2] != 128 || p[seg + 3] != 103) { return; }
+    let is i64 as ls = _vint_len(cast(i64, p[seg + 4]));
+    if (ls == 0 || seg + 4 + ls > n) { return; }
+    p[seg + 4] = cast(u8, (255 >> ls) | (128 >> (ls - 1)));
+    i = 1;
+    while (i < ls) { p[seg + 4 + i] = cast(u8, 255); i = i + 1; }
+}
+fn _starts_ebml(p as *u8, n as i64) as i64 {
+    return cast(i64, n >= 4 && p[0] == 26 && p[1] == 69 && p[2] == 223 && p[3] == 163);
+}
+// Up to the first Cluster: what has to go first after the parser is started over.
+fn _head_of(p as *u8, n as i64) as i64 {
+    let is i64 as i with mut = 0;
+    while (i + 4 <= n) {
+        if (p[i] == 31 && p[i + 1] == 67 && p[i + 2] == 182 && p[i + 3] == 117) { return i; }
+        i = i + 1;
+    }
+    return n;
+}
+fn _mse_feed(s as *Source, id as i64, data as *u8, n as i64) as i64 {
+    if (_starts_ebml(data, n) == 0) { return _push(s, id, data, n); }
+    let is i64 as head = _head_of(data, n);
+    if (head + 64 > s.init_n || cast(i64, s.init) == 0) {
+        _unmap(s.init, s.init_n);
+        s.init_n = head + 65536;
+        s.init = _map(s.init_n);
+        if (cast(i64, s.init) == 0) { s.init_n = 0; return av.errno.I_OOM; }
+    }
+    _copy(s.init, data, head);
+    _unsize_segment(s.init, head);
+    *cast(*i64, cast(i64, s.init) + s.init_n - 8) = head;
+    let is i64 as r0 = _source_open(s);
+    if (r0 < 0) { return r0; }
+    let is i64 as r = _push(s, id, s.init, head);
+    if (r < 0) { return r; }
+    return _push(s, id, cast(*u8, cast(i64, data) + head), n - head);
+}
+fn _mse_reset(s as *Source, id as i64) as i64 {
+    if (cast(i64, s.init) == 0) { return _source_open(s); }
+    let is i64 as r0 = _source_open(s);
+    if (r0 < 0) { return r0; }
+    let is i64 as head = *cast(*i64, cast(i64, s.init) + s.init_n - 8);
+    return _push(s, id, s.init, head);
+}
+
+// ── What a page's thread does each time round ──
+fn step(owner as *u8) as i64 {
+    let is i64 as changed with mut = 0;
+    let is i64 as id with mut = 0;
+    while (id < MAX_PLAYERS) {
+        let is *Player as pl = _players[id];
+        if (cast(i64, pl) != 0 && pl.owner == owner) {
+            sync.mutex_lock(&pl.lock);
+            let is i64 as now = _clock_locked(pl);
+            let is i64 as best with mut = 0 - 1;
+            let is i64 as i with mut = 0;
+            // The one the clock has reached, or for a place just sought, the first there is.
+            while (i < RING) {
+                let is *Frame as f = &pl.ring[i];
+                if (f.state == 1) {
+                    if (pl.fresh == 1) {
+                        if (best < 0 || f.pts < pl.ring[best].pts) { best = i; }
+                    } else if (f.pts <= now && (best < 0 || f.pts > pl.ring[best].pts)) { best = i; }
+                }
+                i = i + 1;
+            }
+            if (best >= 0) {
+                let is *Frame as f = &pl.ring[best];
+                i = 0;
+                while (i < RING) {
+                    let is *Frame as o = &pl.ring[i];
+                    if (i != best && (o.state == 2 || (o.state == 1 && o.pts < f.pts))) { o.state = 0; }
+                    i = i + 1;
+                }
+                f.state = 2;
+                if (pl.img.width != f.w || pl.img.height != f.h) { pl.sized = 1; }
+                pl.img.pixels = f.px;
+                pl.img.width = f.w;
+                pl.img.height = f.h;
+                pl.img.nat_w = cast(f64, f.w);
+                pl.img.nat_h = cast(f64, f.h);
+                pl.img.rev = pl.img.rev + 1;
+                pl.img.moved = 1;
+                if (pl.fresh == 1) { pl.fresh = 0; pl.fresh_up = 1; }
+                changed = 1;
+                // A stream with no sound starts its clock when it has something to show.
+                if (pl.audible == 0 && pl.a.have == 0 && pl.playing == 1 && pl.running == 0) {
+                    pl.running = 1;
+                    pl.base = f.pts;
+                    if (pl.base < pl.target) { pl.base = pl.target; }
+                    pl.at = _now();
+                    if (f.pts + f.dur > pl.cap) { pl.cap = f.pts + f.dur; }
+                }
+            }
+            sync.mutex_unlock(&pl.lock);
+        }
+        id = id + 1;
+    }
+    return changed;
+}
+// Whether anything of the page's is playing, and so whether a timer has to keep running.
+fn moving(owner as *u8) as i64 {
+    let is i64 as id with mut = 0;
+    while (id < MAX_PLAYERS) {
+        let is *Player as pl = _players[id];
+        if (cast(i64, pl) != 0 && pl.owner == owner && (pl.playing == 1 || (pl.fresh == 1 && pl.v.st.n > 0))) { return 1; }
+        id = id + 1;
+    }
+    return 0;
+}
+// Pictures whose textures have to go before their pixels do.
+let is [64]*dl.Image as _gone with mut;
+let is i64 as _gone_n with mut = 0;
+fn first_gone() as *dl.Image {
+    if (_gone_n == 0) { return cast(*dl.Image, 0); }
+    return _gone[_gone_n - 1];
+}
+fn drop_gone() as void {
+    if (_gone_n == 0) { return; }
+    _gone_n = _gone_n - 1;
+    _free_player(cast(*Player, _gone[_gone_n]));
+}
+fn _free_player(pl as *Player) as void {
+    let is i64 as i with mut = 0;
+    while (i < RING) { _unmap(pl.ring[i].px, pl.ring[i].cap); i = i + 1; }
+    _store_free(&pl.v.st);
+    _store_free(&pl.a.st);
+    _unmap(cast(*u8, pl.v.st.p), pl.v.st.cap * sizeof(Pkt));
+    _unmap(cast(*u8, pl.a.st.p), pl.a.st.cap * sizeof(Pkt));
+}
+fn _close(id as i64) as void {
+    let is *Player as pl = _players[id];
+    if (cast(i64, pl) == 0) { return; }
+    _players[id] = cast(*Player, 0);
+    pl.quit = 1;
+    pl.img.width = 0;
+    pl.img.height = 0;
+    if (pl.started == 1) {
+        thread.join(&pl.vth);
+        thread.join(&pl.ath);
+    }
+    let is i64 as s with mut = 0;
+    while (s < MAX_SOURCES) {
+        let is *Source as x = _sources[s];
+        if (cast(i64, x) != 0 && x.pl == pl) { _source_close(s); }
+        s = s + 1;
+    }
+    if (pl.node != null && pl.node.media == cast(*u8, pl)) { pl.node.media = cast(*u8, 0); }
+    if (_gone_n < 64) { _gone[_gone_n] = &pl.img; _gone_n = _gone_n + 1; }
+}
+fn _source_close(id as i64) as void {
+    let is *Source as x = _sources[id];
+    if (cast(i64, x) == 0) { return; }
+    _sources[id] = cast(*Source, 0);
+    _unmap(x.win, x.cap);
+    _unmap(x.init, x.init_n);
+    _unmap(cast(*u8, x.d), sizeof(av.demux.Demux));
+    _unmap(cast(*u8, x), sizeof(Source));
+}
+fn page_gone(owner as *u8) as void {
+    let is i64 as id with mut = 0;
+    while (id < MAX_PLAYERS) {
+        let is *Player as pl = _players[id];
+        if (cast(i64, pl) != 0 && pl.owner == owner) { _close(id); }
+        id = id + 1;
+    }
+}
+
+// What the network brings a source directly, not by way of a script: a video from another origin
+// plays without its bytes being any script's to read.
+fn net_head(id as i64, status as i64) as void {
+    let is *Source as s = _source(id);
+    if (cast(i64, s) != 0 && status == 200) { s.skip = s.want; }
+}
+fn net_part(id as i64, data as *u8, n0 as i64) as i64 {
+    let is *Source as s = _source(id);
+    if (cast(i64, s) == 0) { return 0; }
+    let is *u8 as p with mut = data;
+    let is i64 as n with mut = n0;
+    if (s.skip > 0) {
+        let is i64 as k with mut = s.skip;
+        if (k > n) { k = n; }
+        s.skip = s.skip - k;
+        p = cast(*u8, cast(i64, p) + k);
+        n = n - k;
+    }
+    if (n <= 0) { return 0; }
+    let is i64 as r = _push(s, id, p, n);
+    if (r < 0) { s.failed = r; }
+    return r;
+}
+fn _info_source(s as *Source, o as *f64) as void { o[0] = cast(f64, s.failed); o[1] = cast(f64, s.ended); }
+
+// ── The ops a script has ──
+let is i64 as OP_OPEN with imut = 1;       // (node) a player's number
+let is i64 as OP_CLOSE with imut = 2;      // (player)
+let is i64 as OP_SOURCE with imut = 3;     // (player, is_mse) a source's number
+let is i64 as OP_FEED with imut = 4;       // (source, -, bytes) 0, or what went wrong
+let is i64 as OP_WANT with imut = 5;       // (source) the file offset it wants next
+let is i64 as OP_END with imut = 6;        // (source) nothing more is coming
+let is i64 as OP_PLAY with imut = 7;       // (player, 1 or 0)
+let is i64 as OP_SEEK with imut = 8;       // (player, ns)
+let is i64 as OP_INFO with imut = 9;       // (player, -, Float64Array)
+let is i64 as OP_RANGES with imut = 10;    // (player, kind + 2 * source, Float64Array) how many
+let is i64 as OP_VOLUME with imut = 11;    // (player, 0..256, or -1 to mute, -2 to unmute)
+let is i64 as OP_RATE with imut = 12;      // (player, rate * 1000)
+let is i64 as OP_REMOVE with imut = 13;    // (source, -, [from ns, to ns])
+let is i64 as OP_RESET with imut = 14;     // (source) as abort() has it
+let is i64 as OP_OFFSET with imut = 15;    // (source, ns) as timestampOffset
+let is i64 as OP_SRC_SEEK with imut = 16;  // (source, ns) the demuxer goes there and forgets
+let is i64 as OP_MSE_END with imut = 17;   // (player, 1 or 0) as endOfStream
+let is i64 as OP_SRC_CLOSE with imut = 18; // (source)
+let is i64 as OP_POSTER with imut = 19;    // (player, -, RGBA + width, height in the last 16 bytes)
+let is i64 as OP_EVICT with imut = 20;     // (player, ns) what lies before it goes, if much has gathered
+
+fn _open(node as *dom.Node, owner as *u8) as i64 {
+    let is i64 as id with mut = 0;
+    while (id < MAX_PLAYERS && cast(i64, _players[id]) != 0) { id = id + 1; }
+    if (id >= MAX_PLAYERS) { return 0 - 1; }
+    let is *Player as pl = cast(*Player, _map(sizeof(Player)));
+    if (cast(i64, pl) == 0) { return 0 - 1; }
+    pl.node = node;
+    pl.owner = owner;
+    pl.rate = 1.0;
+    pl.volume = 256;
+    pl.fresh = 1;
+    pl.v.kind = KIND_VIDEO;
+    pl.a.kind = KIND_AUDIO;
+    pl.v.idx = 0 - 1;
+    pl.a.idx = 0 - 1;
+    pl.v.last_dur = 33000000;
+    pl.a.last_dur = 20000000;
+    pl.img.live = 1;
+    pl.img.sized = 1;
+    pl.img.keeps_shape = 1;
+    pl.img.rev = 1;
+    _players[id] = pl;
+    node.media = cast(*u8, pl);
+    return id;
+}
+fn _add_source(pid as i64, mse as i64) as i64 {
+    let is *Player as pl = _player(pid);
+    if (cast(i64, pl) == 0) { return 0 - 1; }
+    let is i64 as id with mut = 0;
+    while (id < MAX_SOURCES && cast(i64, _sources[id]) != 0) { id = id + 1; }
+    if (id >= MAX_SOURCES) { return 0 - 1; }
+    let is *Source as s = cast(*Source, _map(sizeof(Source)));
+    if (cast(i64, s) == 0) { return 0 - 1; }
+    s.pl = pl;
+    s.mse = mse;
+    s.cap = WINDOW;
+    s.win = _map(s.cap);
+    s.d = cast(*av.demux.Demux, _map(sizeof(av.demux.Demux)));
+    if (cast(i64, s.win) == 0 || cast(i64, s.d) == 0) { return 0 - 1; }
+    _source_open(s);
+    _sources[id] = s;
+    return id;
+}
+fn _remove_range(pl as *Player, st as *Stream, from as i64, to as i64) as void {
+    let is *Store as s = &st.st;
+    let is i64 as a = _store_at(s, from);
+    let is i64 as b = _store_at(s, to);
+    if (b <= a) { return; }
+    let is i64 as i with mut = a;
+    while (i < b) {
+        s.bytes = s.bytes - s.p[i].len;
+        _chunk_drop(s, s.p[i].chunk);
+        i = i + 1;
+    }
+    let is i64 as gone = b - a;
+    i = b;
+    while (i < s.n) { s.p[i - gone] = s.p[i]; i = i + 1; }
+    s.n = s.n - gone;
+    if (st.idx >= b) { st.idx = st.idx - gone; }
+    else if (st.idx > a) { st.idx = a; }
+    st.last_end = 0;
+    if (s.n > 0) { st.last_end = s.p[s.n - 1].pts + s.p[s.n - 1].dur; }
+}
+// Time ranges into out as start, end pairs, in nanoseconds. The number of ranges.
+fn _ranges(st as *Stream, out as *f64, room as i64) as i64 {
+    let is *Store as s = &st.st;
+    let is i64 as n with mut = 0;
+    let is i64 as i with mut = 0;
+    if (s.n == 0 || room < 2) { return 0; }
+    let is i64 as start with mut = s.p[0].pts;
+    let is i64 as end with mut = start + s.p[0].dur;
+    i = 1;
+    while (i < s.n) {
+        let is *Pkt as q = &s.p[i];
+        // What a frame or two is missing from does not count as a hole.
+        if (q.pts > end + 250000000) {
+            if (n * 2 + 2 <= room) { out[n * 2] = cast(f64, start); out[n * 2 + 1] = cast(f64, end); n = n + 1; }
+            start = q.pts;
+        }
+        end = q.pts + q.dur;
+        i = i + 1;
+    }
+    if (n * 2 + 2 <= room) { out[n * 2] = cast(f64, start); out[n * 2 + 1] = cast(f64, end); n = n + 1; }
+    return n;
+}
+// info: clock, width, height, duration, ended, has video, has audio, fresh picture shown, size
+// changed, decoded, dropped, errors, bytes held, end of video, end of audio, running.
+fn _info(pl as *Player, o as *f64, n as i64, take as i64) as i64 {
+    if (n < 16) { return 0; }
+    sync.mutex_lock(&pl.lock);
+    let is i64 as t = _clock_locked(pl);
+    o[0] = cast(f64, t);
+    o[1] = cast(f64, pl.img.width);
+    o[2] = cast(f64, pl.img.height);
+    o[3] = cast(f64, pl.duration);
+    let is i64 as vend = pl.v.last_end;
+    let is i64 as aend = pl.a.last_end;
+    let is i64 as last with mut = vend;
+    if (aend > last) { last = aend; }
+    o[4] = cast(f64, cast(i64, pl.eos == 1 && t + 30000000 >= last));
+    o[5] = cast(f64, pl.v.have);
+    o[6] = cast(f64, pl.a.have);
+    o[7] = cast(f64, pl.fresh_up);
+    o[8] = cast(f64, pl.sized);
+    // Only the one looking at it each time round takes the news.
+    if (take == 1) { pl.fresh_up = 0; pl.sized = 0; }
+    o[9] = cast(f64, pl.decoded);
+    o[10] = cast(f64, pl.dropped);
+    o[11] = cast(f64, pl.verr + pl.aerr);
+    o[12] = cast(f64, pl.v.st.bytes + pl.a.st.bytes);
+    o[13] = cast(f64, vend);
+    o[14] = cast(f64, aend);
+    o[15] = cast(f64, pl.running);
+    sync.mutex_unlock(&pl.lock);
+    return 1;
+}
+// q: 0 the player or source or node, 1 a number, 2 bytes, 3 how many of them.
+fn op(which as i64, q as *i64, owner as *u8) as i64 {
+    if (which == OP_OPEN) { return _open(cast(*dom.Node, q[0]), owner); }
+    if (which == OP_SOURCE) { return _add_source(q[0], q[1]); }
+    if (which == OP_CLOSE) { _close(q[0]); return 0; }
+    if (which == OP_FEED || which == OP_WANT || which == OP_END || which == OP_REMOVE || which == OP_RESET ||
+        which == OP_OFFSET || which == OP_SRC_SEEK || which == OP_SRC_CLOSE) {
+        let is *Source as s = _source(q[0]);
+        if (cast(i64, s) == 0) { return 0 - 1; }
+        if (which == OP_FEED) {
+            if (s.mse == 1) { return _mse_feed(s, q[0], cast(*u8, q[2]), q[3]); }
+            return _push(s, q[0], cast(*u8, q[2]), q[3]);
+        }
+        if (which == OP_WANT) {
+            let is i64 as off with mut = 0;
+            let is *u8 as ptr with mut = cast(*u8, 0);
+            let is i64 as room with mut = 0;
+            let is i64 as r = _drain(s, q[0]);
+            if (r != av.errno.I_AGAIN) { return 0 - 1; }
+            let is i64 as w = av.av_want(s.d, &off, &ptr, &room);
+            if (w < 0 && w != av.errno.I_NOMEM) { return 0 - 1; }
+            s.want = off;
+            s.skip = 0;
+            return off;
+        }
+        if (which == OP_END) {
+            let is i64 as off with mut = 0;
+            let is *u8 as ptr with mut = cast(*u8, 0);
+            let is i64 as room with mut = 0;
+            let is i64 as r = _drain(s, q[0]);
+            if (r == av.errno.I_AGAIN) {
+                av.av_want(s.d, &off, &ptr, &room);
+                av.av_commit(s.d, 0);
+                _drain(s, q[0]);
+            }
+            sync.mutex_lock(&s.pl.lock);
+            s.pl.eos = 1;
+            sync.mutex_unlock(&s.pl.lock);
+            return 0;
+        }
+        if (which == OP_RESET) { return _mse_reset(s, q[0]); }
+        if (which == OP_REMOVE && q[3] < 16) { return s.failed; }
+        if (which == OP_OFFSET) { s.off = q[1]; return 0; }
+        if (which == OP_SRC_CLOSE) { _source_close(q[0]); return 0; }
+        if (which == OP_SRC_SEEK) {
+            sync.mutex_lock(&s.pl.lock);
+            _store_free(&s.pl.v.st);
+            _store_free(&s.pl.a.st);
+            s.pl.v.idx = 0 - 1;
+            s.pl.a.idx = 0 - 1;
+            s.pl.v.last_end = 0;
+            s.pl.a.last_end = 0;
+            s.pl.eos = 0;
+            sync.mutex_unlock(&s.pl.lock);
+            return av.av_seek(s.d, q[1], 0 - 1);
+        }
+        // OP_REMOVE, on the stream or streams the source feeds.
+        let is *i64 as range = cast(*i64, q[2]);
+        let is *f64 as fr = cast(*f64, range);
+        let is i64 as from = cast(i64, fr[0]);
+        let is i64 as to = cast(i64, fr[1]);
+        sync.mutex_lock(&s.pl.lock);
+        if (s.vt >= 0 || s.pl.v.source == q[0]) { _remove_range(s.pl, &s.pl.v, from, to); }
+        if (s.at >= 0 || s.pl.a.source == q[0]) { _remove_range(s.pl, &s.pl.a, from, to); }
+        sync.mutex_unlock(&s.pl.lock);
+        return 0;
+    }
+    let is *Player as pl = _player(q[0]);
+    if (cast(i64, pl) == 0) { return 0 - 1; }
+    if (which == OP_INFO) { return _info(pl, cast(*f64, q[2]), q[3] / 8, q[1]); }
+    if (which == OP_RANGES) {
+        let is i64 as kind = q[1] & 1;
+        let is i64 as sid = (q[1] >> 1) - 1;
+        let is *Stream as st with mut = &pl.v;
+        if (kind == 1) { st = &pl.a; }
+        if (st.have == 0 || (sid >= 0 && st.source != sid)) { return 0; }
+        sync.mutex_lock(&pl.lock);
+        let is i64 as n = _ranges(st, cast(*f64, q[2]), q[3] / 8);
+        sync.mutex_unlock(&pl.lock);
+        return n;
+    }
+    sync.mutex_lock(&pl.lock);
+    if (which == OP_PLAY) {
+        if (q[1] == 1 && pl.playing == 0) {
+            pl.playing = 1;
+            pl.at = _now();
+            // With no sound to set it, the clock runs as far as there are pictures for.
+            if (pl.a.have == 0) {
+                pl.running = 1;
+                pl.cap = pl.base;
+                let is i64 as ri with mut = 0;
+                while (ri < RING) {
+                    let is *Frame as rf = &pl.ring[ri];
+                    if (rf.state == 1 && rf.pts + rf.dur > pl.cap) { pl.cap = rf.pts + rf.dur; }
+                    ri = ri + 1;
+                }
+            }
+        } else if (q[1] == 0 && pl.playing == 1) {
+            pl.base = _clock_locked(pl);
+            pl.playing = 0;
+            pl.running = 0;
+            pl.cap = pl.base;
+            pl.audible = 0;
+        }
+    } else if (which == OP_SEEK) {
+        pl.target = q[1];
+        pl.era = pl.era + 1;
+        pl.base = q[1];
+        pl.at = _now();
+        pl.cap = q[1];
+        pl.running = 0;
+        pl.audible = 0;
+        pl.fresh = 1;
+        if (pl.a.have == 0 && pl.playing == 1) { pl.running = 1; }
+        if (pl.v.have == 0 && pl.a.have == 1) { pl.fresh = 0; pl.fresh_up = 1; }
+    } else if (which == OP_VOLUME) {
+        if (q[1] == 0 - 1) { pl.muted = 1; }
+        else if (q[1] == 0 - 2) { pl.muted = 0; }
+        else { pl.volume = q[1]; }
+    } else if (which == OP_RATE) {
+        pl.base = _clock_locked(pl);
+        pl.at = _now();
+        pl.rate = cast(f64, q[1]) / 1000.0;
+    } else if (which == OP_MSE_END) {
+        pl.eos = q[1];
+    } else if (which == OP_EVICT) {
+        if (pl.v.st.bytes + pl.a.st.bytes > 209715200) {
+            _remove_range(pl, &pl.v, 0, q[1]);
+            _remove_range(pl, &pl.a, 0, q[1]);
+        }
+    } else if (which == OP_POSTER) {
+        let is i64 as bytes_n = q[3];
+        if (bytes_n > 16) {
+            let is *i64 as size = cast(*i64, cast(i64, q[2]) + bytes_n - 16);
+            let is i64 as w = size[0];
+            let is i64 as h = size[1];
+            if (w > 0 && h > 0 && w * h * 4 + 16 == bytes_n && pl.img.width == 0) {
+                let is i64 as slot = _ring_take(pl, w, h);
+                if (slot >= 0) {
+                    _copy(pl.ring[slot].px, cast(*u8, q[2]), w * h * 4);
+                    pl.ring[slot].state = 2;
+                    pl.img.pixels = pl.ring[slot].px;
+                    pl.img.width = w;
+                    pl.img.height = h;
+                    pl.img.nat_w = cast(f64, w);
+                    pl.img.nat_h = cast(f64, h);
+                    pl.img.rev = pl.img.rev + 1;
+                    pl.img.moved = 1;
+                    pl.sized = 1;
+                }
+            }
+        }
+    }
+    sync.mutex_unlock(&pl.lock);
+    return 0;
+}

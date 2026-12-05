@@ -1,0 +1,76 @@
+<!DOCTYPE html><html><body><pre id="out"></pre><div id="w"></div><script>
+var L=[],pend=[],log=function(s){L.push(s)};
+var near=function(a,b,d){return Math.abs(a-b)<=d};
+var wait=function(el,t,ms){return new Promise(function(ok,no){var to=setTimeout(function(){no(new Error("no "+t+" rs="+el.readyState+" cur="+el.currentTime+" err="+(el.error&&el.error.code)))},ms||15000);el.addEventListener(t,function f(){el.removeEventListener(t,f);clearTimeout(to);ok()})})};
+var sleep=function(ms){return new Promise(function(ok){setTimeout(ok,ms)})};
+var v0=document.createElement("video");
+log("types: "+['video/webm; codecs="vp9, opus"','video/webm; codecs="vp09.00.10.08"','video/webm; codecs="vp09.02.10.10"','video/webm; codecs="vp8"','video/webm','video/mp4; codecs="avc1.42E01E"','audio/mpeg','audio/ogg; codecs=opus','audio/webm; codecs="opus"','audio/flac','text/plain'].map(function(t){return v0.canPlayType(t)||"-"}).join());
+log("mse: "+['video/webm; codecs="vp9"','video/webm; codecs="vp09.00.51.08.01.01.01.01.00"; width=3840','video/webm; codecs="vp09.00.10.08"; width=1280','video/mp4; codecs="avc1.42E01E"','video/webm; codecs="av01.0.05M.08"','audio/webm; codecs="opus"','audio/mpeg'].map(function(t){return MediaSource.isTypeSupported(t)}).join());
+log("errors: "+MediaError.MEDIA_ERR_DECODE+" "+typeof TimeRanges+" "+Object.prototype.toString.call(new MediaSource)+" "+new MediaSource().readyState);
+var plain=function(){
+  var v=document.createElement("video"),seen=[];
+  ["loadstart","durationchange","loadedmetadata","loadeddata","canplay","play","playing","seeking","seeked","pause","ended"].forEach(function(t){v.addEventListener(t,function(){if(seen.indexOf(t)<0)seen.push(t)})});
+  v.muted=true;
+  document.getElementById("w").appendChild(v);
+  var m=wait(v,"loadedmetadata");
+  v.src="seek_av.webm";
+  return m.then(function(){
+    log("meta: "+v.videoWidth+"x"+v.videoHeight+" dur "+near(v.duration,6.008,0.05)+" rs>=1 "+(v.readyState>=1));
+    return wait(v,"canplay")}).then(function(){
+    var box=v.getBoundingClientRect();
+    log("box: "+box.width+"x"+box.height);
+    var p=v.play();
+    return p.then(function(){return sleep(1200)})}).then(function(){
+    log("plays: "+(v.currentTime>0.4&&v.currentTime<3)+" paused "+v.paused+" q "+(v.getVideoPlaybackQuality().totalVideoFrames>0));
+    var s=wait(v,"seeked");v.currentTime=5;return s}).then(function(){
+    log("seek: "+near(v.currentTime,5,0.6)+" seeking "+v.seeking);
+    return wait(v,"ended",8000)}).then(function(){
+    log("ended: "+v.ended+" paused "+v.paused+" near "+near(v.currentTime,6.008,0.2));
+    log("events: "+seen.join());
+    v.remove()});
+};
+var mse=function(){
+  var v=document.createElement("video"),ms=new MediaSource,up=[];
+  v.muted=true;
+  document.getElementById("w").appendChild(v);
+  v.src=URL.createObjectURL(ms);
+  var bytes;
+  return wait(ms,"sourceopen").then(function(){
+    log("ms-open: "+ms.readyState+" "+isNaN(ms.duration));
+    return fetch("seek_av.webm").then(function(r){return r.arrayBuffer()})}).then(function(b){
+    bytes=new Uint8Array(b);
+    var sb=ms.addSourceBuffer('video/webm; codecs="vp9,opus"');
+    ["updatestart","update","updateend"].forEach(function(t){sb.addEventListener(t,function(){up.push(t)})});
+    var cut=20000,e=wait(sb,"updateend");
+    sb.appendBuffer(bytes.subarray(0,cut));
+    log("updating: "+sb.updating);
+    return e.then(function(){
+      log("after-part: "+(sb.buffered.length>0)+" "+up.join());
+      var e2=wait(sb,"updateend");sb.appendBuffer(bytes.subarray(cut));return e2}).then(function(){
+      log("buffered: "+sb.buffered.length+" "+near(sb.buffered.end(0),6,0.3));
+      ms.duration=6;
+      ms.endOfStream();
+      log("ended-state: "+ms.readyState+" "+near(ms.duration,6,0.1));
+      return wait(v,"canplay")}).then(function(){
+      return v.play()}).then(function(){return sleep(700)}).then(function(){
+      log("mse-plays: "+(v.currentTime>0.2)+" "+v.videoWidth);
+      var s=wait(v,"seeked");v.currentTime=4;return s}).then(function(){
+      log("mse-seek: "+near(v.currentTime,4,0.6)+" "+(v.buffered.length>0));
+      var e3=wait(sb,"updateend");
+      sb.remove(0,1);
+      return e3}).then(function(){
+      log("removed: "+(sb.buffered.start(0)>=0.9));
+      v.pause();v.removeAttribute("src");v.load();
+      log("closed: "+ms.readyState)})});
+};
+var audio=function(){
+  var a=new Audio("seek_cbr.mp3");
+  a.muted=true;
+  var m=wait(a,"canplay");
+  return m.then(function(){return a.play()}).then(function(){return sleep(500)}).then(function(){
+    log("mp3: "+(a.currentTime>0.1)+" video "+(a.videoWidth===undefined));
+    a.pause();
+    var bad=new Audio("nothing-here.mp3"),e=wait(bad,"error");return e.then(function(){log("missing: "+bad.error.code+" "+bad.networkState)})});
+};
+plain().then(mse).then(audio).catch(function(e){log("FAILED "+e.message)}).then(function(){document.getElementById("out").textContent=L.join("\n")});
+</script></body></html>

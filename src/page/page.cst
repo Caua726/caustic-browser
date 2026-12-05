@@ -41,6 +41,7 @@ use "../loader/url.cst" as url;
 use "../paint/display_list.cst" as dl;
 use "../paint/canvas2d.cst" as canvas2d;
 use "../paint/paint.cst" as paint;
+use "../media/player.cst" as media;
 
 let is i64 as MAX_URL     with imut = 8192;
 let is i64 as MAX_TITLE   with imut = 256;
@@ -210,6 +211,7 @@ fn _copy_url(to as *u8, from as *u8) as void {
 fn unload(p as *Page) as void {
     _drop_frames(p);
     canvas2d.page_gone(cast(*u8, p));
+    media.page_gone(cast(*u8, p));
     if (p.started == 0) { return; }
     forms.files_forget(&p.doc);
     let is *Loaded as l with mut = p.images;
@@ -1583,6 +1585,8 @@ fn _js_fetch(user as *u8, info as *i64) as i64 {
     }
     ty[tn] = cast(u8, 0);
     _asking(p, fetcher.D_EMPTY);
+    fetcher.next_media = info[13] >> 8;
+    info[13] = info[13] & 255;
     if (info[14] == 1) {
         let is *fetcher.Job as sj = fetcher.script_now(cast(*u8, p), p.era, TAG_FETCH, cast(*u8, info[0]), cast(*u8, &abs), cast(*u8, &m), cast(*u8, &ty), info[3], cast(*u8, info[4]), info[5], cast(*u8, info[10]), info[11], info[12], info[13]);
         info[24] = cast(i64, sj);
@@ -1795,8 +1799,14 @@ fn _net_note(what as *u8, u as *u8, status as i64) as void {
     syscall(1, 2, cast(i64, &t) + i, 24 - i);
 }
 // A script's request still going: its head, if that is new, and what has come since.
-fn fetch_part(p as *Page, j as *fetcher.Job, head as i64, data as *u8, n as i64) as void {
+fn fetch_part(p as *Page, j as *fetcher.Job, head as i64, data as *u8, n0 as i64) as void {
     if (p.js_done == 0) { return; }
+    let is i64 as n with mut = n0;
+    if (j.media > 0) {
+        if (head == 1) { media.net_head(j.media - 1, j.r.status); }
+        if (n > 0) { media.net_part(j.media - 1, data, n); }
+        n = 0;
+    }
     _js_own(p);
     jshost.dirty = 0;
     let is [6]i64 as more;
@@ -1809,7 +1819,7 @@ fn fetch_part(p as *Page, j as *fetcher.Job, head as i64, data as *u8, n as i64)
         more[3] = cast(i64, &j.r.final);
         more[4] = 0;
         more[5] = 1;
-        if (cast(i64, j.r.rhead) == 0) { more[1] = cast(i64, ""); more[2] = 0; }
+        if (cast(i64, j.r.rhead) == 0 || j.media > 0) { more[1] = cast(i64, ""); more[2] = 0; }
         jshost.deliver(&p.doc, p.js_done, cast(i64, j.data), j.r.status, "", 0, cast(*i64, &more));
     }
     if (n > 0) {
@@ -1843,6 +1853,11 @@ fn _fetch_arrived(p as *Page, j as *fetcher.Job) as void {
     let is *u8 as data with mut = j.r.data;
     let is i64 as n with mut = j.r.len;
     if (j.ok == 0 || cast(i64, data) == 0) { data = ""; n = 0; }
+    if (j.media > 0) {
+        if (n > 0 && j.r.head_sent == 0) { media.net_head(j.media - 1, st); media.net_part(j.media - 1, data, n); }
+        data = "";
+        n = 0;
+    }
     let is [6]i64 as more;
     more[0] = cast(i64, &j.r.ctype);
     more[1] = cast(i64, j.r.rhead);
@@ -1850,7 +1865,7 @@ fn _fetch_arrived(p as *Page, j as *fetcher.Job) as void {
     more[3] = cast(i64, &j.r.final);
     more[4] = j.opaque;
     more[5] = 0;
-    if (j.ok == 0 || cast(i64, j.r.rhead) == 0) { more[1] = cast(i64, ""); more[2] = 0; }
+    if (j.ok == 0 || cast(i64, j.r.rhead) == 0 || j.media > 0) { more[1] = cast(i64, ""); more[2] = 0; }
     jshost.deliver(&p.doc, p.js_done, cast(i64, j.data), st, data, n, cast(*i64, &more));
     _js_sheets(p);
     if (jshost.dirty != 0) { _load_images(p); _img_fire(p); }
@@ -2203,6 +2218,12 @@ fn moving(p as *Page) as i64 {
     if (p.loaded == 0) { return 0; }
     if (css_moving(p) == 1) { return 1; }
     if (anim.active(&p.motion) == 1) { return 1; }
+    if (media.moving(cast(*u8, p)) == 1) { return 1; }
+    let is *Frame as fr with mut = p.frames;
+    while (fr != null) {
+        if (fr.worker == 0 && moving(fr.pg) == 1) { return 1; }
+        fr = fr.next;
+    }
     return _has_moving_image(p);
 }
 
@@ -2235,6 +2256,12 @@ fn images_step(p as *Page) as i64 {
     while (l != null) {
         if (l.ok == 1 && image.step(&l.img, now) == 1) { changed = 1; }
         l = l.next;
+    }
+    if (media.step(cast(*u8, p)) == 1) { changed = 1; }
+    let is *Frame as fr with mut = p.frames;
+    while (fr != null) {
+        if (fr.worker == 0 && images_step(fr.pg) == 1) { changed = 1; }
+        fr = fr.next;
     }
     return changed;
 }

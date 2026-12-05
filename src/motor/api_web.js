@@ -168,37 +168,4 @@ var esConnect=function(s){
 };
 V(G,"EventSource",ES);
 
-// MediaSource: there is no video here to give it to, and a site asks first whether a type can be
-// played. It hears no for all of them and goes on without.
-var MS=function MediaSource(){
-  if(!new.target)throw new TypeError("Failed to construct 'MediaSource': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
-  V(this,"_d",NaN);V(this,"_sb",new SBL);V(this,"_asb",new SBL);
-};
-var SBL=function SourceBufferList(){};
-ET(SBL.prototype,["addsourcebuffer","removesourcebuffer"]);tag(SBL,"SourceBufferList");
-acc(SBL.prototype,"length",function(){return 0});
-var SB=function SourceBuffer(){throw new TypeError("Illegal constructor")};
-ET(SB.prototype,["updatestart","update","updateend","error","abort"]);tag(SB,"SourceBuffer");
-ET(MS.prototype,["sourceopen","sourceended","sourceclose"]);tag(MS,"MediaSource");
-acc(MS.prototype,"readyState",function(){return "closed"});
-acc(MS.prototype,"sourceBuffers",function(){return this._sb});
-acc(MS.prototype,"activeSourceBuffers",function(){return this._asb});
-Object.defineProperty(MS.prototype,"duration",{get:function(){return this._d},set:function(v){throw DE("Failed to set the 'duration' property on 'MediaSource': The MediaSource's readyState is not 'open'.","InvalidStateError")},configurable:true,enumerable:true});
-V(MS.prototype,"addSourceBuffer",function(t){
-  if(arguments.length<1)throw new TypeError("Failed to execute 'addSourceBuffer' on 'MediaSource': 1 argument required, but only 0 present.");
-  t=String(t);
-  if(t==="")throw new TypeError("Failed to execute 'addSourceBuffer' on 'MediaSource': The type provided is empty.");
-  throw DE("Failed to execute 'addSourceBuffer' on 'MediaSource': The type provided ('"+t+"') is unsupported.","NotSupportedError");
-});
-V(MS.prototype,"removeSourceBuffer",function(b){throw DE("Failed to execute 'removeSourceBuffer' on 'MediaSource': The SourceBuffer provided is not contained in this MediaSource.","NotFoundError")});
-V(MS.prototype,"endOfStream",function(){throw DE("Failed to execute 'endOfStream' on 'MediaSource': The MediaSource's readyState is not 'open'.","InvalidStateError")});
-V(MS.prototype,"setLiveSeekableRange",function(){throw DE("Failed to execute 'setLiveSeekableRange' on 'MediaSource': The MediaSource's readyState is not 'open'.","InvalidStateError")});
-V(MS.prototype,"clearLiveSeekableRange",function(){throw DE("Failed to execute 'clearLiveSeekableRange' on 'MediaSource': The MediaSource's readyState is not 'open'.","InvalidStateError")});
-V(MS,"isTypeSupported",function(t){if(arguments.length<1)throw new TypeError("Failed to execute 'isTypeSupported' on 'MediaSource': 1 argument required, but only 0 present.");return false});
-V(G,"MediaSource",MS);V(G,"SourceBuffer",SB);V(G,"SourceBufferList",SBL);
-var coUrl=URL.createObjectURL;
-V(URL,"createObjectURL",function(o){
-  if(o instanceof MS)return coUrl.call(URL,new Blob([]));
-  return coUrl.apply(URL,arguments);
-});
 })(globalThis);
