@@ -1290,6 +1290,8 @@ fn stmt() as *N {
 let is *Func as all_funcs with mut = cast(*Func, 0);
 let is i64 as class_depth with mut = 0;
 let is i64 as eval_mode with mut = 0;
+// An eval that sees a function's names: they are on an object, as under with.
+let is i64 as eval_scoped with mut = 0;
 let is i64 as trace_calls with mut = 0;
 fn func_new(parent as *Func, node as *N, arrow as i64) as *Func {
     let is *Func as f = cast(*Func, ja(sizeof(Func)));
@@ -1473,9 +1475,62 @@ fn mark_use(sc as *Scope, f as *Func, name as *u8) as void {
     if (cast(i64, v) != 0 && v.func != f) { v.captured = 1; }
 }
 let is i64 as with_count with mut = 0;
+// eval, called by that name, sees the names where it is. It gets them as they are declared by now,
+// each with a function to read it and one to write it: they are ordinary closures, so whatever
+// else the compiler does about what is captured holds for these too. See __evalIn.
+fn eval_names(n as *N, sc as *Scope) as void {
+    let is *N as arr = nn(E_ARR);
+    let is *N as tail with mut = cast(*N, 0);
+    let is i64 as count with mut = 0;
+    let is *Scope as s with mut = sc;
+    while (cast(i64, s) != 0 && count < 4096) {
+        let is *Var as v with mut = s.vars;
+        while (cast(i64, v) != 0 && count < 4096) {
+            let is i64 as plain with mut = cast(i64, v.prop == 0);
+            let is i64 as ci with mut = 0;
+            while (cast(i64, v.name[ci]) != 0) { if (cast(i64, v.name[ci]) == 37) { plain = 0; } ci = ci + 1; }
+            if (is_private(v.name) == 1) { plain = 0; }
+            // A nearer one of the same name has it.
+            if (plain == 1 && lookup(sc, v.name) != v) { plain = 0; }
+            if (plain == 1) {
+                let is *N as ret = nn(S_RET);
+                ret.a = id_node(v.name);
+                let is *N as gb = nn(S_BLOCK);
+                gb.list = ret;
+                let is *N as get = nn(E_FN);
+                get.flag = 1;
+                get.a = gb;
+                let is *N as x = nn(E_ASSIGN);
+                x.op = "=";
+                x.a = id_node(v.name);
+                x.b = id_node("__evs");
+                let is *N as ex = nn(S_EXPR);
+                ex.a = x;
+                let is *N as sb = nn(S_BLOCK);
+                sb.list = ex;
+                let is *N as set = nn(E_FN);
+                set.flag = 1;
+                set.list = id_node("__evs");
+                set.a = sb;
+                tail = push(arr, tail, str_node(v.name));
+                tail = push(arr, tail, get);
+                tail = push(arr, tail, set);
+                count = count + 1;
+            }
+            v = v.next;
+        }
+        s = s.parent;
+    }
+    n.a = id_node("__evalIn");
+    n.list.next = arr;
+}
 fn analyze(n as *N, sc as *Scope, f as *Func, lp as i64) as void {
     let is i64 as k = n.k;
     if (k == E_CALL && n.a.k == E_ID && seq(n.a.s, "__newTarget") == 1) { f.uses_nt = 1; }
+    if (k == E_CALL && n.a.k == E_ID && seq(n.a.s, "eval") == 1 && is_null(n.list) == 0 && n.opt == 0 &&
+        n.list.k != E_SPREAD && cast(i64, lookup(sc, "eval")) == 0 && (cast(i64, sc.parent) != 0 || f.parent != null)) {
+        eval_names(n, sc);
+    }
     if (k == S_WITH) {
         // The object, in a variable of its own that functions inside can reach.
         with_count = with_count + 1;
@@ -4129,6 +4184,12 @@ fn translate_plain(source as *u8, n as i64, out_n as *i64) as *u8 {
     let is *Var as tv with mut = sc.vars;
     while (cast(i64, tv) != 0) { if (is_private(tv.name) == 0) { tv.prop = 1; } tv = tv.next; }
     block_decls(prog.list, sc, 0);
+    let is *Var as scope_var with mut = cast(*Var, 0);
+    if (eval_scoped == 1) {
+        scope_var = declare(sc, "%evscope%", 0);
+        scope_var.captured = 1;
+        scope_var.prop = 0;
+    }
     // Scripts compiled apart see each other's let and const only as properties of the global
     // object: no other script can reach a variable of this file by name.
     if (has_text(source, n, "__script__;") == 1 || has_text(source, n, "__runScriptSlot(") == 1) {
@@ -4161,6 +4222,12 @@ fn translate_plain(source as *u8, n as i64, out_n as *i64) as *u8 {
         tv = tv.next;
     }
     tdz_enter(sc);
+    if (eval_scoped == 1) {
+        e1("% = rt_ev_scope;\n", var_ref(scope_var));
+        with_vars[0] = scope_var;
+        with_scopes[0] = sc;
+        with_n = 1;
+    }
     hoist_fns(prog.list);
     st = prog.list;
     // Each script of a page stands alone: one that throws does not stop the next.
@@ -4180,6 +4247,7 @@ fn translate_plain(source as *u8, n as i64, out_n as *i64) as *u8 {
         st = st.next;
     }
     if (cast(i64, open_f) != 0) { e2("ex.leave(&%);\n} else {\nreport_uncaught(%);\n}\n", open_f, open_c); }
+    with_n = 0;
     e0("}\n");
     if (failed == 1) { return cast(*u8, 0); }
     cur = &result;
