@@ -954,16 +954,12 @@ fn _page_load(path as *u8) as *LoadedPage {
     if (fd < 0) { return cast(*LoadedPage, 0); }
     let is i64 as size = syscall(8, fd, 0, 2);
     syscall(8, fd, 0, 0);
-    let is *u8 as f = cast(*u8, syscall(9, 0, size + 1, 3, 34, -1, 0));
-    let is i64 as got with mut = 0;
-    while (got < size) {
-        let is i64 as r = syscall(0, fd, cast(i64, f) + got, size - got);
-        if (r <= 0) { break; }
-        got = got + r;
-    }
+    // The file as it is, not a copy: only its names are read again, and a new file takes this
+    // one's name without touching what is mapped here.
+    let is *u8 as f = cast(*u8, syscall(9, 0, size, 1, 2, fd, 0));
     syscall(3, fd);
     let is *LoadedPage as lp = &loaded[loaded_n % 64];
-    if (got < size || image.open_in(f, size, &lp.im, cast(*i64, &lp.room)) == 0) { return cast(*LoadedPage, 0); }
+    if (cast(i64, f) <= 0 || image.open_in(f, size, &lp.im, cast(*i64, &lp.room)) == 0) { return cast(*LoadedPage, 0); }
     let is i64 as i with mut = 0;
     while (path[i] != 0) { lp.path[i] = path[i]; i = i + 1; }
     lp.path[i] = 0;
@@ -1319,6 +1315,7 @@ fn _eval_work(info as *i64) as i64 {
     let is i64 as pieces_to_go with mut = 0;
     let is *u8 as piece_runs with mut = cast(*u8, 0);
     if (must == 1) {
+        _cache_trim(cast(*u8, &cache));
         let is i64 as gn with mut = 0;
         let is *u8 as gtext with mut = source;
         if (piece == 1) {
@@ -1463,21 +1460,18 @@ fn run(d as *dom.Document, source as *u8, n as i64) as i64 {
     let is *u8 as prelude = pack.find(bundle, "prelude.js", &pn);
     if (cast(i64, rt) == 0 || cast(i64, prelude) == 0) { io.write_str(2, "js: the runtime is not in this program\n"); return 0; }
 
-    let is *u8 as all = cast(*u8, syscall(9, 0, pn + n + 1, 3, 34, -1, 0));
     let is i64 as i with mut = 0;
-    while (i < pn) { all[i] = prelude[i]; i = i + 1; }
-    i = 0;
-    while (i < n) { all[pn + i] = source[i]; i = i + 1; }
     let is *u8 as optv = env.getenv("CAUSTIC_JS_OPT");
     let is *u8 as opt with mut = "-O1";
     if (optv != null && optv[0] != 0) { opt = optv; }
     // The same page's image is the same image: kept by what went into it, and the translation
-    // is not needed at all once it exists. The program's own time says which translator it was.
+    // is not needed at all once it exists. The runtime and the prelude are inside this program, so
+    // its time says which they are, and only the page's own text has to be read.
     let is i64 as h with mut = -3750763034362895579;
+    h = (h ^ rn) * 1099511628211;
+    h = (h ^ pn) * 1099511628211;
     i = 0;
-    while (i < rn) { h = (h ^ cast(i64, rt[i])) * 1099511628211; i = i + 1; }
-    i = 0;
-    while (i < pn + n) { h = (h ^ cast(i64, all[i])) * 1099511628211; i = i + 1; }
+    while (i < n) { h = (h ^ cast(i64, source[i])) * 1099511628211; i = i + 1; }
     i = 0;
     while (opt[i] != 0) { h = (h ^ cast(i64, opt[i])) * 1099511628211; i = i + 1; }
     let is [18]i64 as st with mut;
@@ -1488,7 +1482,6 @@ fn run(d as *dom.Document, source as *u8, n as i64) as i64 {
     let is [512]u8 as cache;
     let is i64 as cn = _cache_dir(cast(*u8, &cache));
     if (cn == 0) { jsc.release(); return 0; }
-    _cache_trim(cast(*u8, &cache));
     let is [640]u8 as lib;
     let is i64 as a with mut = _cat(cast(*u8, &lib), 0, cast(*u8, &cache));
     a = _cat(cast(*u8, &lib), a, "/");
@@ -1502,6 +1495,13 @@ fn run(d as *dom.Document, source as *u8, n as i64) as i64 {
     _cat(cast(*u8, &lib), a, ".csl");
     let is i64 as have = syscall(21, &lib, 4);
     if (have != 0) {
+        // Only what is about to be written can take the cache over its limit.
+        _cache_trim(cast(*u8, &cache));
+        let is *u8 as all = cast(*u8, syscall(9, 0, pn + n + 1, 3, 34, -1, 0));
+        i = 0;
+        while (i < pn) { all[i] = prelude[i]; i = i + 1; }
+        i = 0;
+        while (i < n) { all[pn + i] = source[i]; i = i + 1; }
         let is i64 as gn with mut = 0;
         jsc.keep_src = 1;
         jsc.src_from = pn;
