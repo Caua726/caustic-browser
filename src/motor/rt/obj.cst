@@ -1419,6 +1419,25 @@ fn rt_neg(a as i64) as i64 {
     }
     return box_d(-1.0 * to_num_f(p));
 }
+// For numbers the compiler has proven, unboxed.
+fn rt_box_l(x as i64) as i64 {
+    if (x == cast(i64, cast(i32, x))) { return box_i(x); }
+    return box_d(cast(f64, x));
+}
+fn rt_d2i(x as f64) as i64 {
+    if (x > -2147483649.0 && x < 2147483648.0) { return cast(i64, x); }
+    return to_i32(box_d(x));
+}
+fn rt_modd(fa as f64, fb as f64) as f64 {
+    if (fa >= 0.0 && fa < 9007199254740992.0 && fb > 0.0 && fb < 9007199254740992.0) {
+        let is i64 as x = cast(i64, fa);
+        let is i64 as y = cast(i64, fb);
+        if (cast(f64, x) == fa && cast(f64, y) == fb) { return cast(f64, x % y); }
+    }
+    if (fb == 0.0 || fa != fa || fb != fb || fa > 1.7976931348623157e308 || fa < -1.7976931348623157e308) { return math.nan(); }
+    if (fb > 1.7976931348623157e308 || fb < -1.7976931348623157e308) { return fa; }
+    return math.fmod(fa, fb);
+}
 fn rt_pos(a as i64) as i64 { if ((a & NUM_TAG) != 0) { return a; } return box_num(to_num_f(a)); }
 // The bit operators, for operands that were not both numbers already.
 fn bit_slow(op as i64, a as i64, b as i64) as i64 {
@@ -1433,14 +1452,17 @@ fn bit_slow(op as i64, a as i64, b as i64) as i64 {
     return rt_ushr(box_i(to_i32(x)), box_i(to_i32(y)));
 }
 fn rt_band(a as i64, b as i64) as i64 {
+    if (((a & b) >> 49) == -1) { return box_i(int_of(a) & int_of(b)); }
     if ((a & b & NUM_TAG) == 0) { return bit_slow(6, a, b); }
     return box_i(to_i32(a) & to_i32(b));
 }
 fn rt_bor(a as i64, b as i64) as i64 {
+    if (((a & b) >> 49) == -1) { return box_i(int_of(a) | int_of(b)); }
     if ((a & b & NUM_TAG) == 0) { return bit_slow(7, a, b); }
     return box_i(to_i32(a) | to_i32(b));
 }
 fn rt_bxor(a as i64, b as i64) as i64 {
+    if (((a & b) >> 49) == -1) { return box_i(int_of(a) ^ int_of(b)); }
     if ((a & b & NUM_TAG) == 0) { return bit_slow(8, a, b); }
     return box_i(to_i32(a) ^ to_i32(b));
 }
@@ -1705,6 +1727,79 @@ fn rt_global(key as i64) as i64 {
     if (ctor != UNDEF) { rt_argc = 1; ex.throw(rt_new(ctor, text, UNDEF, UNDEF, UNDEF)); }
     ex.throw(text);
     return 0;
+}
+// A name at one place in the code: where it was found, for as long as the shapes say so. The cache
+// holds the shape of the object found on, the slot, the shape of the lexical names when it was
+// found on the global object (a let can come to hide it), and 1 for global or 2 for lexical.
+fn gl_lex_shape() as i64 {
+    if (G_lex == 0) { return 0; }
+    return cast(i64, cast(*Obj, G_lex).shape);
+}
+fn rt_global_miss(key as i64, ic as *i64) as i64 {
+    if (G_lex != 0) {
+        let is *Obj as o = cast(*Obj, G_lex);
+        let is i64 as li = shape_find(o.shape, key);
+        if (li >= 0) {
+            if (o.slots[li] == TDZV) { rt_tdz(key); }
+            ic[0] = cast(i64, o.shape); ic[1] = li; ic[2] = 0; ic[3] = 2;
+            return o.slots[li];
+        }
+    }
+    let is *Obj as g = cast(*Obj, G_global);
+    let is i64 as gi = shape_find(g.shape, key);
+    if (gi >= 0 && key != S_proto && cast(i64, acc_of(g.slots[gi])) == 0) {
+        ic[0] = cast(i64, g.shape); ic[1] = gi; ic[2] = gl_lex_shape(); ic[3] = 1;
+        return g.slots[gi];
+    }
+    return rt_global(key);
+}
+fn rt_global_c(key as i64, ic as *i64) as i64 {
+    let is i64 as m = ic[3];
+    if (m == 1) {
+        let is *Obj as g = cast(*Obj, G_global);
+        if (cast(i64, g.shape) == ic[0] && gl_lex_shape() == ic[2]) { return g.slots[ic[1]]; }
+    } else if (m == 2) {
+        let is *Obj as o = cast(*Obj, G_lex);
+        if (cast(i64, o.shape) == ic[0]) {
+            let is i64 as v = o.slots[ic[1]];
+            if (v != TDZV) { return v; }
+        }
+    }
+    return rt_global_miss(key, ic);
+}
+fn rt_global_set_miss(key as i64, v as i64, ic as *i64) as void {
+    if (G_lex != 0) {
+        let is *Obj as o = cast(*Obj, G_lex);
+        let is i64 as li = shape_find(o.shape, key);
+        if (li >= 0) {
+            if (o.slots[li] != TDZV && (shape_flags(o.shape, key) & P_RO) == 0) {
+                ic[0] = cast(i64, o.shape); ic[1] = li; ic[2] = 0; ic[3] = 2;
+                o.slots[li] = v;
+                return;
+            }
+            rt_global_set(key, v);
+            return;
+        }
+    }
+    let is *Obj as g = cast(*Obj, G_global);
+    let is i64 as gi = shape_find(g.shape, key);
+    if (gi >= 0 && key != S_proto && (g.frozen & 1) == 0 && cast(i64, acc_of(g.slots[gi])) == 0 && (shape_flags(g.shape, key) & P_RO) == 0) {
+        ic[0] = cast(i64, g.shape); ic[1] = gi; ic[2] = gl_lex_shape(); ic[3] = 1;
+        g.slots[gi] = v;
+        return;
+    }
+    rt_global_set(key, v);
+}
+fn rt_global_set_c(key as i64, v as i64, ic as *i64) as void {
+    let is i64 as m = ic[3];
+    if (m == 1) {
+        let is *Obj as g = cast(*Obj, G_global);
+        if (cast(i64, g.shape) == ic[0] && gl_lex_shape() == ic[2]) { g.slots[ic[1]] = v; return; }
+    } else if (m == 2) {
+        let is *Obj as o = cast(*Obj, G_lex);
+        if (cast(i64, o.shape) == ic[0] && o.slots[ic[1]] != TDZV) { o.slots[ic[1]] = v; return; }
+    }
+    rt_global_set_miss(key, v, ic);
 }
 fn rt_global_decl(key as i64) as void {
     let is *Obj as g = cast(*Obj, G_global);

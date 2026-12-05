@@ -174,4 +174,14 @@ m=re.search(r'<pre id="out">(.*?)</pre>',open(sys.argv[1],errors='replace').read
 print(html.unescape(m.group(1)).strip() if m else 'NO RESULT')
 P
 if diff -q $O/api.txt tests/motor/api/expected.txt >/dev/null; then echo "api: same as Chromium"; else echo "api: differs"; fails=$((fails+1)); fi
+# Numbers the compiler keeps unboxed, at every edge where that could differ from JS. What it should say
+# came from QuickJS, which runs it as a script.
+mkdir -p $O/numtypes
+{ echo '<!doctype html><title>n</title><script>'; cat tests/motor/cases/numtypes.js; echo '</script>'; } > $O/numtypes/index.html
+Xvfb :88 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 & XP=$!
+build/motor/srv $O/numtypes 5185 & SP=$!
+sleep 0.3
+env -u WAYLAND_DISPLAY DISPLAY=:88 timeout 40 build/browser --run http://127.0.0.1:5185/ 2>/dev/null | head -n $(wc -l < tests/motor/cases/numtypes.expected) > $O/numtypes.txt
+kill $SP $XP 2>/dev/null
+if diff -q $O/numtypes.txt tests/motor/cases/numtypes.expected >/dev/null; then echo "numtypes: same as QuickJS"; else echo "numtypes: differs"; fails=$((fails+1)); fi
 exit $fails

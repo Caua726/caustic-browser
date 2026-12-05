@@ -3,11 +3,12 @@
 // Generated code is flat: every subexpression is a temporary, in evaluation order.
 
 struct N {
+    tv as *Var; tsyn as *N; tyc as i64;
     k as i64; op as *u8; s as *u8; num as f64; flag as i64; st as i64; opt as i64; is_gen as i64; is_async as i64;
     a as *N; b as *N; c as *N; d as *N; list as *N; next as *N;
     scope as *Scope; fnc as *Func; outl as i64; iife as i64; srcs as i64; srce as i64; pos as i64; home as i64; nocons as i64;
 }
-struct Var { konst as i64; name as *u8; func as *Func; sc as *Scope; owner as *Scope; in_loop as i64; captured as i64; slot as i64; cname as *u8; next as *Var; nextf as *Var; prop as i64; hnext as *Var; hash as i64; lex as i64; dend as i64; sw as i64; need_tdz as i64; }
+struct Var { tk as i64; ts as i64; treg as i64; konst as i64; name as *u8; func as *Func; sc as *Scope; owner as *Scope; in_loop as i64; captured as i64; slot as i64; cname as *u8; next as *Var; nextf as *Var; prop as i64; hnext as *Var; hash as i64; lex as i64; dend as i64; sw as i64; need_tdz as i64; }
 struct Scope { parent as *Scope; func as *Func; vars as *Var; has_env as i64; nslots as i64; ename as *u8; }
 struct Func { uses_nt as i64; derived as i64; parent as *Func; node as *N; root as *Scope; arrow as i64; has_try as i64; needs_argc as i64; this_var as *Var; args_var as *Var; self_var as *Var; vars as *Var; nextall as *Func; cname as *u8; uses_this as i64; strict as i64; hoisted as i64; }
 struct Buf { p as *u8; n as i64; cap as i64; }
@@ -1635,6 +1636,345 @@ fn analyze(n as *N, sc as *Scope, f as *Func, lp as i64) as void {
     }
     walk_kids(n, fn_ptr(analyze), sc, f, lp);
 }
+// ── Proven types ──
+// A local that only ever holds numbers needs no box. A variable qualifies when nothing outside its
+// function can see it, a first assignment comes before every other use on every path, and all it
+// is ever given is a number: then it is an i64 or an f64 and its arithmetic is plain instructions.
+// Which it is comes from what is written to it, raised until nothing changes:
+//   an integer below 2^31, one that counts (below 2^53 in any time a program runs: steps of at
+//   most 16, so 2^49 steps to be wrong), a double, or a box.
+// What an expression gives: bits of an integer it is exact in, or one of these.
+let is i64 as T_D with imut = 100;
+let is i64 as T_BOX with imut = 200;
+let is i64 as T_I32 with imut = 31;
+let is i64 as T_CTR with imut = 50;
+struct TW { v as *Var; e as *N; next as *TW; }
+let is *TW as t_writes with mut = cast(*TW, 0);
+let is [512]i64 as t_regions with mut;
+let is i64 as t_nregions with mut = 0;
+let is i64 as t_next_region with mut = 0;
+let is i64 as t_pattern with mut = 0;
+let is i64 as t_off with mut = 0;
+let is i64 as t_final with mut = 0;
+fn t_push() as void {
+    if (t_nregions >= 512) { t_off = 1; return; }
+    t_next_region = t_next_region + 1;
+    t_regions[t_nregions] = t_next_region;
+    t_nregions = t_nregions + 1;
+}
+fn t_pop() as void { if (t_nregions > 0) { t_nregions = t_nregions - 1; } }
+fn t_active(r as i64) as i64 {
+    let is i64 as i with mut = t_nregions - 1;
+    while (i >= 0) { if (t_regions[i] == r) { return 1; } i = i - 1; }
+    return 0;
+}
+fn t_here() as i64 { if (t_nregions == 0) { return 0; } return t_regions[t_nregions - 1]; }
+fn t_seen(v as *Var) as void {
+    if (v.ts == 0 || (v.ts == 1 && t_active(v.treg) == 0)) { v.ts = 2; }
+}
+fn t_read(n as *N, sc as *Scope, f as *Func) as void {
+    let is *Var as v = lookup(sc, n.s);
+    if (cast(i64, v) == 0 || v.func != f) { return; }
+    n.tv = v;
+    if (t_pattern == 1) { v.ts = 2; return; }
+    t_seen(v);
+}
+fn t_write(v as *Var, e as *N, first_ok as i64) as void {
+    if (v.ts == 0) {
+        if (first_ok == 1) { v.ts = 1; v.treg = t_here(); } else { v.ts = 2; }
+    } else { t_seen(v); }
+    if (v.ts != 1) { return; }
+    let is *TW as w = cast(*TW, ja(sizeof(TW)));
+    w.v = v; w.e = e; w.next = t_writes; t_writes = w;
+}
+fn t_lit(x as f64) as i64 {
+    if (x > -2147483648.0 && x < 2147483648.0 && cast(f64, cast(i64, x)) == x && !(x == 0.0 && *cast(*i64, &x) != 0)) {
+        let is i64 as a with mut = cast(i64, x);
+        if (a < 0) { a = 0 - a; }
+        let is i64 as b with mut = 1;
+        while (a >= 2) { a = a >> 1; b = b + 1; }
+        return b;
+    }
+    return T_D;
+}
+fn t_ty_of(v as *Var) as i64 {
+    if (cast(i64, v) == 0 || v.ts != 1 || v.tk == 0) { return T_BOX; }
+    return v.tk;
+}
+fn typed(v as *Var) as i64 {
+    if (cast(i64, v) == 0 || v.ts != 1 || v.tk == 0 || v.tk == T_BOX) { return 0; }
+    return 1;
+}
+fn ty_int(t as i64) as i64 { return cast(i64, t <= 53); }
+fn ty_calc(n as *N) as i64 {
+    let is i64 as k = n.k;
+    if (k == E_NUM) { return t_lit(n.num); }
+    if (k == E_ID) { return t_ty_of(n.tv); }
+    if (k == E_UN) {
+        let is *u8 as o = n.op;
+        if (seq(o, "-") == 1) {
+            if (n.a.k == E_NUM && n.a.num != 0.0) { return t_lit(n.a.num); }
+            if (ty(n.a) == T_BOX) { return T_BOX; }
+            return T_D;
+        }
+        if (seq(o, "+") == 1) { let is i64 as t = ty(n.a); if (t == T_BOX) { return T_D; } return t; }
+        if (seq(o, "~") == 1) { if (ty(n.a) == T_BOX) { return T_BOX; } return T_I32; }
+        return T_BOX;
+    }
+    if (k != E_BIN || is_cmp(n.op) == 1) { return T_BOX; }
+    let is *u8 as o = n.op;
+    let is i64 as bitop = cast(i64, seq(o, "&") == 1 || seq(o, "|") == 1 || seq(o, "^") == 1 || seq(o, "<<") == 1 || seq(o, ">>") == 1);
+    let is i64 as plus = cast(i64, seq(o, "+") == 1);
+    let is i64 as minus = cast(i64, seq(o, "-") == 1);
+    let is i64 as times = cast(i64, seq(o, "*") == 1);
+    let is i64 as ush = cast(i64, seq(o, ">>>") == 1);
+    if (bitop == 0 && plus == 0 && minus == 0 && times == 0 && ush == 0 && seq(o, "/") == 0 && seq(o, "%") == 0) { return T_BOX; }
+    let is i64 as a = ty(n.a);
+    let is i64 as b = ty(n.b);
+    // A number on one side and whatever on the other is a number or it threw: BigInts do not mix.
+    if (a == T_BOX && b == T_BOX) { return T_BOX; }
+    if (bitop == 1) { return T_I32; }
+    if (plus == 1 && (a == T_BOX || b == T_BOX)) { return T_BOX; }
+    if (a == T_BOX || b == T_BOX) { return T_D; }
+    if (ush == 1) { return 32; }
+    if (ty_int(a) == 1 && ty_int(b) == 1) {
+        if (plus == 1 || minus == 1) {
+            let is i64 as w with mut = a;
+            if (b > w) { w = b; }
+            if (w + 1 <= 53) { return w + 1; }
+            return T_D;
+        }
+        // Times a positive constant: exact, and never -0.
+        if (times == 1) {
+            if (n.b.k == E_NUM && n.b.num >= 1.0 && a + b <= 53) { return a + b; }
+            if (n.a.k == E_NUM && n.a.num >= 1.0 && a + b <= 53) { return a + b; }
+        }
+    }
+    return T_D;
+}
+fn ty(n as *N) as i64 {
+    if (t_final == 1 && n.tyc != 0) { return n.tyc; }
+    let is i64 as t = ty_calc(n);
+    if (t_final == 1) { n.tyc = t; }
+    return t;
+}
+fn t_counts(e as *N) as i64 {
+    if (e.k == E_ID) { return 1; }
+    if (e.k != E_BIN) { return 0; }
+    let is i64 as plus = cast(i64, seq(e.op, "+") == 1);
+    if (plus == 0 && seq(e.op, "-") == 0) { return 0; }
+    if (e.a.k == E_ID && e.b.k == E_NUM && e.b.num <= 16.0) { return 1; }
+    if (plus == 1 && e.b.k == E_ID && e.a.k == E_NUM && e.a.num <= 16.0) { return 1; }
+    return 0;
+}
+fn t_first_assign(e as *N, sc as *Scope, f as *Func) as void {
+    if (e.k == E_ASSIGN && seq(e.op, "=") == 1 && e.a.k == E_ID) {
+        let is *Var as v = lookup(sc, e.a.s);
+        if (cast(i64, v) != 0 && v.func == f) {
+            ta(e.b, sc, f, 0);
+            e.a.tv = v;
+            t_write(v, e.b, 1);
+            return;
+        }
+    }
+    ta(e, sc, f, 0);
+}
+fn t_kids(n as *N, sc as *Scope, f as *Func) as void { walk_kids(n, fn_ptr(ta), sc, f, 0); }
+fn ta(n as *N, sc0 as *Scope, f as *Func, lp as i64) as void {
+    let is i64 as k = n.k;
+    let is *Scope as sc with mut = sc0;
+    if (k == E_FN) { return; }
+    if (k == S_FN) {
+        let is *Var as hv = lookup(sc, n.s);
+        if (cast(i64, hv) != 0) { hv.ts = 2; }
+        return;
+    }
+    if (k == E_CLASS || k == S_CLASS || k == S_TRY || k == S_WITH) { t_off = 1; return; }
+    if (k == E_ID) { t_read(n, sc, f); return; }
+    if (k == E_MEM) { ta(n.a, sc, f, 0); return; }
+    if (k == E_PROP) {
+        if (is_null(n.b) == 0) { ta(n.b, sc, f, 0); }
+        ta(n.a, sc, f, 0);
+        return;
+    }
+    if (k == S_VAR) {
+        let is *N as d with mut = n.list;
+        while (is_null(d) == 0) {
+            if (is_null(d.a) == 0) { ta(d.a, sc, f, 0); }
+            if (d.b.k == E_ID && t_pattern == 0) {
+                let is *Var as v = lookup(sc, d.b.s);
+                if (cast(i64, v) != 0 && v.func == f) {
+                    d.b.tv = v;
+                    if (is_null(d.a) == 0) { t_write(v, d.a, 1); }
+                    else if (n.flag == 1) { v.ts = 2; }
+                }
+            } else {
+                let is i64 as was = t_pattern;
+                t_pattern = 1;
+                ta(d.b, sc, f, 0);
+                t_pattern = was;
+            }
+            d = d.next;
+        }
+        return;
+    }
+    if (k == S_EXPR) { t_first_assign(n.a, sc, f); return; }
+    if (k == E_ASSIGN) {
+        let is *N as t = n.a;
+        if (t.k == E_ID) {
+            let is *Var as v = lookup(sc, t.s);
+            if (cast(i64, v) == 0 || v.func != f) { ta(n.b, sc, f, 0); return; }
+            t.tv = v;
+            if (t_pattern == 1) { v.ts = 2; ta(n.b, sc, f, 0); return; }
+            if (seq(n.op, "=") == 1) { ta(n.b, sc, f, 0); t_write(v, n.b, 0); return; }
+            t_seen(v);
+            let is *u8 as bop = dupn(n.op, slen(n.op) - 1);
+            if (seq(bop, "&&") == 1 || seq(bop, "||") == 1 || seq(bop, "??") == 1) { v.ts = 2; ta(n.b, sc, f, 0); return; }
+            let is *N as syn = nn(E_BIN);
+            syn.op = bop; syn.a = t; syn.b = n.b;
+            n.tsyn = syn;
+            ta(n.b, sc, f, 0);
+            t_write(v, syn, 0);
+            return;
+        }
+        if (t.k == E_ARR || t.k == E_OBJ) {
+            let is i64 as was = t_pattern;
+            t_pattern = 1;
+            ta(t, sc, f, 0);
+            t_pattern = was;
+            ta(n.b, sc, f, 0);
+            return;
+        }
+        ta(t, sc, f, 0);
+        ta(n.b, sc, f, 0);
+        return;
+    }
+    if (k == E_UPD) {
+        let is *N as t = n.a;
+        if (t.k != E_ID) { ta(t, sc, f, 0); return; }
+        let is *Var as v = lookup(sc, t.s);
+        if (cast(i64, v) == 0 || v.func != f) { return; }
+        t.tv = v;
+        if (t_pattern == 1) { v.ts = 2; return; }
+        t_seen(v);
+        let is *N as one = nn(E_NUM);
+        one.num = 1.0;
+        let is *N as syn = nn(E_BIN);
+        syn.op = "+";
+        if (seq(n.op, "--") == 1) { syn.op = "-"; }
+        syn.a = t; syn.b = one;
+        n.tsyn = syn;
+        t_write(v, syn, 0);
+        return;
+    }
+    if (k == S_BLOCK) {
+        if (cast(i64, n.scope) != 0) { sc = n.scope; }
+        t_push();
+        let is *N as x with mut = n.list;
+        while (is_null(x) == 0) { ta(x, sc, f, 0); x = x.next; }
+        t_pop();
+        return;
+    }
+    if (k == S_IF) {
+        ta(n.a, sc, f, 0);
+        t_push(); ta(n.b, sc, f, 0); t_pop();
+        if (is_null(n.c) == 0) { t_push(); ta(n.c, sc, f, 0); t_pop(); }
+        return;
+    }
+    if (k == S_FOR) {
+        sc = n.scope;
+        if (is_null(n.a) == 0) { if (n.a.k == S_VAR) { ta(n.a, sc, f, 0); } else { t_first_assign(n.a, sc, f); } }
+        t_push();
+        if (is_null(n.b) == 0) { ta(n.b, sc, f, 0); }
+        if (is_null(n.c) == 0) { ta(n.c, sc, f, 0); }
+        ta(n.d, sc, f, 0);
+        t_pop();
+        return;
+    }
+    if (k == S_WHILE || k == S_DO) {
+        sc = n.scope;
+        t_push();
+        ta(n.a, sc, f, 0);
+        ta(n.b, sc, f, 0);
+        t_pop();
+        return;
+    }
+    if (k == S_OF || k == S_FORIN) {
+        sc = n.scope;
+        if (is_null(n.a) == 0) {
+            let is i64 as was = t_pattern;
+            t_pattern = 1;
+            ta(n.a, sc, f, 0);
+            t_pattern = was;
+        }
+        t_push();
+        if (is_null(n.b) == 0) { ta(n.b, sc, f, 0); }
+        if (is_null(n.c) == 0) { ta(n.c, sc, f, 0); }
+        if (is_null(n.d) == 0) { ta(n.d, sc, f, 0); }
+        t_pop();
+        return;
+    }
+    if (k == S_SWITCH) {
+        ta(n.a, sc, f, 0);
+        sc = n.scope;
+        let is *N as c with mut = n.list;
+        while (is_null(c) == 0) {
+            t_push();
+            if (is_null(c.a) == 0) { ta(c.a, sc, f, 0); }
+            let is *N as x with mut = c.list;
+            while (is_null(x) == 0) { ta(x, sc, f, 0); x = x.next; }
+            t_pop();
+            c = c.next;
+        }
+        return;
+    }
+    if (cast(i64, n.scope) != 0) { sc = n.scope; }
+    t_kids(n, sc, f);
+}
+fn t_settle() as void {
+    let is i64 as changed with mut = 1;
+    while (changed == 1) {
+        changed = 0;
+        let is *TW as w with mut = t_writes;
+        while (cast(i64, w) != 0) {
+            if (w.v.ts == 1) {
+                let is i64 as t = ty(w.e);
+                let is i64 as want with mut = T_D;
+                if (t == T_BOX) { want = T_BOX; }
+                else if (t <= T_I32) { want = T_I32; }
+                else if (t <= 53 && t_counts(w.e) == 1) { want = T_CTR; }
+                if (want > w.v.tk) { w.v.tk = want; changed = 1; }
+            }
+            w = w.next;
+        }
+    }
+}
+fn t_func(f as *Func) as void {
+    let is *N as n = f.node;
+    if (cast(i64, f.parent) == 0 || cast(i64, n) == 0 || f.has_try == 1) { return; }
+    t_writes = cast(*TW, 0); t_nregions = 0; t_off = 0; t_pattern = 1;
+    let is *N as p with mut = n.list;
+    while (is_null(p) == 0) { ta(p, n.scope, f, 0); p = p.next; }
+    t_pattern = 0;
+    t_push();
+    let is *N as st with mut = n.a.list;
+    while (is_null(st) == 0) { ta(st, n.scope, f, 0); st = st.next; }
+    t_pop();
+    let is *Var as v with mut = f.vars;
+    while (cast(i64, v) != 0) {
+        if (t_off == 1 || v.captured == 1 || v.need_tdz == 1 || v.sw == 1 || v.prop == 1 || v == f.args_var || v == f.this_var || v == f.self_var) { v.ts = 2; }
+        if (v.ts == 1) { v.tk = 1; }
+        v = v.nextf;
+    }
+    t_settle();
+}
+fn t_pass() as void {
+    t_final = 0;
+    if (with_count > 0) { t_final = 1; return; }
+    let is *Func as f with mut = all_funcs;
+    while (cast(i64, f) != 0) { t_func(f); f = f.nextall; }
+    t_final = 1;
+}
 let is i64 as lazy_on with mut = 0;
 let is i64 as lazy_wanted with mut = 0;
 fn name_vars() as void {
@@ -1910,7 +2250,104 @@ fn is_cmp(op as *u8) as i32 {
         seq(op, "!==") == 1 || seq(op, "==") == 1 || seq(op, "!=") == 1) { return 1; }
     return 0;
 }
+// ── Numbers as they are ──
+// Each gives a temporary in order of evaluation: an i64 when ty says an integer, an f64 for T_D.
+fn spd(x as *u8) as *u8 { let is *u8 as t = tmp(); e2("let is f64 as % = %;\n", t, x); return t; }
+fn box_t(t as i64, x as *u8) as *u8 {
+    if (t <= T_I32) { return sp(fmt("box_i(%)", x, "", "", "")); }
+    if (t <= 53) { return sp(fmt("rt_box_l(%)", x, "", "", "")); }
+    return sp(fmt("box_num(%)", x, "", "", ""));
+}
+// The same as an operand, made only if someone uses it: a statement's value mostly nobody does.
+fn box_e(t as i64, x as *u8) as *u8 {
+    if (t <= T_I32) { return fmt("box_i(%)", x, "", "", ""); }
+    if (t <= 53) { return fmt("rt_box_l(%)", x, "", "", ""); }
+    return fmt("box_num(%)", x, "", "", "");
+}
+fn tx_d(n as *N) as *u8 {
+    let is i64 as t = ty(n);
+    let is *u8 as v = tx(n);
+    if (t == T_D) { return v; }
+    return spd(fmt("cast(f64, %)", v, "", "", ""));
+}
+// Low 32 bits right.
+fn tx_w(n as *N) as *u8 {
+    let is i64 as t = ty(n);
+    let is *u8 as v = tx(n);
+    if (t == T_D) { return sp(fmt("rt_d2i(%)", v, "", "", "")); }
+    return v;
+}
+fn tx_lit(x as f64) as *u8 {
+    let is *u8 as b = sp(itos(*cast(*i64, &x)));
+    return spd(fmt("*cast(*f64, &%)", b, "", "", ""));
+}
+fn tx(n as *N) as *u8 {
+    let is i64 as k = n.k;
+    let is i64 as t = ty(n);
+    if (k == E_NUM) {
+        if (t == T_D) { return tx_lit(n.num); }
+        return sp(itos(cast(i64, n.num)));
+    }
+    if (k == E_ID) {
+        if (t == T_D) { return spd(n.tv.cname); }
+        return sp(n.tv.cname);
+    }
+    if (k == E_UN) {
+        let is *u8 as o = n.op;
+        if (seq(o, "-") == 1) {
+            if (n.a.k == E_NUM && n.a.num != 0.0) {
+                if (t == T_D) { return spd(fmt("-1.0 * %", tx_lit(n.a.num), "", "", "")); }
+                return sp(itos(0 - cast(i64, n.a.num)));
+            }
+            return spd(fmt("-1.0 * %", tx_d(n.a), "", "", ""));
+        }
+        if (seq(o, "+") == 1) {
+            if (ty(n.a) == T_BOX) { return spd(fmt("to_num_f(%)", gx_plain(n), "", "", "")); }
+            return tx(n.a);
+        }
+        return sp(fmt("cast(i64, cast(i32, % ^ -1))", tx_w(n.a), "", "", ""));
+    }
+    if (ty(n.a) == T_BOX || ty(n.b) == T_BOX) {
+        let is *u8 as boxed = gx_plain(n);
+        if (t == T_D) { return spd(fmt("to_num_f(%)", boxed, "", "", "")); }
+        return sp(fmt("int_of(%)", boxed, "", "", ""));
+    }
+    let is *u8 as o = n.op;
+    if (t == T_D) {
+        let is *u8 as a = tx_d(n.a);
+        let is *u8 as b = tx_d(n.b);
+        if (seq(o, "%") == 1) { return spd(fmt("rt_modd(%, %)", a, b, "", "")); }
+        return spd(fmt("% % %", a, o, b, ""));
+    }
+    if (seq(o, "+") == 1 || seq(o, "-") == 1 || seq(o, "*") == 1) {
+        let is *u8 as a = tx(n.a);
+        let is *u8 as b = tx(n.b);
+        return sp(fmt("% % %", a, o, b, ""));
+    }
+    let is *u8 as a = tx_w(n.a);
+    let is *u8 as b = tx_w(n.b);
+    if (seq(o, "<<") == 1) { return sp(fmt("cast(i64, cast(i32, (% & 4294967295) << (% & 31)))", a, b, "", "")); }
+    if (seq(o, ">>") == 1) { return sp(fmt("cast(i64, cast(i32, %)) >> (% & 31)", a, b, "", "")); }
+    if (seq(o, ">>>") == 1) { return sp(fmt("(% & 4294967295) >> (% & 31)", a, b, "", "")); }
+    return sp(fmt("cast(i64, cast(i32, % % %))", a, o, b, ""));
+}
+// The variable takes the value; what comes back is that value as it is.
+fn t_store(v as *Var, e as *N) as *u8 {
+    let is *u8 as x with mut = "";
+    if (v.tk == T_D) { x = tx_d(e); } else { x = tx(e); }
+    e2("% = %;\n", v.cname, x);
+    return x;
+}
 fn cnd(n as *N) as *u8 {
+    if (n.k == E_BIN && is_cmp(n.op) == 1 && ty(n.a) != T_BOX && ty(n.b) != T_BOX) {
+        let is *u8 as o with mut = n.op;
+        if (seq(o, "===") == 1) { o = "=="; } else if (seq(o, "!==") == 1) { o = "!="; }
+        let is *u8 as a with mut = "";
+        let is *u8 as b with mut = "";
+        if (ty_int(ty(n.a)) == 1 && ty_int(ty(n.b)) == 1) { a = tx(n.a); b = tx(n.b); }
+        else { a = tx_d(n.a); b = tx_d(n.b); }
+        return fmt("% % %", a, o, b, "");
+    }
     if (n.k == E_BIN && is_cmp(n.op) == 1) {
         let is *u8 as a = gx(n.a);
         let is *u8 as b = gx(n.b);
@@ -2051,7 +2488,7 @@ fn name_set(name as *u8, x as *u8) as void {
         return;
     }
     if (cast(i64, v) != 0) { e2("% = %;\n", var_ref(v), x); }
-    else { e2("rt_global_set(%, %);\n", strv(name), x); }
+    else { e3("rt_global_set_c(%, %, %);\n", strv(name), x, ic()); }
 }
 // A declaration gives its variable its first value: at a script's top level that lives among the
 // global names, where even a const has to take it once.
@@ -2380,6 +2817,15 @@ fn gen_call(n as *N) as *u8 {
     return sp(fmt("rt_call(%, %%)", f, th, args, ""));
 }
 fn gx(n as *N) as *u8 {
+    let is i64 as ok = n.k;
+    if (ok == E_BIN || ok == E_UN) {
+        let is i64 as t = ty(n);
+        // With a box among the operands the runtime's call gives a box already.
+        if (t != T_BOX && ty(n.a) != T_BOX && (ok == E_UN || ty(n.b) != T_BOX)) { return box_t(t, tx(n)); }
+    }
+    return gx_plain(n);
+}
+fn gx_plain(n as *N) as *u8 {
     let is i64 as k = n.k;
     if (k == E_NUM) { return num_operand(n.num); }
     if (k == E_STR) {
@@ -2394,13 +2840,14 @@ fn gx(n as *N) as *u8 {
         if (with_n > 0) { return with_value(n.s, "", 0); }
         if (seq(n.s, "undefined") == 1) { return "UNDEF"; }
         let is *Var as v = lookup(g_scope, n.s);
+        if (typed(v) == 1) { return box_t(v.tk, v.cname); }
         if (cast(i64, v) != 0) {
             let is *u8 as r = sp(var_ref(v));
             tdz_guard(v, r, n.pos);
             return r;
         }
         tdz_top(n.pos);
-        return sp(fmt("rt_global(%)", strv(n.s), "", "", ""));
+        return sp(fmt("rt_global_c(%, %)", strv(n.s), ic(), "", ""));
     }
     if (k == E_THIS) { return this_expr(); }
     if (k == E_REGEX) { return sp(fmt("rt_regex_new(%, %)", strv_n(n.s, n.flag), strv(n.op), "", "")); }
@@ -2479,9 +2926,25 @@ fn gx(n as *N) as *u8 {
         if (t.k == E_ID) {
             let is *Var as v = lookup(g_scope, t.s);
             if (is_const(v) == 1) { const_error(); return "UNDEF"; }
+            if (typed(v) == 1) {
+                let is *u8 as was with mut = "";
+                let is *u8 as now with mut = "";
+                let is *u8 as op with mut = "+";
+                if (seq(n.op, "--") == 1) { op = "-"; }
+                if (v.tk == T_D) {
+                    was = spd(v.cname);
+                    now = spd(fmt("% % 1.0", was, op, "", ""));
+                } else {
+                    was = sp(v.cname);
+                    now = sp(fmt("% % 1", was, op, "", ""));
+                }
+                e2("% = %;\n", v.cname, now);
+                if (n.flag == 1) { return box_e(v.tk, now); }
+                return box_e(v.tk, was);
+            }
             let is *u8 as cv with mut = "";
             if (with_n > 0) { cv = with_value(t.s, "", 0); }
-            else if (cast(i64, v) != 0) { cv = sp(var_ref(v)); tdz_guard(v, cv, t.pos); } else { cv = fmt("rt_global(%)", strv(t.s), "", "", ""); }
+            else if (cast(i64, v) != 0) { cv = sp(var_ref(v)); tdz_guard(v, cv, t.pos); } else { cv = fmt("rt_global_c(%, %)", strv(t.s), ic(), "", ""); }
             let is *u8 as old = sp(fmt("rt_numeric(%)", cv, "", "", ""));
             let is *u8 as nv = sp(fmt("rt_inc(%, %)", old, one, "", ""));
             name_set(t.s, nv);
@@ -2513,6 +2976,11 @@ fn gx(n as *N) as *u8 {
         if (t.k == E_ID) {
             let is *Var as v = lookup(g_scope, t.s);
             if (is_const(v) == 1) { gx(n.b); const_error(); return "UNDEF"; }
+            if (typed(v) == 1) {
+                let is *N as e with mut = n.b;
+                if (plain == 0) { e = n.tsyn; }
+                return box_e(v.tk, t_store(v, e));
+            }
             if (plain == 1) {
                 let is *u8 as x = gx(n.b);
                 if (cast(i64, v) != 0 && v.need_tdz == 1 && with_n == 0) { tdz_guard(v, sp(var_ref(v)), t.pos); }
@@ -2521,7 +2989,7 @@ fn gx(n as *N) as *u8 {
             }
             let is *u8 as cv with mut = "";
             if (with_n > 0) { cv = with_value(t.s, "", 0); }
-            else if (cast(i64, v) != 0) { cv = sp(var_ref(v)); tdz_guard(v, cv, t.pos); } else { cv = sp(fmt("rt_global(%)", strv(t.s), "", "", "")); }
+            else if (cast(i64, v) != 0) { cv = sp(var_ref(v)); tdz_guard(v, cv, t.pos); } else { cv = sp(fmt("rt_global_c(%, %)", strv(t.s), ic(), "", "")); }
             if (lg == 1) {
                 let is *u8 as r = tmp();
                 e2("let is i64 as % with mut = %;\n", r, cv);
@@ -2831,7 +3299,8 @@ fn gs_plain(n as *N) as void {
         let is *N as d with mut = n.list;
         while (is_null(d) == 0) {
             if (is_null(d.a) == 0 && (d.a.k == E_FN || d.a.k == E_CLASS) && d.b.k == E_ID) { d.a.op = d.b.s; }
-            if (is_null(d.a) == 0) { let is *u8 as x = gx(d.a); gen_pat(d.b, x); }
+            if (is_null(d.a) == 0 && d.b.k == E_ID && typed(lookup(g_scope, d.b.s)) == 1) { t_store(lookup(g_scope, d.b.s), d.a); }
+            else if (is_null(d.a) == 0) { let is *u8 as x = gx(d.a); gen_pat(d.b, x); }
             else if (n.flag == 1 && d.b.k == E_ID) { lex_init(d.b.s, "UNDEF"); }
             d = d.next;
         }
@@ -3045,7 +3514,10 @@ fn compile_func(n as *N) as *u8 {
     open_env(n.scope);
     let is *Var as v with mut = f.vars;
     while (cast(i64, v) != 0) {
-        if (seq(v.cname, "slot") == 0) { e1("let is i64 as % with mut = UNDEF;\n", v.cname); }
+        if (typed(v) == 1) {
+            if (v.tk == T_D) { e1("let is f64 as % with mut = 0.0;\n", v.cname); }
+            else { e1("let is i64 as % with mut = 0;\n", v.cname); }
+        } else if (seq(v.cname, "slot") == 0) { e1("let is i64 as % with mut = UNDEF;\n", v.cname); }
         v = v.nextf;
     }
     tdz_enter(n.scope);
@@ -3675,6 +4147,7 @@ fn translate_plain(source as *u8, n as i64, out_n as *i64) as *u8 {
         st = st.next;
     }
     if (failed == 1) { return cast(*u8, 0); }
+    t_pass();
     name_vars();
     let is Buf as body with mut;
     body.p = cast(*u8, 0); body.n = 0; body.cap = 0;
