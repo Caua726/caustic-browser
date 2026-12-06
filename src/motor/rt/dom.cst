@@ -607,10 +607,24 @@ fn host_get(ov as i64, key as i64) as i64 {
     // element does by itself.
     let is i64 as pc with mut = ov;
     while (is_ptr(pc) == 1 && is_obj(pc) == 1) {
-        if (shape_find(cast(*Obj, pc).shape, key) >= 0) { return 0; }
+        if (host_real_prop(pc, key) == 1) { return 0; }
         pc = cast(*Obj, pc).proto;
     }
     return host_get_raw(ov, node, key);
+}
+// Whether this holds the name as a script's own doing. What only says that an interface has it (see
+// __hostSlot) is what the element does by itself.
+fn host_real_prop(p as i64, key as i64) as i64 {
+    let is *Obj as o = cast(*Obj, p);
+    let is i64 as i = shape_find(o.shape, key);
+    if (i < 0) { return 0; }
+    let is *Acc as ac = acc_of(o.slots[i]);
+    if (cast(i64, ac) != 0 && is_ptr(ac.getter) == 1 && (cast(*Obj, ac.getter).frozen & 16) != 0) { return 0; }
+    return 1;
+}
+fn n_host_slot(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    cast(*Obj, a).frozen = cast(*Obj, a).frozen | 16;
+    return a;
 }
 // What the document itself says, whatever a script has put on the prototypes.
 fn n_nav_get(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
@@ -748,7 +762,7 @@ fn host_set(ov as i64, key as i64, v as i64) as i32 {
     if (own_at >= 0 && cast(i64, acc_of(cast(*Obj, ov).slots[own_at])) != 0) { return 0; }
     let is i64 as pw with mut = cast(*Obj, ov).proto;
     while (is_ptr(pw) == 1 && is_obj(pw) == 1) {
-        if (shape_find(cast(*Obj, pw).shape, key) >= 0) { return 0; }
+        if (host_real_prop(pw, key) == 1) { return 0; }
         pw = cast(*Obj, pw).proto;
     }
     return host_set_raw(ov, node, key, v);
@@ -1748,7 +1762,23 @@ fn dom_init() as void {
     else { rt_seti(nav, lit("userAgent"), lit("CausticBrowser")); }
     if (cast(i64, host_t) != 0) { rt_seti(nav, lit("language"), host_str(H_URL, 3)); }
     else { rt_seti(nav, lit("language"), lit("en")); }
-    rt_seti(nav, lit("platform"), lit("Linux"));
+    // What this machine is. The running kernel knows.
+    let is [65]u8 as un_m with mut;
+    let is [390]u8 as un with mut;
+    let is i64 as um with mut = 0;
+    if (syscall(63, &un) == 0) { while (um < 64 && un[260 + um] != 0) { un_m[um] = un[260 + um]; um = um + 1; } }
+    let is i64 as plat with mut = lit("Linux");
+    if (um > 0) { plat = str_concat(lit("Linux "), str_new(cast(i64, &un_m), um)); }
+    rt_seti(nav, lit("platform"), plat);
+    // How many processors it may use.
+    let is [128]i64 as cpus with mut;
+    let is i64 as ci with mut = 0;
+    while (ci < 128) { cpus[ci] = 0; ci = ci + 1; }
+    let is i64 as cn with mut = 0;
+    let is i64 as cgot = syscall(204, 0, 1024, &cpus);
+    if (cgot > 0) { ci = 0; while (ci < 128) { let is i64 as cw with mut = cpus[ci]; while (cw != 0) { cw = cw & (cw - 1); cn = cn + 1; } ci = ci + 1; } }
+    if (cn < 1) { cn = 1; }
+    rt_seti(nav, lit("hardwareConcurrency"), box_i(cn));
     def_prop(g, "navigator", nav);
     if (cast(i64, host_t) != 0) {
         def_n(g, "__navigate", fn_ptr(n_navigate));
@@ -1757,6 +1787,7 @@ fn dom_init() as void {
         def_n(g, "__runScriptSlot", fn_ptr(n_run_slot));
         def_n(g, "__curSet", fn_ptr(n_cur_set));
         def_n(g, "__holdReady", fn_ptr(n_hold_ready));
+        def_n(g, "__hostSlot", fn_ptr(n_host_slot));
         def_n(g, "__storeGen", fn_ptr(n_store_gen));
         def_n(g, "__storeGet", fn_ptr(n_store_get));
         def_n(g, "__storeAdd", fn_ptr(n_store_add));

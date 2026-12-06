@@ -133,6 +133,8 @@ struct Page {
     js_vh         as f64;
     js_done       as i64;
     scripts_ran   as i64;
+    style_gen     as i64;
+    laid_gen      as i64;
     scripts_wait  as i64;       // all here, and they run after the page has been shown
     ua_sheet      as *sh.Sheet;
     in_scripts    as i64;
@@ -859,6 +861,8 @@ fn _start_document(p as *Page) as void {
     p.js_done = 0;
     p.scripts_ran = 0;
     p.scripts_wait = 0;
+    p.style_gen = 1;
+    p.laid_gen = 0;
     p.in_scripts = 0;
     p.win_fired = 0;
     p.win_since = 0;
@@ -1335,6 +1339,7 @@ fn _js_rect(user as *u8, node as *dom.Node, which as i64) as i64 {
     if (jshost.dirty == 1 || p.root == null) {
         _style_again(p, p.engine.vw, p.engine.vh);
         relayout(p, p.vw, p.vh, &p.js_list);
+        p.laid_gen = p.style_gen;
         jshost.dirty = 2;
         // What is showing did not come from this, and has to be made again.
         p.dirty = 1;
@@ -1422,11 +1427,18 @@ fn _cs_color(out as i64, c as i64) as i64 {
     *cast(*i64, out) = cast(i64, &_cs);
     return n + 1;
 }
+// What a script reads from the boxes. The list stays out of date until something shows it, and that does not
+// make the boxes any older: once laid out for these styles, they stay as they are.
+fn _js_layout(p as *Page) as void {
+    if (p.root != null && (p.dirty == 0 || p.laid_gen == p.style_gen)) { return; }
+    relayout(p, p.vw, p.vh, &p.js_list);
+    p.laid_gen = p.style_gen;
+}
 // One of the properties getComputedStyle reports, by its number in the script's list.
 // transform as a script reads it: what it resolves to, about the box's own corner.
 let is [256]u8 as _cs_m with mut;
 fn _cs_transform(p as *Page, node as *dom.Node, out as i64) as i64 {
-    if (p.root == null || p.dirty == 1) { relayout(p, p.vw, p.vh, &p.js_list); }
+    _js_layout(p);
     if (p.root == null) { return 0; }
     let is *bx.Box as b = layout.box_of(p.root, node);
     if (b == null || paint.has_transform(b) == 0) { return _cs_word(out, "none"); }
@@ -1488,7 +1500,7 @@ fn _js_computed(user as *u8, node as *dom.Node, which as i64, out as i64) as i64
         return _cs_word(out, "visible");
     }
     if (which == 3 || which == 4) {
-        if (p.root == null || p.dirty == 1) { relayout(p, p.vw, p.vh, &p.js_list); }
+        _js_layout(p);
         if (p.root == null) { return 0; }
         let is *bx.Box as b = layout.box_of(p.root, node);
         if (b == null) { return _cs_word(out, "auto"); }
@@ -1497,7 +1509,7 @@ fn _js_computed(user as *u8, node as *dom.Node, which as i64, out as i64) as i64
     }
     if (which >= 9 && which <= 24) {
         // Margins, padding, border widths and offsets, in that order, each top, right, bottom, left.
-        if (p.root == null || p.dirty == 1) { relayout(p, p.vw, p.vh, &p.js_list); }
+        _js_layout(p);
         if (p.root == null) { return 0; }
         let is *bx.Box as b = layout.box_of(p.root, node);
         let is i64 as side = (which - 9) % 4;
@@ -2082,7 +2094,11 @@ fn relayout(p as *Page, vw as f64, vh as f64, l as *dl.List) as void {
     p.c.vw = vw;
     if (p.parent == null && p.bar_on == 1) { p.c.vw = vw - BAR_WIDTH; }
     p.c.vh = vh;
+    let is i64 as lt0 = _us_now();
     p.root = layout.run(&p.c, &p.doc);
+    lay_us = lay_us + _us_now() - lt0;
+    lay_n = lay_n + 1;
+    _st_report();
     _settle_bar(p, vw, vh);
     _let_go_of_styles(p);
     // A style that asks how big its container is can only be answered from a layout, and
@@ -2173,10 +2189,48 @@ fn _let_go_of_styles(p as *Page) as void {
 }
 
 // New styles for everything, with the old ones kept until what changed has been seen.
+let is i64 as st_times with mut = -1;
+let is i64 as st_n with mut = 0;
+let is i64 as st_us with mut = 0;
+let is i64 as lay_n with mut = 0;
+let is i64 as lay_us with mut = 0;
+fn _us_now() as i64 { let is [2]i64 as t with mut; syscall(228, 1, &t); return t[0] * 1000000 + t[1] / 1000; }
+fn _st_report() as void {
+    if (st_times < 0) { st_times = cast(i64, env.getenv("CAUSTIC_JS_TIMES") != null); }
+    if (st_times == 0 || (st_n + lay_n) % 16 != 0) { return; }
+    let is [128]u8 as b;
+    let is i64 as a with mut = 0;
+    let is *u8 as h = "pg: style ";
+    while (h[a] != 0) { b[a] = h[a]; a = a + 1; }
+    a = _st_num(cast(*u8, &b), a, st_n);
+    b[a] = 47; a = a + 1;
+    a = _st_num(cast(*u8, &b), a, st_us / 1000);
+    b[a] = 32; b[a + 1] = 108; b[a + 2] = 32; a = a + 3;
+    a = _st_num(cast(*u8, &b), a, lay_n);
+    b[a] = 47; a = a + 1;
+    a = _st_num(cast(*u8, &b), a, lay_us / 1000);
+    b[a] = 10; a = a + 1;
+    syscall(1, 2, &b, a);
+}
+fn _st_num(b as *u8, a0 as i64, v as i64) as i64 {
+    let is [24]u8 as d;
+    let is i64 as n with mut = 0;
+    let is i64 as x with mut = v;
+    if (x == 0) { d[0] = 48; n = 1; }
+    while (x > 0) { d[n] = cast(u8, 48 + x % 10); x = x / 10; n = n + 1; }
+    let is i64 as a with mut = a0;
+    while (n > 0) { n = n - 1; b[a] = d[n]; a = a + 1; }
+    return a;
+}
 fn _style_again(p as *Page, vw as f64, vh as f64) as void {
     let is arena.Arena as old with mut = p.style_a;
     arena.init(&p.style_a);
+    p.style_gen = p.style_gen + 1;
+    let is i64 as t0 = _us_now();
     style.style_document(&p.engine, &p.doc, vw, vh);
+    st_us = st_us + _us_now() - t0;
+    st_n = st_n + 1;
+    _st_report();
     anim.after_restyle(&p.motion, &p.doc, time.now_ms());
     // The boxes are made a while after this, when a script has done it, and can be asked things until then.
     if (p.held == 0) { p.style_held = old; p.held = 1; }
