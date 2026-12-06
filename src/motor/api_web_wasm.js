@@ -15,7 +15,7 @@ var errClass=function(name){
   return C;
 };
 var CompileError=errClass("CompileError"),LinkError=errClass("LinkError"),RuntimeError=errClass("RuntimeError");
-V(G,"__WasmRuntimeError",RuntimeError);
+V(G,"__WasmRuntimeError",RuntimeError);V(G,"__WasmLinkError",LinkError);
 var W={};tag(W,"WebAssembly");
 var byMem=new Map,byTable=new Map,byGlobal=new Map;
 var bytesOf=function(b,what){
@@ -69,16 +69,13 @@ tag(Memory.prototype,"WebAssembly.Memory");
 var memOf=function(p){var m=byMem.get(p);if(!m){m=Object.create(Memory.prototype);V(m,"_p",p);V(m,"_b",null);byMem.set(p,m)}return m};
 AC(Memory.prototype,"buffer",function(){
   var n=__wasm(10,this._p);
-  if(!this._b||this._b.byteLength!==n){
-    if(this._b)__wasm(12,this._b);
-    this._b=__wasm(9,this._p);
-  }
+  if(!this._b||this._b.byteLength!==n)this._b=__wasm(9,this._p);
   return this._b;
 });
 V(Memory.prototype,"grow",function grow(d){
   var r=__wasm(11,this._p,+d);
   if(r<0)throw new RangeError("WebAssembly.Memory.grow(): Maximum memory size exceeded");
-  if(this._b){__wasm(12,this._b);this._b=null}
+  this._b=null;
   return r;
 });
 
@@ -92,6 +89,7 @@ var Table=function Table(d,init){
   var n=+d.initial,m=d.maximum===undefined?-1:+d.maximum;
   if(m!==-1&&m<n)throw new RangeError("WebAssembly.Table(): Property 'maximum': value "+m+" is below the lower bound");
   var p=__wasm(13,k,n,m);
+  if(!p)throw new RangeError("WebAssembly.Table(): could not allocate the table");
   V(this,"_p",p);byTable.set(p,this);
   if(init!==undefined)for(var i=0;i<n;i++)__wasm(16,p,i,init);
 };
@@ -164,14 +162,13 @@ var instantiate=function(mod,imp){
   for(var j=0;j<names.length;j+=2){
     var kind=names[j+1],val=got[j/2];
     if(kind===0){
-      var ix=__wasm(22,mod._p,j/2);
+      var ix=__wasm(24,mod._p,j/2);
       try{Object.defineProperty(val,"name",{value:String(ix),configurable:true})}catch(x){}
     }
     else if(kind===1)val=tableOf(val);
     else if(kind===2)val=memOf(val);
     else{
-      var gi=__wasm(22,mod._p,j/2),ti=__wasm(21,mod._p,gi);
-      val=globalOf(val,ti[0],ti[1]);
+      val=globalOf(val,__wasm(21,val),__wasm(22,mod._p,__wasm(24,mod._p,j/2)));
     }
     Object.defineProperty(e,names[j],{value:val,enumerable:true});
   }

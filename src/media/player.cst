@@ -1087,13 +1087,13 @@ fn page_gone(owner as *u8) as void {
 
 // What the network brings a source directly, not by way of a script: a video from another origin
 // plays without its bytes being any script's to read.
-fn net_head(id as i64, status as i64) as void {
+fn net_head(id as i64, status as i64, owner as *u8) as void {
     let is *Source as s = _source(id);
-    if (cast(i64, s) != 0 && status == 200) { s.skip = s.want; }
+    if (cast(i64, s) != 0 && s.pl.owner == owner && status == 200) { s.skip = s.want; }
 }
-fn net_part(id as i64, data as *u8, n0 as i64) as i64 {
+fn net_part(id as i64, data as *u8, n0 as i64, owner as *u8) as i64 {
     let is *Source as s = _source(id);
-    if (cast(i64, s) == 0) { return 0; }
+    if (cast(i64, s) == 0 || s.pl.owner != owner) { return 0; }
     let is *u8 as p with mut = data;
     let is i64 as n with mut = n0;
     if (s.skip > 0) {
@@ -1252,12 +1252,17 @@ fn _info(pl as *Player, o as *f64, n as i64, take as i64) as i64 {
 // q: 0 the player or source or node, 1 a number, 2 bytes, 3 how many of them.
 fn op(which as i64, q as *i64, owner as *u8) as i64 {
     if (which == OP_OPEN) { return _open(cast(*dom.Node, q[0]), owner); }
+    // A number can come from any script of any page, and only its own page's are its to use.
+    if (which == OP_SOURCE || which == OP_CLOSE) {
+        let is *Player as mine = _player(q[0]);
+        if (cast(i64, mine) == 0 || mine.owner != owner) { return 0 - 1; }
+    }
     if (which == OP_SOURCE) { return _add_source(q[0], q[1]); }
     if (which == OP_CLOSE) { _close(q[0]); return 0; }
     if (which == OP_FEED || which == OP_WANT || which == OP_END || which == OP_REMOVE || which == OP_RESET ||
         which == OP_OFFSET || which == OP_SRC_SEEK || which == OP_SRC_CLOSE) {
         let is *Source as s = _source(q[0]);
-        if (cast(i64, s) == 0) { return 0 - 1; }
+        if (cast(i64, s) == 0 || s.pl.owner != owner) { return 0 - 1; }
         if (which == OP_FEED) {
             if (s.mse == 1) { return _mse_feed(s, q[0], cast(*u8, q[2]), q[3]); }
             return _push(s, q[0], cast(*u8, q[2]), q[3]);
@@ -1317,7 +1322,7 @@ fn op(which as i64, q as *i64, owner as *u8) as i64 {
         return 0;
     }
     let is *Player as pl = _player(q[0]);
-    if (cast(i64, pl) == 0) { return 0 - 1; }
+    if (cast(i64, pl) == 0 || pl.owner != owner) { return 0 - 1; }
     if (which == OP_INFO) { return _info(pl, cast(*f64, q[2]), q[3] / 8, q[1]); }
     if (which == OP_RANGES) {
         let is i64 as kind = q[1] & 1;
@@ -1367,11 +1372,12 @@ fn op(which as i64, q as *i64, owner as *u8) as i64 {
     } else if (which == OP_VOLUME) {
         if (q[1] == 0 - 1) { pl.muted = 1; }
         else if (q[1] == 0 - 2) { pl.muted = 0; }
-        else { pl.volume = q[1]; }
+        else if (q[1] >= 0 && q[1] <= 256) { pl.volume = q[1]; }
     } else if (which == OP_RATE) {
         pl.base = _clock_locked(pl);
         pl.at = _now();
-        pl.rate = cast(f64, q[1]) / 1000.0;
+        // Not nothing and not a million: the sound loop goes by steps of it.
+        if (q[1] >= 62 && q[1] <= 16000) { pl.rate = cast(f64, q[1]) / 1000.0; }
     } else if (which == OP_MSE_END) {
         pl.eos = q[1];
     } else if (which == OP_EVICT) {
@@ -1409,7 +1415,7 @@ fn op(which as i64, q as *i64, owner as *u8) as i64 {
             let is *i64 as size = cast(*i64, cast(i64, q[2]) + bytes_n - 16);
             let is i64 as w = size[0];
             let is i64 as h = size[1];
-            if (w > 0 && h > 0 && w * h * 4 + 16 == bytes_n && pl.img.width == 0) {
+            if (w > 0 && h > 0 && w <= 65536 && h <= 65536 && w * h * 4 + 16 == bytes_n && pl.img.width == 0) {
                 let is i64 as slot = _ring_take(pl, w, h);
                 if (slot >= 0) {
                     _copy(pl.ring[slot].px, cast(*u8, q[2]), w * h * 4);

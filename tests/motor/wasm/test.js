@@ -114,6 +114,29 @@ L.push("unknown-op: "+WebAssembly.validate(mod({types:[ty([],[])],funcs:[0],code
 // A loop long enough to matter: a sum, in i32 and in i64.
 var loop=run({types:[ty([I32],[I64])],funcs:[0],exports:[exp("f",0,0)],code:[{locals:[[1,I64]],b:[2,64,3,64,32,0,69,13,1,32,1,32,0,173,124,33,1,32,0,65,1,107,33,0,12,0,11,11,32,1]}]}).f;
 L.push("loop: "+loop(1000000));
+// What must not be accepted: a number taken for something else would be followed as an address.
+var inv=function(m){return WebAssembly.validate(mod(m))};
+L.push("invalid: "+[
+ inv({types:[ty([],[])],funcs:[0],tables:[[FR,0,1]],code:[{b:[65,0,65,5,38,0]}]}),
+ inv({types:[ty([],[I32])],funcs:[0],code:[{b:[]}]}),
+ inv({types:[ty([],[])],funcs:[0],code:[{b:[106,26]}]}),
+ inv({types:[ty([],[])],funcs:[0],code:[{b:[66,1,65,1,106,26]}]}),
+ inv({types:[ty([],[])],funcs:[0],code:[{b:[32,9,26]}]}),
+ inv({types:[ty([],[])],funcs:[0],code:[{b:[16,9]}]}),
+ inv({types:[ty([],[])],funcs:[0],code:[{b:[65,0,40,2,0,26]}]}),
+ inv({types:[ty([],[])],funcs:[0],mems:[[0,1]],code:[{b:[65,0,40,9,0,26]}]}),
+ inv({types:[ty([],[])],funcs:[0],globals:[[I32,0,65,1,11]],code:[{b:[65,2,36,0]}]}),
+ inv({types:[ty([],[])],funcs:[0],globals:[[FR,0,65,1,11]],code:[{b:[]}]}),
+ inv({types:[ty([],[])],funcs:[0],tables:[[XR,0,1]],code:[{b:[65,0,17,0,0]}]}),
+ inv({types:[ty([],[])],funcs:[0],code:[{b:[65,1]}]}),
+ inv({types:[ty([],[])],funcs:[0],code:[{b:[2,64,65,1,11]}]}),
+ inv({types:[ty([],[])],funcs:[0],code:[{b:[12,5]}]}),
+ inv({types:[ty([],[])],funcs:[0],exports:[exp("x",0,9)],code:[{b:[]}]}),
+ inv({types:[ty([I32],[])],funcs:[0],start:0,code:[{b:[]}]}),
+ inv({types:[ty([],[])],funcs:[0],tables:[[FR,0,1]],elems:[[0,65,0,11,1,9]],code:[{b:[]}]}),
+ inv({types:[ty([],[])],funcs:[0],code:[{b:[65,0,4,I32,65,1,11,26]}]}),
+].join());
+L.push("link-types: "+(function(){var one=run({types:[ty([I32],[I32])],funcs:[0],exports:[exp("f",0,0)],code:[{b:[32,0]}]}).f;try{run({types:[ty([],[])],imports:[str("a").concat(str("f"),[0,0])]},{a:{f:one}});return "no"}catch(e){return e.name}})()+" "+(function(){try{run({types:[],imports:[str("a").concat(str("g"),[3,I32,0])]},{a:{g:new WebAssembly.Global({value:"f64"},1)}});return "no"}catch(e){return e.name}})());
 var pass=[];
 WebAssembly.instantiate(mod({types:[ty([],[I32])],funcs:[0],exports:[exp("v",0,0)],code:[{b:[65,5]}]})).then(function(r){pass.push(r.instance.exports.v(),r.module instanceof WebAssembly.Module);return WebAssembly.compile(mod({types:[ty([],[I32])],funcs:[0],exports:[exp("v",0,0)],code:[{b:[65,6]}]}))}).then(function(m){return WebAssembly.instantiate(m)}).then(function(i){pass.push(i.exports.v(),i instanceof WebAssembly.Instance);return WebAssembly.instantiate(new Uint8Array([1]))}).catch(function(e){pass.push(e.name)}).then(function(){L.push("async: "+pass.join());
   if(typeof document==="object")document.getElementById("out").textContent=L.join("\n");else console.log(L.join("\n"))});
