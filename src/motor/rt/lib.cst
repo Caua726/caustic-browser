@@ -113,6 +113,102 @@ fn arr_this(t as i64) as *Arr {
     if (arr_real(t) == 1) { return cast(*Arr, t); }
     return cast(*Arr, arr_like(t));
 }
+// The array methods that call back, for a real array and a real function, without paying for a
+// script's way of asking the same things. Each looks again at the array after every call, as they must.
+fn n_afn(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    if (is_ptr(a) == 1 && kind_of(a) == K_ARR && is_ptr(b) == 1 && kind_of(b) == K_FN) { return TRUEV; }
+    return FALSEV;
+}
+// Whether index i is there, and if so its value in *out.
+fn a_call(f as i64, t as i64, x as i64, y as i64, z as i64, u as i64) as i64 {
+    rt_callee = f;
+    rt_ran = rt_ran + 1;
+    return call(cast(*Obj, f).code, cast(*Obj, f).env, t, x, y, z, u);
+}
+fn a_room() as void {
+    let is i64 as here = 0;
+    if (cast(i64, &here) < stack_limit) { too_deep(); }
+}
+fn a_at(a as i64, i as i64, out as *i64) as i64 {
+    let is *Arr as ar = cast(*Arr, a);
+    if (i < ar.len) {
+        let is i64 as w = ar.data[i];
+        if (w != UNDEF || ar.code == cast(*u8, 0)) { *out = w; return 1; }
+    }
+    if (rt_in(box_i(i), a) != TRUEV) { return 0; }
+    *out = UNDEF;
+    return 1;
+}
+fn n_aeach(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    a_room();
+    let is i64 as i with mut = 0;
+    while (i < cast(*Arr, a).len) {
+        let is i64 as v with mut = UNDEF;
+        if (a_at(a, i, &v) == 1) { rt_argc = 3; a_call(b, c, v, box_i(i), a, UNDEF); }
+        i = i + 1;
+    }
+    return UNDEF;
+}
+fn n_amap(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    a_room();
+    let is i64 as n = cast(*Arr, a).len;
+    let is i64 as r with mut = arr_new(n + 1);
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        let is i64 as v with mut = UNDEF;
+        if (a_at(a, i, &v) == 1) {
+            rt_argc = 3;
+            let is i64 as x = a_call(b, c, v, box_i(i), a, UNDEF);
+            arr_push(r, x);
+        } else {
+            cast(*Arr, r).code = ARR_HOLES;
+            arr_push(r, UNDEF);
+        }
+        i = i + 1;
+    }
+    return r;
+}
+fn n_afilter(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    a_room();
+    let is i64 as r with mut = arr_new(4);
+    let is i64 as i with mut = 0;
+    while (i < cast(*Arr, a).len) {
+        let is i64 as v with mut = UNDEF;
+        if (a_at(a, i, &v) == 1) {
+            rt_argc = 3;
+            if (rt_truthy(a_call(b, c, v, box_i(i), a, UNDEF)) == 1) { arr_push(r, v); }
+        }
+        i = i + 1;
+    }
+    return r;
+}
+fn n_areduce(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    a_room();
+    let is i64 as n = cast(*Arr, a).len;
+    let is i64 as acc with mut = c;
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        let is i64 as v with mut = UNDEF;
+        if (a_at(a, i, &v) == 1) { rt_argc = 4; acc = a_call(b, UNDEF, acc, v, box_i(i), a); }
+        i = i + 1;
+    }
+    return acc;
+}
+// some, and every as some of what fails: the callback's answer is true for one, false for the other.
+fn n_asome(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    a_room();
+    let is i64 as want = cast(i64, d == TRUEV);
+    let is i64 as i with mut = 0;
+    while (i < cast(*Arr, a).len) {
+        let is i64 as v with mut = UNDEF;
+        if (a_at(a, i, &v) == 1) {
+            rt_argc = 3;
+            if (cast(i64, rt_truthy(a_call(b, c, v, box_i(i), a, UNDEF))) == want) { return TRUEV; }
+        }
+        i = i + 1;
+    }
+    return FALSEV;
+}
 fn n_push(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     if (arr_real(t) == 0) {
         let is i64 as argc = rt_argc;
@@ -370,7 +466,17 @@ fn n_char_at(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64
     if (r == UNDEF) { return lit(""); }
     return r;
 }
+let is [128]i64 as ascii_strs with mut;
 fn from_units(n as i64, a as i64, b as i64, c as i64, d as i64, mask as i64) as i64 {
+    // One letter is a thing scripts ask for a great many times, and it never changes.
+    if (n == 1 && (a >> 49) == -1 && int_of(a) >= 0 && int_of(a) < 128) {
+        let is i64 as ch = int_of(a);
+        if (ascii_strs[ch] == 0) {
+            let is [4]u8 as one;
+            ascii_strs[ch] = str_new(cast(i64, &one), cp_put(cast(*u8, &one), ch));
+        }
+        return ascii_strs[ch];
+    }
     let is i64 as args = rt_rest(0, n, a, b, c, d);
     let is i64 as out with mut = lit("");
     let is i64 as i with mut = 0;

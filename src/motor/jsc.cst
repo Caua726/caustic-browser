@@ -8,9 +8,9 @@ struct N {
     a as *N; b as *N; c as *N; d as *N; list as *N; next as *N;
     scope as *Scope; fnc as *Func; outl as i64; iife as i64; srcs as i64; srce as i64; pos as i64; home as i64; nocons as i64;
 }
-struct Var { tk as i64; ts as i64; treg as i64; konst as i64; name as *u8; func as *Func; sc as *Scope; owner as *Scope; in_loop as i64; captured as i64; slot as i64; cname as *u8; next as *Var; nextf as *Var; prop as i64; hnext as *Var; hash as i64; lex as i64; dend as i64; sw as i64; need_tdz as i64; }
+struct Var { tk as i64; ts as i64; treg as i64; konst as i64; name as *u8; func as *Func; sc as *Scope; owner as *Scope; in_loop as i64; captured as i64; slot as i64; cname as *u8; next as *Var; nextf as *Var; sp as i64; dname as *u8; uses as i64; run_uses as i64; run_wrote as i64; run_early as i64; rlocal as i64; prop as i64; hnext as *Var; hash as i64; lex as i64; dend as i64; sw as i64; need_tdz as i64; }
 struct Scope { parent as *Scope; func as *Func; vars as *Var; has_env as i64; nslots as i64; ename as *u8; }
-struct Func { uses_nt as i64; derived as i64; parent as *Func; node as *N; root as *Scope; arrow as i64; has_try as i64; needs_argc as i64; this_var as *Var; args_var as *Var; self_var as *Var; vars as *Var; nextall as *Func; cname as *u8; uses_this as i64; strict as i64; hoisted as i64; }
+struct Func { uses_nt as i64; derived as i64; parent as *Func; node as *N; root as *Scope; arrow as i64; has_try as i64; needs_argc as i64; this_var as *Var; args_var as *Var; self_var as *Var; vars as *Var; spec as i64; spc as *u8; nextall as *Func; cname as *u8; uses_this as i64; strict as i64; hoisted as i64; }
 struct Buf { p as *u8; n as i64; cap as i64; }
 struct Chunk { next as *Chunk; size as i64; }
 
@@ -1765,6 +1765,7 @@ fn typed(v as *Var) as i64 {
 fn ty_int(t as i64) as i64 { return cast(i64, t <= 53); }
 fn ty_calc(n as *N) as i64 {
     let is i64 as k = n.k;
+    if (sp_stmt == 1 && sp_is_leaf(n) == 1) { return T_D; }
     if (k == E_NUM) { return t_lit(n.num); }
     if (k == E_ID) { return t_ty_of(n.tv); }
     if (k == E_UN) {
@@ -1995,7 +1996,9 @@ fn t_settle() as void {
         let is *TW as w with mut = t_writes;
         while (cast(i64, w) != 0) {
             if (w.v.ts == 1) {
+                if (t_spec == 1) { sp_stmt = sp_root_ok(w.e); }
                 let is i64 as t = ty(w.e);
+                sp_stmt = 0;
                 let is i64 as want with mut = T_D;
                 if (t == T_BOX) { want = T_BOX; }
                 else if (t <= T_I32) { want = T_I32; }
@@ -2024,6 +2027,7 @@ fn t_func(f as *Func) as void {
         v = v.nextf;
     }
     t_settle();
+    sp_analyze(f, n);
 }
 fn t_pass() as void {
     t_final = 0;
@@ -2341,6 +2345,7 @@ fn tx_lit(x as f64) as *u8 {
 }
 fn tx(n as *N) as *u8 {
     let is i64 as k = n.k;
+    if (sp_stmt == 1 && sp_is_leaf(n) == 1) { return sp_leaf(n); }
     let is i64 as t = ty(n);
     if (k == E_NUM) {
         if (t == T_D) { return tx_lit(n.num); }
@@ -2366,12 +2371,11 @@ fn tx(n as *N) as *u8 {
         return sp(fmt("cast(i64, cast(i32, % ^ -1))", tx_w(n.a), "", "", ""));
     }
     // A number and a box: the box as a double, here, instead of boxing the number for the runtime.
-    if (t == T_D && k == E_BIN && (ty(n.a) == T_BOX || ty(n.b) == T_BOX) && (seq(n.op, "-") == 1 || seq(n.op, "*") == 1 || seq(n.op, "/") == 1 || seq(n.op, "%") == 1)) {
+    if (t == T_D && k == E_BIN && (ty(n.a) == T_BOX || ty(n.b) == T_BOX) && (seq(n.op, "-") == 1 || seq(n.op, "*") == 1 || seq(n.op, "/") == 1)) {
         let is *u8 as da with mut = "";
         let is *u8 as db with mut = "";
         if (ty(n.a) == T_BOX) { da = spd(fmt("rt_d_of(%)", gx(n.a), "", "", "")); } else { da = tx_d(n.a); }
         if (ty(n.b) == T_BOX) { db = spd(fmt("rt_d_of(%)", gx(n.b), "", "", "")); } else { db = tx_d(n.b); }
-        if (seq(n.op, "%") == 1) { return spd(fmt("rt_modd(%, %)", da, db, "", "")); }
         return spd(fmt("% % %", da, n.op, db, ""));
     }
     if (ty(n.a) == T_BOX || ty(n.b) == T_BOX) {
@@ -2471,6 +2475,11 @@ fn call_args(first as *N) as *u8 {
 }
 fn mem_get(n as *N, o as *u8, k as *u8) as *u8 {
     let is *u8 as t = tmp();
+    if (n.k == E_IDX && n.b.k == E_ID && with_n == 0 && typed(lookup(g_scope, n.b.s)) == 1 && lookup(g_scope, n.b.s).tk <= 53) {
+        // An index that is a whole number already need not be boxed to be looked at.
+        e3("let is i64 as % = rt_geti_i(%, %);\n", t, o, lookup(g_scope, n.b.s).cname);
+        return t;
+    }
     if (n.k == E_IDX) { e3("let is i64 as % = rt_geti(%, %);\n", t, o, k); return t; }
     let is *u8 as f with mut = "rt_get";
     if (seq(n.s, "length") == 1) { f = "rt_length"; }
@@ -2479,6 +2488,11 @@ fn mem_get(n as *N, o as *u8, k as *u8) as *u8 {
     return t;
 }
 fn mem_set(n as *N, o as *u8, k as *u8, v as *u8) as void {
+    if (n.k == E_MEM && (sp_fn == 1 || seq(n.s, "sqrt") == 1 || seq(n.s, "abs") == 1)) { e0("rt_ran = rt_ran + 1;\n"); }
+    if (n.k == E_IDX && n.b.k == E_ID && with_n == 0 && typed(lookup(g_scope, n.b.s)) == 1 && lookup(g_scope, n.b.s).tk <= 53) {
+        e3("rt_seti_i(%, %, %);\n", o, lookup(g_scope, n.b.s).cname, v);
+        return;
+    }
     if (n.k == E_IDX) { e3("rt_seti(%, %, %);\n", o, k, v); return; }
     e4("rt_set(%, %, %, %);\n", o, strv(n.s), v, ic());
 }
@@ -2536,6 +2550,7 @@ let is i64 as pat_assign with mut = 0;
 fn const_error() as void { e0("rt_error(\"TypeError\", \"Assignment to constant variable.\");\n"); }
 fn name_set(name as *u8, x as *u8) as void {
     let is *Var as v = lookup(g_scope, name);
+    if (sp_fn == 1 && cast(i64, v) == 0) { e0("rt_ran = rt_ran + 1;\n"); }
     if (with_n > 0) {
         let is i64 as opened with mut = 0;
         let is i64 as i with mut = with_n - 1;
@@ -2555,7 +2570,7 @@ fn name_set(name as *u8, x as *u8) as void {
         return;
     }
     if (cast(i64, v) != 0) { e2("% = %;\n", var_ref(v), x); }
-    else { e3("rt_global_set_c(%, %, %);\n", strv(name), x, ic()); }
+    else { if (seq(name, "Math") == 1) { e0("rt_ran = rt_ran + 1;\n"); } e3("rt_global_set_c(%, %, %);\n", strv(name), x, ic()); }
 }
 // A declaration gives its variable its first value: at a script's top level that lives among the
 // global names, where even a const has to take it once.
@@ -2914,6 +2929,17 @@ fn gx_plain(n as *N) as *u8 {
             return r;
         }
         tdz_top(n.pos);
+        if (sp_fast == 1) {
+            // A global's value lasts for as long as nothing has run; a getter never counts as lasting.
+            let is *u8 as gv = sp_fvar("i64", "0");
+            let is *u8 as seen = sp_fvar("i64", "0");
+            e2("if (% != rt_ran) {\n% = ", seen, gv);
+            e2("rt_gl_pure(%, %);\n", strv(n.s), ic());
+            e1("if (% == 0) {\n", gv);
+            e3("% = rt_global_c(%, %);\n", gv, strv(n.s), ic());
+            e2("} else {\n% = rt_ran;\n}\n}\n", seen, "");
+            return sp(gv);
+        }
         return sp(fmt("rt_global_c(%, %)", strv(n.s), ic(), "", ""));
     }
     if (k == E_THIS) { return this_expr(); }
@@ -3244,9 +3270,9 @@ fn loop_continue_code(i as i64) as void {
     let is *Scope as sc = loop_scope[i];
     if (lk == L_FOR) {
         if (cast(i64, sc) != 0 && sc.has_env == 1) { e3("% = rt_env_copy(%, %);\n", sc.ename, sc.ename, itos(sc.nslots)); }
-        if (is_null(loop_n[i]) == 0) { gx(loop_n[i]); }
+        if (is_null(loop_n[i]) == 0) { sp_gx(loop_n[i]); }
     }
-    if (lk == L_DO) { e1("if (!(%)) { break; }\n", cnd(loop_n[i])); }
+    if (lk == L_DO) { e1("if (%) { } else { break; }\n", sp_cnd(loop_n[i])); }
     e0("continue;\n");
 }
 fn gen_jump(n as *N, is_cont as i64) as void {
@@ -3336,6 +3362,963 @@ fn gen_try(n as *N) as void {
     }
 }
 // In the script of a very big one, the compiler is spared a hundred thousand names in one scope.
+// ── Code that assumes it is dealing with numbers, and can stop assuming ──
+// In a function with a loop, a value read from a property or a variable in the middle of arithmetic
+// is nearly always a number, but nothing here can know it. So a statement that does only arithmetic on
+// such reads is written twice: once on doubles, with each read looked at on the way and nothing
+// written until all have been seen to be numbers, and once the ordinary way. The first read that is not
+// a number ends the assuming for this call: what was in doubles goes back into boxes, the statement
+// runs the ordinary way, and so does the rest of the call. A function that keeps being wrong stops trying.
+let is i64 as t_spec with mut = 0;
+let is i64 as sp_stmt with mut = 0;
+let is i64 as sp_fn with mut = 0;
+let is *Func as sp_func with mut = cast(*Func, 0);
+let is *u8 as sp_bad with mut = cast(*u8, 0);
+let is i64 as sp_loops with mut = 0;
+let is i64 as sp_p0 with mut = 0;
+let is i64 as sp_fast with mut = 0;
+let is i64 as sp_rec_local with mut = 0;
+fn sp_math(n as *N) as i64 {
+    if (n.k != E_CALL || n.a.k != E_MEM || n.a.a.k != E_ID || n.opt == 1 || n.a.opt == 1) { return 0; }
+    if (seq(n.a.a.s, "Math") == 0 || cast(i64, lookup(g_scope, "Math")) != 0 || cast(i64, last_prop) != 0) { return 0; }
+    if (seq(n.a.s, "sqrt") == 0 && seq(n.a.s, "abs") == 0) { return 0; }
+    if (is_null(n.list) == 1 || is_null(n.list.next) == 0 || n.list.k == E_SPREAD) { return 0; }
+    return 1;
+}
+fn sp_local(n as *N) as *Var {
+    let is *Var as v = lookup(g_scope, n.s);
+    if (cast(i64, v) == 0 || v.need_tdz == 1) { return cast(*Var, 0); }
+    return v;
+}
+fn sp_is_leaf(n as *N) as i64 {
+    let is i64 as k = n.k;
+    if (k == E_MEM || k == E_IDX) { return 1; }
+    if (k == E_ID) {
+        let is *Var as v = sp_local(n);
+        return cast(i64, cast(i64, v) != 0 && typed(v) == 0);
+    }
+    if (k == E_CALL) { return sp_math(n); }
+    return 0;
+}
+fn sp_obj_ok(n as *N) as i64 {
+    let is i64 as k = n.k;
+    if (k == E_THIS) { return 1; }
+    if (k == E_ID) { return cast(i64, cast(i64, sp_local(n)) != 0); }
+    if (k == E_MEM) { return cast(i64, n.opt == 0 && n.a.k != E_SUPER && sp_obj_ok(n.a) == 1); }
+    if (k == E_IDX) { return cast(i64, n.opt == 0 && n.a.k != E_SUPER && sp_obj_ok(n.a) == 1 && sp_pure(n.b) == 1); }
+    return 0;
+}
+fn sp_arith(o as *u8) as i64 {
+    return cast(i64, seq(o, "+") == 1 || seq(o, "-") == 1 || seq(o, "*") == 1 || seq(o, "/") == 1 || seq(o, "%") == 1
+        || seq(o, "&") == 1 || seq(o, "|") == 1 || seq(o, "^") == 1 || seq(o, "<<") == 1 || seq(o, ">>") == 1 || seq(o, ">>>") == 1);
+}
+// Nothing in it can run anything or be seen by anyone.
+fn sp_pure(n as *N) as i64 {
+    let is i64 as k = n.k;
+    if (k == E_NUM) { return 1; }
+    if (k == E_ID) { return cast(i64, cast(i64, sp_local(n)) != 0); }
+    if (k == E_MEM || k == E_IDX) { return sp_obj_ok(n); }
+    if (k == E_CALL) { return cast(i64, sp_math(n) == 1 && sp_pure(n.list) == 1); }
+    if (k == E_UN) {
+        if (seq(n.op, "-") == 0 && seq(n.op, "+") == 0 && seq(n.op, "~") == 0) { return 0; }
+        return sp_pure(n.a);
+    }
+    if (k == E_BIN) {
+        if (sp_arith(n.op) == 0) { return 0; }
+        return cast(i64, sp_pure(n.a) == 1 && sp_pure(n.b) == 1);
+    }
+    return 0;
+}
+fn sp_has_leaf(n as *N) as i64 {
+    let is i64 as k = n.k;
+    if (sp_is_leaf(n) == 1) { return 1; }
+    if (k == E_UN) { return sp_has_leaf(n.a); }
+    if (k == E_BIN) { return cast(i64, sp_has_leaf(n.a) == 1 || sp_has_leaf(n.b) == 1); }
+    return 0;
+}
+// A value that is arithmetic at its root, on what can be read without anything happening. One read
+// by itself says nothing about being a number: it may well be an object.
+fn sp_root_ok(n as *N) as i64 {
+    let is i64 as k = n.k;
+    // A length is about as sure to be a number as anything is.
+    if (k == E_MEM && seq(n.s, "length") == 1) { return sp_pure(n); }
+    if (k != E_BIN && k != E_UN && k != E_CALL) { return 0; }
+    return sp_pure(n);
+}
+// May this function be written this way at all: only statements with one way through them.
+fn sp_st(n as *N) as i64 {
+    let is i64 as k = n.k;
+    if (k == S_EXPR) { return sp_x_ok(n.a); }
+    if (k == S_RET) { if (is_null(n.a) == 1) { return 1; } return sp_x_ok(n.a); }
+    if (k == S_BREAK || k == S_CONT) { return cast(i64, cast(i64, n.s) == 0); }
+    if (k == S_VAR) {
+        let is *N as d with mut = n.list;
+        while (is_null(d) == 0) {
+            if (d.b.k != E_ID || is_null(d.a) == 1 && n.flag == 1) { return 0; }
+            if (is_null(d.a) == 0 && sp_x_ok(d.a) == 0) { return 0; }
+            d = d.next;
+        }
+        return 1;
+    }
+    if (k == S_BLOCK) {
+        let is *N as x with mut = n.list;
+        while (is_null(x) == 0) { if (sp_st(x) == 0) { return 0; } x = x.next; }
+        return 1;
+    }
+    if (k == S_IF) {
+        if (sp_x_ok(n.a) == 0 || sp_st(n.b) == 0) { return 0; }
+        if (is_null(n.c) == 0) { return sp_st(n.c); }
+        return 1;
+    }
+    if (k == S_WHILE) { sp_loops = sp_loops + 1; return cast(i64, sp_x_ok(n.a) == 1 && sp_st(n.b) == 1); }
+    if (k == S_DO) { sp_loops = sp_loops + 1; return cast(i64, sp_x_ok(n.a) == 1 && sp_st(n.b) == 1); }
+    if (k == S_FOR) {
+        sp_loops = sp_loops + 1;
+        if (is_null(n.a) == 0) {
+            if (n.a.k == S_VAR) { if (sp_st(n.a) == 0) { return 0; } }
+            else if (sp_x_ok(n.a) == 0) { return 0; }
+        }
+        if (is_null(n.b) == 0 && sp_x_ok(n.b) == 0) { return 0; }
+        if (is_null(n.c) == 0 && sp_x_ok(n.c) == 0) { return 0; }
+        return sp_st(n.d);
+    }
+    return 0;
+}
+// Written twice, so nothing that makes a thing of its own each time.
+fn sp_x_ok(n as *N) as i64 {
+    if (is_null(n) == 1) { return 1; }
+    let is i64 as k = n.k;
+    if (k == E_FN || k == E_CLASS) { return 0; }
+    if (sp_x_ok(n.a) == 0 && k != E_NUM && k != E_ID && k != E_STR) { return 0; }
+    if (k != E_ID && k != E_NUM && k != E_STR) {
+        if (sp_x_ok(n.b) == 0 || sp_x_ok(n.c) == 0 || sp_x_ok(n.d) == 0) { return 0; }
+        let is *N as x with mut = n.list;
+        while (is_null(x) == 0) { if (sp_x_ok(x) == 0) { return 0; } x = x.next; }
+    }
+    return 1;
+}
+// A variable written inside something bigger is written before anything has been checked.
+fn sp_nested(n as *N, top as i64) as i64 {
+    if (is_null(n) == 1) { return 0; }
+    let is i64 as k = n.k;
+    if (k == E_NUM || k == E_STR || k == E_ID) { return 0; }
+    let is i64 as bad with mut = 0;
+    if ((k == E_ASSIGN || k == E_UPD) && n.a.k == E_ID && top == 0) {
+        let is *Var as v = n.a.tv;
+        if (cast(i64, v) != 0 && v.sp == 1) { v.sp = 0; v.tk = T_BOX; bad = 1; }
+    }
+    if (k == S_EXPR || k == S_RET) { return sp_nested(n.a, 1); }
+    if (k == S_VAR) {
+        let is *N as d with mut = n.list;
+        while (is_null(d) == 0) { if (sp_nested(d.a, 0) == 1) { bad = 1; } d = d.next; }
+        return bad;
+    }
+    if (k == S_FOR) {
+        if (is_null(n.a) == 0 && n.a.k != S_VAR) { if (sp_nested(n.a, 1) == 1) { bad = 1; } }
+        else if (sp_nested(n.a, 0) == 1) { bad = 1; }
+        if (sp_nested(n.b, 0) == 1 || sp_nested(n.c, 1) == 1 || sp_nested(n.d, 0) == 1) { bad = 1; }
+        return bad;
+    }
+    if (sp_nested(n.a, 0) == 1 && k != E_ASSIGN) { bad = 1; }
+    if (k == E_ASSIGN && n.a.k != E_ID && sp_nested(n.a, 0) == 1) { bad = 1; }
+    if (sp_nested(n.b, 0) == 1 || sp_nested(n.c, 0) == 1 || sp_nested(n.d, 0) == 1) { bad = 1; }
+    let is *N as x with mut = n.list;
+    while (is_null(x) == 0) { if (sp_nested(x, 0) == 1) { bad = 1; } x = x.next; }
+    return bad;
+}
+fn sp_analyze(f as *Func, n as *N) as void {
+    if (lazy_wanted == 1 || lazy_on == 1 || n.is_gen == 1 || n.is_async == 1 || t_off == 1) { return; }
+    sp_loops = 0;
+    let is *N as st with mut = n.a.list;
+    while (is_null(st) == 0) { if (sp_st(st) == 0) { return; } st = st.next; }
+    if (sp_loops == 0) { return; }
+    let is *Scope as was_scope = g_scope;
+    g_scope = n.scope;
+    let is *Var as v with mut = f.vars;
+    let is i64 as any with mut = 0;
+    while (cast(i64, v) != 0) {
+        if (v.ts == 1 && v.tk == T_BOX) { v.tk = 1; v.sp = 1; any = 1; }
+        v = v.nextf;
+    }
+    if (any == 0) { g_scope = was_scope; return; }
+    t_spec = 1;
+    t_settle();
+    v = f.vars;
+    while (cast(i64, v) != 0) { if (v.sp == 1 && v.tk == T_BOX) { v.sp = 0; } v = v.nextf; }
+    st = n.a.list;
+    let is i64 as again with mut = 0;
+    while (is_null(st) == 0) { if (sp_nested(st, 0) == 1) { again = 1; } st = st.next; }
+    if (again == 1) {
+        t_settle();
+        v = f.vars;
+        while (cast(i64, v) != 0) { if (v.sp == 1 && v.tk == T_BOX) { v.sp = 0; } v = v.nextf; }
+    }
+    t_spec = 0;
+    // What was left a number is one: always a double on this side, a box on the other.
+    any = 0;
+    v = f.vars;
+    while (cast(i64, v) != 0) {
+        if (v.sp == 1) { v.tk = T_D; v.ts = 2; any = 1; }
+        else if (v.ts == 1 && v.tk == 1) { v.tk = T_BOX; }
+        v = v.nextf;
+    }
+    f.spec = any;
+    g_scope = was_scope;
+}
+fn sp_mode(fast as i64) as void {
+    sp_fast = fast;
+    let is *Var as v with mut = sp_func.vars;
+    while (cast(i64, v) != 0) {
+        if (v.sp == 1) {
+            if (fast == 1) { v.ts = 1; v.tk = T_D; let is *u8 as nm = v.cname; v.cname = v.dname; v.dname = nm; }
+            else { v.ts = 2; let is *u8 as nm = v.cname; v.cname = v.dname; v.dname = nm; }
+        }
+        v = v.nextf;
+    }
+}
+// While on the first side: dname is the box, cname the double.
+fn sp_fail() as void {
+    e2("spf = 0;\n% = % + 1;\n", sp_func.spc, sp_func.spc);
+    let is *Var as v with mut = sp_func.vars;
+    while (cast(i64, v) != 0) {
+        if (v.sp == 1 && v.rlocal == 0) { e2("% = box_num(%);\n", v.dname, v.cname); }
+        v = v.nextf;
+    }
+}
+fn sp_note(l as *u8) as void { e2("if ((% >> 49) == 0) { % = 1; }\n", l, sp_bad); }
+// A run of statements with nothing in it that could change an object: once its shape and slots have
+// been looked at they stay in variables of the function, and each property read once stays in one too.
+struct SpRec { v as *Var; o as *u8; sh as *u8; sl as *u8; next as *SpRec; }
+struct SpEnt { rec as *SpRec; key as *u8; d as *u8; next as *SpEnt; }
+let is *SpRec as sp_recs with mut = cast(*SpRec, 0);
+let is *SpEnt as sp_ents with mut = cast(*SpEnt, 0);
+let is Buf as sp_decls with mut;
+fn sp_reg_reset() as void { sp_recs = cast(*SpRec, 0); sp_ents = cast(*SpEnt, 0); }
+fn sp_fvar(ty_name as *u8, init as *u8) as *u8 {
+    ntmp = ntmp + 1;
+    let is *u8 as nm = fmt("r%", itos(ntmp), "", "", "");
+    let is *Buf as held = cur;
+    cur = &sp_decls;
+    e3("let is % as % with mut = %;\n", ty_name, nm, init);
+    cur = held;
+    return nm;
+}
+// The record of the object an expression names, if it is the kind that can have one.
+fn sp_rec(n as *N) as *SpRec {
+    let is *Var as v with mut = cast(*Var, 0);
+    if (n.k == E_ID) {
+        v = sp_local(n);
+        if (cast(i64, v) == 0 || typed(v) == 1) { return cast(*SpRec, 0); }
+    } else if (n.k != E_THIS) { return cast(*SpRec, 0); }
+    let is *SpRec as r with mut = sp_recs;
+    while (cast(i64, r) != 0) { if (r.v == v) { return r; } r = r.next; }
+    r = cast(*SpRec, ja(sizeof(SpRec)));
+    r.v = v;
+    if (sp_rec_local == 1) {
+        // A run is all inside one block: nothing has to last past it.
+        r.o = tmp(); r.sh = tmp(); r.sl = tmp();
+        e3("let is i64 as % with mut = 0;\nlet is i64 as % with mut = 1;\nlet is i64 as % with mut = 0;\n", r.o, r.sh, r.sl);
+    } else { r.o = sp_fvar("i64", "0"); r.sh = sp_fvar("i64", "1"); r.sl = sp_fvar("i64", "0"); }
+    r.next = sp_recs; sp_recs = r;
+    let is *u8 as val with mut = "";
+    if (n.k == E_THIS) { val = this_expr(); } else { val = gx_plain(n); }
+    e2("% = %;\n", r.o, val);
+    // A real address is above the marks and below every number.
+    e4("if (cast(u64, % - 65536) < 281474976645120) {\n% = cast(i64, cast(*Obj, %).shape);\n", r.o, r.sh, r.o, "");
+    e2("% = cast(i64, cast(*Obj, %).slots);\n} else {\n", r.sl, r.o);
+    e2("% = 1;\n% = 0;\n}\n", r.sh, r.sl);
+    return r;
+}
+// A number read through a record. The place's words are the ones a place always has.
+fn sp_reg_read(r as *SpRec, key as *u8) as *u8 {
+    let is *SpEnt as e with mut = sp_ents;
+    while (cast(i64, e) != 0) {
+        if (e.rec == r && seq(e.key, key) == 1) { return e.d; }
+        e = e.next;
+    }
+    let is i64 as k = nic * 4;
+    nic = nic + 1;
+    let is *u8 as l = tmp();
+    e1("let is i64 as % with mut = 0;\n", l);
+    e2("if (ics[%] == %) {\n", itos(k), r.sh);
+    e3("% = *cast(*i64, % + ics[%] * 8);\n} else {\n", l, r.sl, itos(k + 1));
+    e4("% = rt_reg_get(%, %, cast(*i64, &ics[%]));\n}\n", l, r.o, strv(key), itos(k));
+    sp_note(l);
+    let is *u8 as d = sp_fvar("f64", "0.0");
+    e2("% = num_f(%);\n", d, l);
+    e = cast(*SpEnt, ja(sizeof(SpEnt)));
+    e.rec = r; e.key = key; e.d = d; e.next = sp_ents; sp_ents = e;
+    return d;
+}
+fn sp_forget_key(key as *u8) as void {
+    let is *SpEnt as e with mut = sp_ents;
+    let is *SpEnt as keep with mut = cast(*SpEnt, 0);
+    while (cast(i64, e) != 0) {
+        let is *SpEnt as nx = e.next;
+        if (seq(e.key, key) == 0) { e.next = keep; keep = e; }
+        e = nx;
+    }
+    sp_ents = keep;
+}
+// Whether what this computes is hardly ever a whole number, so that looking for one is wasted.
+fn sp_fractional(n as *N) as i64 {
+    if (n.k == E_CALL) { return 1; }
+    if (n.k == E_UN) { return sp_fractional(n.a); }
+    if (n.k != E_BIN) { return 0; }
+    if (seq(n.op, "*") == 1 || seq(n.op, "/") == 1) { return 1; }
+    return cast(i64, sp_fractional(n.a) == 1 || sp_fractional(n.b) == 1);
+}
+fn sp_obj(n as *N) as *u8 {
+    let is i64 as k = n.k;
+    if (k == E_MEM) {
+        let is *u8 as o = sp_obj(n.a);
+        if (seq(n.s, "length") == 1) { return sp(fmt("rt_len_pure(%, %, %)", o, strv(n.s), ic(), "")); }
+        return sp(fmt("rt_get_pure(%, %, %)", o, strv(n.s), ic(), ""));
+    }
+    if (k == E_IDX) {
+        let is *u8 as o = sp_obj(n.a);
+        let is *u8 as i = sp_key(n.b);
+        return sp(fmt("rt_geti_pure(%, %)", o, i, "", ""));
+    }
+    if (k == E_THIS) { return this_expr(); }
+    return gx_plain(n);
+}
+// An index: numbers as they are, a read as what it read.
+fn sp_key(n as *N) as *u8 {
+    if (n.k == E_ID || n.k == E_MEM || n.k == E_IDX) {
+        if (n.k == E_ID) { let is *Var as v = sp_local(n); if (typed(v) == 1) { return gx_plain(n); } }
+        let is *u8 as l = sp_obj(n);
+        sp_note(l);
+        return l;
+    }
+    return box_t(ty(n), tx(n));
+}
+fn sp_leaf(n as *N) as *u8 {
+    if (rg_on == 1) { return rg_leaf(n); }
+    if (n.k == E_CALL) {
+        let is *u8 as m = sp(fmt("rt_gl_pure(%, %)", strv("Math"), ic(), "", ""));
+        let is *u8 as fv = sp(fmt("rt_get_pure(%, %, %)", m, strv(n.a.s), ic(), ""));
+        let is *u8 as nat with mut = "n_sqrt";
+        if (seq(n.a.s, "abs") == 1) { nat = "n_abs"; }
+        e3("if (rt_is_native(%, fn_ptr(%)) == 0) { % = 1; }\n", fv, nat, sp_bad);
+        let is *u8 as a = tx_d(n.list);
+        if (seq(n.a.s, "abs") == 1) {
+            let is *u8 as r = tmp();
+            e2("let is f64 as % with mut = %;\n", r, a);
+            e3("if (% <= 0.0) { % = 0.0 - %; }\n", r, r, r);
+            return r;
+        }
+        return spd(fmt("__builtin_sqrt(%)", a, "", "", ""));
+    }
+    if (n.k == E_MEM && seq(n.s, "length") == 0) {
+        let is *SpRec as r = sp_rec(n.a);
+        if (cast(i64, r) != 0) { return spd(sp_reg_read(r, n.s)); }
+    }
+    let is *u8 as l = sp_obj(n);
+    sp_note(l);
+    return spd(fmt("num_f(%)", l, "", "", ""));
+}
+fn sp_open() as void {
+    e0("if (spf == 1) {\n");
+    sp_mode(1);
+}
+fn sp_close_generic() as void {
+    sp_mode(0);
+    e0("}\nif (spf == 0) {\n");
+}
+// Assuming, on the first side: compute, then check, then keep.
+fn sp_begin() as void {
+    sp_bad = tmp();
+    e1("let is i64 as % with mut = 0;\n", sp_bad);
+    sp_stmt = 1;
+}
+fn sp_keep_var(v as *Var, e as *N) as void {
+    let is *u8 as x with mut = "";
+    if (typed(v) == 1 && v.tk == T_D) { x = tx_d(e); }
+    else if (typed(v) == 1) { x = tx(e); }
+    else { let is i64 as t = ty(e); x = box_e(t, tx(e)); }
+    sp_stmt = 0;
+    e3("if (% == 0) {\n% = %;\n} else {\n", sp_bad, v.cname, x);
+    sp_fail();
+    e0("}\n");
+}
+// Whether the two sides would differ at all here: a variable that is a double on one and a box on the
+// other, or a read worth assuming about.
+fn sp_mentions(n as *N) as i64 {
+    if (is_null(n) == 1) { return 0; }
+    let is i64 as k = n.k;
+    if (k == E_NUM || k == E_STR) { return 0; }
+    if (k == E_ID) {
+        let is *Var as v = lookup(g_scope, n.s);
+        return cast(i64, cast(i64, v) != 0 && v.sp == 1);
+    }
+    if (sp_mentions(n.a) == 1 || sp_mentions(n.b) == 1 || sp_mentions(n.c) == 1 || sp_mentions(n.d) == 1) { return 1; }
+    let is *N as x with mut = n.list;
+    while (is_null(x) == 0) { if (sp_mentions(x) == 1) { return 1; } x = x.next; }
+    return 0;
+}
+// One expression as a statement, either way.
+fn sp_expr(e as *N) as void {
+    if (sp_mentions(e) == 0 && (e.k != E_ASSIGN || (sp_root_ok(rg_val(e)) == 0) )) { gx(e); sp_reg_reset(); return; }
+    let is i64 as done with mut = 0;
+    sp_open();
+    if (e.k == E_ASSIGN && (e.a.k == E_ID || e.a.k == E_MEM || e.a.k == E_IDX)) {
+        let is i64 as plain = cast(i64, seq(e.op, "=") == 1);
+        let is *u8 as bop = dupn(e.op, slen(e.op) - 1);
+        if (plain == 1 || sp_arith(bop) == 1) {
+            let is *N as val with mut = e.b;
+            if (plain == 0) {
+                if (e.a.k == E_ID && cast(i64, e.tsyn) != 0) { val = e.tsyn; }
+                else { let is *N as syn = nn(E_BIN); syn.op = bop; syn.a = e.a; syn.b = e.b; val = syn; }
+            }
+            if (e.a.k == E_ID) {
+                let is *Var as v = sp_local(e.a);
+                sp_stmt = 1;
+                if (cast(i64, v) != 0 && v.konst == 0 && sp_root_ok(val) == 1 && sp_has_leaf(val) == 1) {
+                    sp_begin();
+                    sp_keep_var(v, val);
+                    done = 1;
+                }
+                sp_stmt = 0;
+            } else if (sp_obj_ok(e.a) == 1) {
+                sp_stmt = 1;
+                if (sp_root_ok(val) == 1) {
+                    sp_begin();
+                    let is *SpRec as wr with mut = cast(*SpRec, 0);
+                    if (e.a.k == E_MEM) { wr = sp_rec(e.a.a); }
+                    let is *u8 as o with mut = "";
+                    let is *u8 as kk with mut = "";
+                    if (cast(i64, wr) == 0) { o = sp_obj(e.a.a); }
+                    if (e.a.k == E_IDX) { kk = sp_key(e.a.b); }
+                    let is *u8 as x = tx_d(val);
+                    sp_stmt = 0;
+                    e1("if (% == 0) {\n", sp_bad);
+                    let is *u8 as boxer with mut = "box_num(%)";
+                    if (sp_fractional(val) == 1) { boxer = "box_d(%)"; }
+                    let is *u8 as sv = sp(fmt(boxer, x, "", "", ""));
+                    if (cast(i64, wr) != 0) {
+                        let is i64 as wk = nic * 4;
+                        nic = nic + 1;
+                        e2("if (ics[%] == %) {\n", itos(wk), wr.sh);
+                        e3("*cast(*i64, % + ics[%] * 8) = %;\n} else {\n", wr.sl, itos(wk + 1), sv);
+                        e4("if (rt_reg_set(%, %, %, cast(*i64, &ics[%])) == 0) {\n", wr.o, strv(e.a.s), sv, itos(wk));
+                        sp_fail();
+                        e0("}\n}\n");
+                        sp_forget_key(e.a.s);
+                    } else {
+                        if (e.a.k == E_IDX) { e3("rt_seti(%, %, %);\n", o, kk, sv); }
+                        else { e0("rt_ran = rt_ran + 1;\n"); e4("rt_set(%, %, %, %);\n", o, strv(e.a.s), sv, ic()); }
+                        sp_reg_reset();
+                    }
+                    e0("} else {\n");
+                    sp_fail();
+                    e0("}\n");
+                    done = 1;
+                }
+                sp_stmt = 0;
+            }
+        }
+    }
+    if (done == 0) { gx(e); sp_reg_reset(); }
+    sp_close_generic();
+    gx(e);
+    e0("}\n");
+}
+fn sp_decl(d as *N) as void {
+    if (sp_mentions(d.a) == 0 && sp_root_ok(d.a) == 0 && d.b.k == E_ID && lookup(g_scope, d.b.s).sp == 0) {
+        if (typed(lookup(g_scope, d.b.s)) == 1) { t_store(lookup(g_scope, d.b.s), d.a); }
+        else { let is *u8 as x = gx(d.a); gen_pat(d.b, x); }
+        sp_reg_reset();
+        return;
+    }
+    sp_open();
+    let is *Var as v = sp_local(d.b);
+    sp_stmt = 1;
+    if (cast(i64, v) != 0 && sp_root_ok(d.a) == 1 && sp_has_leaf(d.a) == 1) {
+        sp_begin();
+        sp_keep_var(v, d.a);
+    } else {
+        sp_stmt = 0;
+        if (typed(lookup(g_scope, d.b.s)) == 1) { t_store(lookup(g_scope, d.b.s), d.a); }
+        else { let is *u8 as x = gx(d.a); gen_pat(d.b, x); }
+        sp_reg_reset();
+    }
+    sp_stmt = 0;
+    sp_close_generic();
+    if (typed(lookup(g_scope, d.b.s)) == 1) { t_store(lookup(g_scope, d.b.s), d.a); }
+    else { let is *u8 as x = gx(d.a); gen_pat(d.b, x); }
+    e0("}\n");
+}
+fn sp_return(n as *N) as void {
+    sp_open();
+    sp_stmt = 1;
+    if (sp_root_ok(n.a) == 1 && sp_has_leaf(n.a) == 1) {
+        sp_begin();
+        let is i64 as t = ty(n.a);
+        let is *u8 as x = tx(n.a);
+        sp_stmt = 0;
+        e2("if (% == 0) {\nreturn %;\n} else {\n", sp_bad, box_e(t, x));
+        sp_fail();
+        e0("}\n");
+    } else {
+        sp_stmt = 0;
+        e1("return %;\n", gx(n.a));
+    }
+    sp_stmt = 0;
+    sp_close_generic();
+    e1("return %;\n", gx(n.a));
+    e0("}\n");
+}
+// A condition, either way: what comes back is a test of a variable that holds its answer.
+fn sp_cnd(n as *N) as *u8 {
+    if (sp_fn == 0) { return cnd(n); }
+    if (sp_mentions(n) == 0) {
+        // Nothing here differs, and a read in it has nothing to gain from being only a comparison.
+        let is *u8 as once = cnd(n);
+        return once;
+    }
+    let is *u8 as c = tmp();
+    e1("let is i64 as % with mut = 0;\n", c);
+    sp_open();
+    sp_stmt = 1;
+    let is i64 as spec = cast(i64, n.k == E_BIN && is_cmp(n.op) == 1 && sp_pure(n.a) == 1 && sp_pure(n.b) == 1 && (sp_has_leaf(n.a) == 1 || sp_has_leaf(n.b) == 1));
+    if (spec == 1) {
+        sp_begin();
+        let is *u8 as t = cnd(n);
+        sp_stmt = 0;
+        e3("if (% == 0) {\nif (%) { % = 1; }\n} else {\n", sp_bad, t, c);
+        sp_fail();
+        e0("}\n");
+    } else {
+        sp_stmt = 0;
+        let is *u8 as t = cnd(n);
+        e2("if (%) { % = 1; }\n", t, c);
+        sp_reg_reset();
+    }
+    sp_stmt = 0;
+    sp_close_generic();
+    let is *u8 as t2 = cnd(n);
+    e2("if (%) { % = 1; }\n", t2, c);
+    e0("}\n");
+    return fmt("% == 1", c, "", "", "");
+}
+fn sp_gx(e as *N) as void { if (sp_fn == 1) { sp_expr(e); } else { gx(e); } }
+// ── A run of such statements, checked once ──
+// Everything they read is read at the head and everything they write is seen to be writable, before any
+// of it happens. If all is well the run is plain arithmetic on doubles with nothing left to check; if
+// not, nothing has happened yet, and all of it runs the ordinary way.
+struct RgEnt { rec as *SpRec; v as *Var; key as *u8; d as *u8; rd as i64; wr as i64; wk as i64; next as *RgEnt; }
+struct RgItem { e as *N; d as *N; }
+let is *RgEnt as rg_ents with mut = cast(*RgEnt, 0);
+let is i64 as rg_on with mut = 0;
+let is [64]RgItem as rg_items with mut;
+let is i64 as rg_n with mut = 0;
+let is i64 as rg_math with mut = 0;
+let is *u8 as rg_icp with mut = cast(*u8, 0);
+let is *u8 as rg_off with mut = cast(*u8, 0);
+fn rg_obj_ok(n as *N) as i64 {
+    if (n.k == E_THIS) { return 1; }
+    if (n.k != E_ID) { return 0; }
+    let is *Var as v = sp_local(n);
+    return cast(i64, cast(i64, v) != 0 && typed(v) == 0);
+}
+fn rg_pure(n as *N) as i64 {
+    let is i64 as k = n.k;
+    if (k == E_NUM) { return 1; }
+    if (k == E_ID) { return cast(i64, cast(i64, sp_local(n)) != 0); }
+    if (k == E_MEM) { return cast(i64, n.opt == 0 && seq(n.s, "length") == 0 && seq(n.s, "__proto__") == 0 && rg_obj_ok(n.a) == 1); }
+    if (k == E_CALL) { return cast(i64, sp_math(n) == 1 && rg_pure(n.list) == 1); }
+    if (k == E_UN) {
+        if (seq(n.op, "-") == 0 && seq(n.op, "+") == 0 && seq(n.op, "~") == 0) { return 0; }
+        return rg_pure(n.a);
+    }
+    if (k == E_BIN) {
+        if (sp_arith(n.op) == 0) { return 0; }
+        return cast(i64, rg_pure(n.a) == 1 && rg_pure(n.b) == 1);
+    }
+    return 0;
+}
+// The value a statement computes, and whether it can be in a run. (Asked with variables as doubles.)
+fn rg_val(e as *N) as *N {
+    let is i64 as plain = cast(i64, seq(e.op, "=") == 1);
+    if (plain == 1) { return e.b; }
+    if (e.a.k == E_ID && cast(i64, e.tsyn) != 0) { return e.tsyn; }
+    let is *N as syn = nn(E_BIN);
+    syn.op = dupn(e.op, slen(e.op) - 1);
+    syn.a = e.a; syn.b = e.b;
+    e.tsyn = syn;
+    return syn;
+}
+fn rg_expr_ok(e as *N) as i64 {
+    if (e.k != E_ASSIGN) { return 0; }
+    if (seq(e.op, "=") == 0 && sp_arith(dupn(e.op, slen(e.op) - 1)) == 0) { return 0; }
+    if (e.a.k == E_ID) {
+        let is *Var as v = sp_local(e.a);
+        if (cast(i64, v) == 0 || v.konst == 1 || typed(v) == 0) { return 0; }
+    } else if (e.a.k != E_MEM || rg_pure(e.a) == 0) { return 0; }
+    let is *N as val = rg_val(e);
+    return cast(i64, (val.k == E_BIN || val.k == E_UN || val.k == E_CALL) && rg_pure(val) == 1);
+}
+fn rg_decl_ok(d as *N) as i64 {
+    if (is_null(d.a) == 1 || d.b.k != E_ID) { return 0; }
+    let is *Var as v = sp_local(d.b);
+    if (cast(i64, v) == 0 || typed(v) == 0) { return 0; }
+    return cast(i64, (d.a.k == E_BIN || d.a.k == E_UN || d.a.k == E_CALL) && rg_pure(d.a) == 1);
+}
+fn rg_ent_mem(r as *SpRec, key as *u8) as *RgEnt {
+    let is *RgEnt as e with mut = rg_ents;
+    while (cast(i64, e) != 0) { if (e.rec == r && cast(i64, e.key) != 0 && seq(e.key, key) == 1) { return e; } e = e.next; }
+    e = cast(*RgEnt, ja(sizeof(RgEnt)));
+    e.rec = r; e.key = key; e.next = rg_ents; rg_ents = e;
+    return e;
+}
+fn rg_gather(n as *N) as void {
+    let is i64 as k = n.k;
+    if (k == E_ID) {
+        let is *Var as v = sp_local(n);
+        if (typed(v) == 1) { return; }
+        let is *RgEnt as e with mut = rg_ents;
+        while (cast(i64, e) != 0) { if (e.v == v) { return; } e = e.next; }
+        e = cast(*RgEnt, ja(sizeof(RgEnt)));
+        e.v = v; e.rd = 1; e.next = rg_ents; rg_ents = e;
+        return;
+    }
+    if (k == E_MEM) { rg_ent_mem(sp_rec(n.a), n.s).rd = 1; return; }
+    if (k == E_CALL) { rg_math = 1; rg_gather(n.list); return; }
+    if (k == E_UN) { rg_gather(n.a); return; }
+    if (k == E_BIN) { rg_gather(n.a); rg_gather(n.b); }
+}
+fn rg_leaf(n as *N) as *u8 {
+    let is i64 as k = n.k;
+    if (k == E_ID) {
+        let is *Var as v = sp_local(n);
+        let is *RgEnt as e with mut = rg_ents;
+        while (cast(i64, e) != 0) { if (e.v == v) { return spd(e.d); } e = e.next; }
+        fail("internal: a read not gathered ", n.s);
+        return "0.0";
+    }
+    if (k == E_MEM) { return spd(rg_ent_mem(sp_rec(n.a), n.s).d); }
+    let is *u8 as a = tx_d(n.list);
+    if (seq(n.a.s, "abs") == 1) {
+        let is *u8 as r = tmp();
+        e2("let is f64 as % with mut = %;\n", r, a);
+        e3("if (% <= 0.0) { % = 0.0 - %; }\n", r, r, r);
+        return r;
+    }
+    return spd(fmt("__builtin_sqrt(%)", a, "", "", ""));
+}
+fn rg_generic_all() as void {
+    let is i64 as i with mut = 0;
+    while (i < rg_n) {
+        if (cast(i64, rg_items[i].e) != 0) { gx(rg_items[i].e); }
+        else {
+            let is *N as d = rg_items[i].d;
+            if (typed(lookup(g_scope, d.b.s)) == 1) { t_store(lookup(g_scope, d.b.s), d.a); }
+            else { let is *u8 as x = gx(d.a); gen_pat(d.b, x); }
+        }
+        i = i + 1;
+    }
+}
+fn rg_flush() as void {
+    if (rg_n == 0) { return; }
+    if (rg_n == 1) {
+        if (cast(i64, rg_items[0].e) != 0) { sp_expr(rg_items[0].e); } else { sp_decl(rg_items[0].d); }
+        rg_n = 0;
+        return;
+    }
+    sp_open();
+    sp_reg_reset();
+    rg_ents = cast(*RgEnt, 0);
+    rg_math = 0;
+    let is *u8 as bad = tmp();
+    e1("let is i64 as % with mut = 0;\n", bad);
+    sp_rec_local = 1;
+    let is i64 as i with mut = 0;
+    while (i < rg_n) {
+        let is *N as ie = rg_items[i].e;
+        if (cast(i64, ie) != 0) {
+            rg_gather(rg_val(ie));
+            if (ie.a.k == E_MEM) { rg_ent_mem(sp_rec(ie.a.a), ie.a.s).wr = 1; }
+        } else { rg_gather(rg_items[i].d.a); }
+        i = i + 1;
+    }
+    // Where everything is, once for each shape.
+    let is *SpRec as rr with mut = sp_recs;
+    while (cast(i64, rr) != 0) {
+        let is i64 as rk = nic * 4;
+        nic = nic + 1;
+        e2("if (ics[%] != %) {\n", itos(rk), rr.sh);
+        e1("ics[%] = 0;\n", itos(rk));
+        let is *RgEnt as fe with mut = rg_ents;
+        while (cast(i64, fe) != 0) {
+            if (fe.rec == rr) {
+                fe.wk = nic * 4;
+                nic = nic + 1;
+                e4("if (rt_reg_slot(%, %, cast(*i64, &ics[%]), %) == 0) { ", rr.o, strv(fe.key), itos(fe.wk), itos(fe.wr));
+                e1("% = 1; }\n", bad);
+            }
+            fe = fe.next;
+        }
+        e3("if (% == 0) { ics[%] = %; }\n}\n", bad, itos(rk), rr.sh);
+        rr = rr.next;
+    }
+    // Before anything is read: a call here would cost every double that had to live through it.
+    // Two names for one object would see each other's writes, which a value read at the head would not.
+    let is *SpRec as r1 with mut = sp_recs;
+    while (cast(i64, r1) != 0) {
+        let is *SpRec as r2 with mut = r1.next;
+        while (cast(i64, r2) != 0) {
+            e2("if (% == %) {\n", r1.o, r2.o);
+            e1("% = 1;\n}\n", bad);
+            r2 = r2.next;
+        }
+        r1 = r1.next;
+    }
+    if (rg_math == 1) {
+        i = 0;
+        // Each use of Math in the run names its function; both are looked at where they are used by name.
+        while (i < rg_n) {
+            let is *N as vn with mut = cast(*N, 0);
+            if (cast(i64, rg_items[i].e) != 0) { vn = rg_val(rg_items[i].e); } else { vn = rg_items[i].d.a; }
+            rg_math_guard(vn, bad);
+            i = i + 1;
+        }
+    }
+    // Everything looked at, once.
+    let is *RgEnt as e with mut = rg_ents;
+    e1("if (% == 0) {\n", bad);
+    rg_icp = tmp();
+    e1("let is *i64 as % = cast(*i64, &ics[0]);\n", rg_icp);
+    // Two constants wanted many times over: in registers, not made again each time.
+    rg_off = tmp();
+    let is *u8 as lim = tmp();
+    e2("let is i64 as % = rt_dbl_off;\nlet is u64 as % = cast(u64, rt_dbl_lim);\n", rg_off, lim);
+    e = rg_ents;
+    while (cast(i64, e) != 0) {
+        e.d = tmp();
+        if (e.rd == 0) { e1("let is f64 as % with mut = 0.0;\n", e.d); }
+        if (e.rd == 1) {
+            let is *u8 as l with mut = "";
+            if (cast(i64, e.v) != 0) { l = sp(e.v.cname); }
+            else { l = sp(fmt("cast(*i64, %)[%[%]]", e.rec.sl, rg_icp, itos(e.wk + 1), "")); }
+            let is *u8 as u = sp(fmt("% - %", l, rg_off, "", ""));
+            e2("let is f64 as % with mut = *cast(*f64, &%);\n", e.d, u);
+            e2("if (cast(u64, %) >= %) {\n", u, lim);
+            e2("if ((% >> 49) == -1) { % = ", l, e.d);
+            e1("cast(f64, cast(i64, cast(i32, %))); }\n", l);
+            e1("else { % = 1; }\n}\n", bad);
+        }
+        e = e.next;
+    }
+    e1("if (% == 0) {\n", bad);
+    rg_on = 1;
+    sp_stmt = 1;
+    i = 0;
+    while (i < rg_n) {
+        let is *N as ie = rg_items[i].e;
+        if (cast(i64, ie) != 0) {
+            let is *N as val = rg_val(ie);
+            if (ie.a.k == E_ID) {
+                let is *Var as v = sp_local(ie.a);
+                let is *u8 as x with mut = "";
+                if (v.tk == T_D) { x = tx_d(val); } else { x = tx(val); }
+                e2("% = %;\n", v.cname, x);
+            } else {
+                let is *SpRec as wr = sp_rec(ie.a.a);
+                let is *RgEnt as we = rg_ent_mem(wr, ie.a.s);
+                let is *u8 as x = tx_d(val);
+                e2("% = %;\n", we.d, x);
+                // What arithmetic gives is never a NaN with bits of its own: only a box can hold one.
+                let is *u8 as sv with mut = "";
+                if (sp_fractional(val) == 1) { sv = sp(fmt("*cast(*i64, &%) + %", x, rg_off, "", "")); }
+                else { sv = sp(fmt("box_num(%)", x, "", "", "")); }
+                e4("cast(*i64, %)[%[%]] = %;\n", wr.sl, rg_icp, itos(we.wk + 1), sv);
+            }
+        } else {
+            let is *N as dn = rg_items[i].d;
+            let is *Var as v = sp_local(dn.b);
+            let is *u8 as x with mut = "";
+            if (v.tk == T_D) { x = tx_d(dn.a); } else { x = tx(dn.a); }
+            e2("% = %;\n", v.cname, x);
+        }
+        i = i + 1;
+    }
+    sp_stmt = 0;
+    rg_on = 0;
+    sp_rec_local = 0;
+    e0("}\n}\n");
+    e1("if (% != 0) {\n", bad);
+    sp_fail();
+    e0("}\n");
+    sp_reg_reset();
+    rg_ents = cast(*RgEnt, 0);
+    sp_close_generic();
+    rg_generic_all();
+    e0("}\n");
+    rg_n = 0;
+}
+fn rg_math_guard(n as *N, bad as *u8) as void {
+    let is i64 as k = n.k;
+    if (k == E_CALL) {
+        // Looked at again only if something has happened since it was last looked at here.
+        let is *u8 as seen = sp_fvar("i64", "0");
+        e2("if (% != rt_ran) {\n% = rt_ran;\n", seen, seen);
+        let is *u8 as m = sp(fmt("rt_gl_pure(%, %)", strv("Math"), ic(), "", ""));
+        let is *u8 as fv = sp(fmt("rt_get_pure(%, %, %)", m, strv(n.a.s), ic(), ""));
+        let is *u8 as nat with mut = "n_sqrt";
+        if (seq(n.a.s, "abs") == 1) { nat = "n_abs"; }
+        e3("if (rt_is_native(%, fn_ptr(%)) == 0) { % = 1; }\n}\n", fv, nat, bad);
+        rg_math_guard(n.list, bad);
+        return;
+    }
+    if (k == E_UN) { rg_math_guard(n.a, bad); return; }
+    if (k == E_BIN) { rg_math_guard(n.a, bad); rg_math_guard(n.b, bad); }
+}
+// What a run can be asked is whether it holds with its variables as doubles: on the first side.
+fn rg_try_expr(e as *N) as i64 {
+    sp_mode(1);
+    let is i64 as ok = rg_expr_ok(e);
+    sp_mode(0);
+    return ok;
+}
+fn rg_try_decl(d as *N) as i64 {
+    sp_mode(1);
+    let is i64 as ok = rg_decl_ok(d);
+    sp_mode(0);
+    return ok;
+}
+fn rg_push(e as *N, d as *N) as void {
+    if (rg_n >= 64) { rg_flush(); }
+    rg_items[rg_n].e = e; rg_items[rg_n].d = d;
+    rg_n = rg_n + 1;
+}
+// A variable that lives entirely within one run is written before it is read every time through, so
+// when the assuming ends nothing is left in it to save, and it need not last from one time to the next.
+fn sp_count(n as *N, in_run as i64) as void {
+    if (is_null(n) == 1) { return; }
+    let is i64 as k = n.k;
+    if (k == E_NUM || k == E_STR) { return; }
+    if (k == E_ID) {
+        let is *Var as v = lookup(g_scope, n.s);
+        if (cast(i64, v) == 0) { return; }
+        if (in_run == 0) { v.uses = v.uses + 1; return; }
+        v.run_uses = v.run_uses + 1;
+        if (v.run_wrote == 0) { v.run_early = 1; }
+        return;
+    }
+    if (k == S_BLOCK && cast(i64, n.scope) != 0) {
+        let is *Scope as was = g_scope;
+        g_scope = n.scope;
+        let is *N as x with mut = n.list;
+        while (is_null(x) == 0) { sp_count(x, in_run); x = x.next; }
+        g_scope = was;
+        return;
+    }
+    sp_count(n.a, in_run); sp_count(n.b, in_run); sp_count(n.c, in_run); sp_count(n.d, in_run);
+    let is *N as x with mut = n.list;
+    while (is_null(x) == 0) { sp_count(x, in_run); x = x.next; }
+}
+fn sp_run_check() as void {
+    if (rg_n < 2) { rg_n = 0; return; }
+    let is *Var as v with mut = sp_func.vars;
+    while (cast(i64, v) != 0) { v.run_uses = 0; v.run_wrote = 0; v.run_early = 0; v = v.nextf; }
+    let is i64 as i with mut = 0;
+    while (i < rg_n) {
+        let is *N as ie = rg_items[i].e;
+        if (cast(i64, ie) != 0) {
+            sp_count(ie.b, 1);
+            if (ie.a.k == E_ID) {
+                let is *Var as t = sp_local(ie.a);
+                if (seq(ie.op, "=") == 0 && t.run_wrote == 0) { t.run_early = 1; }
+                t.run_uses = t.run_uses + 1;
+                t.run_wrote = 1;
+            } else { sp_count(ie.a, 1); }
+        } else {
+            let is *N as dn = rg_items[i].d;
+            sp_count(dn.a, 1);
+            let is *Var as t = sp_local(dn.b);
+            t.run_uses = t.run_uses + 1;
+            t.run_wrote = 1;
+        }
+        i = i + 1;
+    }
+    v = sp_func.vars;
+    while (cast(i64, v) != 0) {
+        if (v.sp == 1 && v.run_wrote == 1 && v.run_early == 0 && v.run_uses == v.uses) { v.rlocal = 1; }
+        v = v.nextf;
+    }
+    rg_n = 0;
+}
+fn sp_scan(n as *N) as void {
+    if (is_null(n) == 1) { return; }
+    let is i64 as k = n.k;
+    if (k == S_BLOCK) {
+        let is *Scope as old = g_scope;
+        if (cast(i64, n.scope) != 0) { g_scope = n.scope; }
+        rg_n = 0;
+        let is *N as x with mut = n.list;
+        while (is_null(x) == 0) {
+            if (x.k == S_EXPR) {
+                if (rg_try_expr(x.a) == 1) {
+                    if (rg_n >= 64) { sp_run_check(); }
+                    rg_items[rg_n].e = x.a; rg_items[rg_n].d = cast(*N, 0); rg_n = rg_n + 1;
+                } else { sp_run_check(); }
+            } else if (x.k == S_VAR) {
+                let is *N as d with mut = x.list;
+                while (is_null(d) == 0) {
+                    if (is_null(d.a) == 0) {
+                        if (rg_try_decl(d) == 1) {
+                            if (rg_n >= 64) { sp_run_check(); }
+                            rg_items[rg_n].e = cast(*N, 0); rg_items[rg_n].d = d; rg_n = rg_n + 1;
+                        } else { sp_run_check(); }
+                    }
+                    d = d.next;
+                }
+            } else {
+                sp_run_check();
+                let is *N as kept = x;
+                sp_scan(kept);
+                rg_n = 0;
+            }
+            x = x.next;
+        }
+        sp_run_check();
+        g_scope = old;
+        return;
+    }
+    if (k == S_IF) { sp_scan(n.b); sp_scan(n.c); return; }
+    if (k == S_FOR || k == S_WHILE || k == S_DO) {
+        let is *Scope as old = g_scope;
+        if (cast(i64, n.scope) != 0) { g_scope = n.scope; }
+        if (k == S_FOR) { sp_scan(n.d); } else { sp_scan(n.b); }
+        g_scope = old;
+    }
+}
+// The statements of a block, in runs where they can be.
+fn rg_block(first as *N) as void {
+    rg_n = 0;
+    let is *N as x with mut = first;
+    while (is_null(x) == 0) {
+        if (x.k == S_EXPR) {
+            if (rg_try_expr(x.a) == 1) { rg_push(x.a, cast(*N, 0)); }
+            else { rg_flush(); gs(x); }
+        } else if (x.k == S_VAR) {
+            let is *N as d with mut = x.list;
+            while (is_null(d) == 0) {
+                if (is_null(d.a) == 0) {
+                    if (rg_try_decl(d) == 1) { rg_push(cast(*N, 0), d); }
+                    else { rg_flush(); sp_decl(d); }
+                }
+                d = d.next;
+            }
+        } else {
+            rg_flush();
+            gs(x);
+        }
+        x = x.next;
+    }
+    rg_flush();
+}
 // ── A loop at the top of a script over nothing but numbers ──
 // Its variables are properties of the global object, and nothing can see them while it runs: it
 // calls nothing, reads no property, and numbers stay numbers. So when each one holds a plain number
@@ -3560,9 +4543,16 @@ fn gs_plain(n as *N) as void {
     if (trace_calls == 1 && keep_src == 1 && n.pos >= src_from) { e1("rt_at = %; rt_at_src = js_src();\n", itos(n.pos - src_from)); }
     let is i64 as k = n.k;
     if (k == S_EXPR) {
+        if (sp_fn == 1) { sp_expr(n.a); return; }
         let is *u8 as x = gx(n.a);
         return;
     }
+    if (k == S_VAR && sp_fn == 1) {
+        let is *N as sd with mut = n.list;
+        while (is_null(sd) == 0) { if (is_null(sd.a) == 0) { sp_decl(sd); } sd = sd.next; }
+        return;
+    }
+    if (k == S_RET && sp_fn == 1 && is_null(n.a) == 0) { sp_return(n); return; }
     if (k == S_VAR) {
         let is *N as d with mut = n.list;
         while (is_null(d) == 0) {
@@ -3590,9 +4580,11 @@ fn gs_plain(n as *N) as void {
         return;
     }
     if (k == S_IF) {
-        e1("if (%) {\n", cnd(n.a));
+        e1("if (%) {\n", sp_cnd(n.a));
+        sp_reg_reset();
         gs(n.b);
-        if (is_null(n.c) == 0) { e0("} else {\n"); gs(n.c); }
+        sp_reg_reset();
+        if (is_null(n.c) == 0) { e0("} else {\n"); gs(n.c); sp_reg_reset(); }
         e0("}\n");
         return;
     }
@@ -3600,6 +4592,7 @@ fn gs_plain(n as *N) as void {
         let is *Scope as old = g_scope;
         if (cast(i64, n.scope) != 0) { g_scope = n.scope; open_env(n.scope); tdz_enter(n.scope); }
         hoist_fns(n.list);
+        if (sp_fn == 1) { rg_block(n.list); g_scope = old; return; }
         let is *N as x with mut = n.list;
         while (is_null(x) == 0) { gs(x); x = x.next; }
         g_scope = old;
@@ -3630,21 +4623,23 @@ fn gs_plain(n as *N) as void {
         pending_label = cast(*u8, 0);
         open_env(n.scope);
         tdz_enter(n.scope);
-        if (k == S_FOR && is_null(n.a) == 0) { if (n.a.k == S_VAR) { gs(n.a); } else { gx(n.a); } }
+        if (k == S_FOR && is_null(n.a) == 0) { if (n.a.k == S_VAR) { gs(n.a); } else { sp_gx(n.a); } }
         pending_label = lbl;
+        sp_reg_reset();
         e0("while (1 == 1) {\n");
-        if (k == S_WHILE) { e1("if (!(%)) { break; }\n", cnd(n.a)); }
-        if (k == S_FOR && is_null(n.b) == 0) { e1("if (!(%)) { break; }\n", cnd(n.b)); }
+        if (k == S_WHILE) { e1("if (%) { } else { break; }\n", sp_cnd(n.a)); }
+        if (k == S_FOR && is_null(n.b) == 0) { e1("if (%) { } else { break; }\n", sp_cnd(n.b)); }
         if (k == S_FOR) { loop_push(L_FOR, n.c, n.scope); gs(n.d); }
         else if (k == S_DO) { loop_push(L_DO, n.a, n.scope); gs(n.b); }
         else { loop_push(L_LOOP, cast(*N, 0), n.scope); gs(n.b); }
         nloop = nloop - 1;
         if (k == S_FOR) {
             if (n.scope.has_env == 1) { e3("% = rt_env_copy(%, %);\n", n.scope.ename, n.scope.ename, itos(n.scope.nslots)); }
-            if (is_null(n.c) == 0) { gx(n.c); }
+            if (is_null(n.c) == 0) { sp_gx(n.c); }
         }
-        if (k == S_DO) { e1("if (!(%)) { break; }\n", cnd(n.a)); }
+        if (k == S_DO) { e1("if (%) { } else { break; }\n", sp_cnd(n.a)); }
         e0("}\n");
+        sp_reg_reset();
         after_loop(nloop);
         g_scope = old;
         return;
@@ -3789,7 +4784,32 @@ fn compile_func(n as *N) as *u8 {
             if (v.tk == T_D) { e1("let is f64 as % with mut = 0.0;\n", v.cname); }
             else { e1("let is i64 as % with mut = 0;\n", v.cname); }
         } else if (seq(v.cname, "slot") == 0) { e1("let is i64 as % with mut = UNDEF;\n", v.cname); }
+        if (v.sp == 1) {
+            v.dname = fmt("%d", v.cname, "", "", "");
+            e1("let is f64 as % with mut = 0.0;\n", v.dname);
+        }
         v = v.nextf;
+    }
+    let is i64 as was_sp_fn = sp_fn;
+    let is *Func as was_sp_func = sp_func;
+    let is i64 as was_final = t_final;
+    sp_fn = f.spec; sp_func = f;
+    if (f.spec == 1) {
+        t_final = 0;
+        ntmp = ntmp + 1;
+        f.spc = fmt("spc%", itos(ntmp), "", "", "");
+        let is *Buf as held_cur = cur;
+        cur = &out_globals;
+        e1("let is i64 as % with mut = 0;\n", f.spc);
+        cur = held_cur;
+        e1("let is i64 as spf with mut = cast(i64, % < 8);\n", f.spc);
+        sp_p0 = body.n;
+        sp_decls.p = cast(*u8, 0); sp_decls.n = 0; sp_decls.cap = 0;
+        sp_reg_reset();
+        let is *N as cs with mut = n.a.list;
+        while (is_null(cs) == 0) { sp_count(cs, 0); cs = cs.next; }
+        cs = n.a.list;
+        while (is_null(cs) == 0) { sp_scan(cs); cs = cs.next; }
     }
     tdz_enter(n.scope);
     if (n.nocons == 8) { e0("rt_class_called(this_v);\n"); }
@@ -3823,6 +4843,16 @@ fn compile_func(n as *N) as *u8 {
     } else {
         e0("return UNDEF;\n}\n");
     }
+    if (f.spec == 1 && sp_decls.n > 0) {
+        // What the runs of statements keep, at the head of the function where all of them can see it.
+        let is Buf as whole with mut;
+        whole.p = cast(*u8, 0); whole.n = 0; whole.cap = 0;
+        buf_put(&whole, body.p, sp_p0);
+        buf_put(&whole, sp_decls.p, sp_decls.n);
+        buf_put(&whole, cast(*u8, cast(i64, body.p) + sp_p0), body.n - sp_p0);
+        body = whole;
+    }
+    sp_fn = was_sp_fn; sp_func = was_sp_func; t_final = was_final;
     if (n.is_gen == 1 || n.is_async == 1) {
         // The body runs on a stack of its own, from a wrapper that only collects its arguments.
         e4("fn %(env as *i64, this_v as i64, p0 as i64, p1 as i64, p2 as i64, p3 as i64) as i64 {\nreturn rt_coroutine(fn_ptr(%), env, this_v, p0, p1, p2, p3, %);\n}\n", f.cname, fname, itos(n.is_async * (1 + n.is_gen)), "");

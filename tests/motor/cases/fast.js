@@ -51,3 +51,25 @@ function mk(d) { return d == 0 ? { l: null, r: null } : { l: mk(d - 1), r: mk(d 
 function ck(t) { return t.l === null ? 1 : 1 + ck(t.l) + ck(t.r); }
 var keep = mk(14), tot = 0; for (var z = 0; z < 6; z++) { tot += ck(mk(16)); var sa = []; for (var y = 0; y < 2000; y++) sa.push({ a: y, b: [y], c: "s" + y }); tot += sa.length; }
 console.log(tot, ck(keep));
+// Math.sqrt taken for granted, until it is not.
+function msq(v) { var d = 0, e = 0; for (var i = 0; i < 3; i++) { d = v * v; e = d * Math.sqrt(d); if (i == 1) { Math.sqrt = function (q) { return 7; }; } } return e; }
+var keepSqrt = Math.sqrt; console.log(msq(2)); Math.sqrt = keepSqrt; console.log(msq(2)); Math.sqrt = keepSqrt;
+function msq2(o, v) { var d = 0, e = 0; for (var i = 0; i < 3; i++) { d = v * o.k; e = d * Math.sqrt(d); o.step(i); } return e; }
+console.log(msq2({ k: 2, step(i) { if (i == 0) { Math.sqrt = () => 5; } } }, 2)); Math.sqrt = keepSqrt;
+var P1 = { x: 1.5, y: 2.5 }, P2 = { x: 3.5, y: 4.5 };
+function run2(a, b) { var d = 0, e = 0; for (var i = 0; i < 2; i++) { d = a.x - b.x; e = a.y - b.y; a.x -= d * 2; b.x += e * 2; a.y += d; b.y -= e; } return d + e; }
+console.log(run2(P1, P2), JSON.stringify(P1), JSON.stringify(P2), run2(P1, P1), JSON.stringify(P1));
+console.log(run2({ x: 1, y: "2" }, { x: 3, y: 4 }), run2({ x: 1, get y() { return 9; }, set y(q) { console.log("sety", q); } }, { x: 3, y: 4 }));
+var FR = Object.freeze({ x: 1, y: 2 }); console.log(run2(FR, { x: 3, y: 4 }), JSON.stringify(FR));
+var BI = { x: 3n, y: 1n }; try { console.log(run2(BI, { x: 1n, y: 1n })); } catch (e) { console.log(e.name); }
+function sum(a) { var s = 0; for (var i = 0; i < a.length; i++) { s = s + a[i]; } return s; } console.log(sum([1, 2, 3]), sum([1.5, 2]), sum(["a", 1]), sum([1, , 2]), sum([NaN, 1]), Object.is(sum([-0]), 0));
+function negr(o) { var r = 0; for (var i = 0; i < 1; i++) { r = o.v * -1; } return r; } console.log(Object.is(negr({ v: 0 }), -0), negr({ v: 2 }), negr({ v: "3" }), negr({}));
+function fld(o, n) { for (var i = 0; i < n; i++) { o.c += 1; } return o.c; } console.log(fld({ c: 0 }, 3), fld({ c: 0.5 }, 3), fld({ c: "s" }, 2), fld({}, 1), [1, 2][fld({ c: 0 }, 1)]);
+// What a run keeps of an object, with the object changed under it.
+function grow(o) { var d = 0, e = 0; for (var i = 0; i < 40; i++) { d = o.x * 2; e = o.y * 2; o.x = d + 1; o.y = e + 1; if (i == 3) { o["k" + i] = 1; o.a1 = 1; o.a2 = 2; o.a3 = 3; o.a4 = 4; o.a5 = 5; o.a6 = 6; o.a7 = 7; o.a8 = 8; delete o.x; o.x = 1; } if (i == 20) { Object.defineProperty(o, "y", { get() { return 2; }, set(v) { }, configurable: true }); } } return [d, e, o.x]; } console.log(grow({ x: 1, y: 1 }));
+var gcount = 0; Object.defineProperty(globalThis, "gacc", { get() { gcount++; return 2; }, configurable: true }); var gplain = 3;
+function globals() { var d = 0; for (var i = 0; i < 5; i++) { d = d + gacc * gplain; if (i == 2) { gplain = 10; } } return d; } console.log(globals(), gcount);
+function viaCall(o) { var d = 0; for (var i = 0; i < 4; i++) { d = o.x * 2; bump(o); } return d; } function bump(o) { o.x = o.x + 1; o["n" + o.x] = 1; } console.log(viaCall({ x: 1 }));
+// A run over whole numbers, and over a mix.
+function run3(a, b) { var d = 0, e = 0; for (var i = 0; i < 2; i++) { d = a.x - b.x; e = a.y * b.y; a.x = d + 1; b.y = e - 1; a.y += d; } return [d, e, a.x, a.y, b.x, b.y]; }
+console.log(run3({ x: 5, y: 7 }, { x: 2, y: 3 }), run3({ x: 5.5, y: 7 }, { x: 2, y: 3.5 }), run3({ x: 2147483647, y: 65536 }, { x: -1, y: 65536 }), run3({ x: NaN, y: Infinity }, { x: 0, y: -0 }));
