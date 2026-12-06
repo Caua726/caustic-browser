@@ -497,11 +497,23 @@ fn str_index_of_key(key as i64) as i64 {
     }
     return r;
 }
+fn to_str_key(k as i64) as i64 {
+    if (is_ptr(k) == 1 && kind_of(k) == K_SYM) { return lit("Symbol()"); }
+    return to_str(k);
+}
 fn get_slow(ov as i64, key as i64, ic as *i64) as i64 {
     let is i64 as start with mut = UNDEF;
     if (is_ptr(ov) == 0) {
         if (ov == UNDEF || ov == NULLV) {
-            return rt_error_key("TypeError", "Cannot read properties of undefined or null, reading ", key);
+            let is i64 as what with mut = lit("Cannot read properties of undefined (reading '");
+            if (ov == NULLV) { what = lit("Cannot read properties of null (reading '"); }
+            let is i64 as text = str_concat(str_concat(what, to_str_key(key)), lit("')"));
+            rt_where_key = key;
+            rt_where("Cannot read properties of nothing: ");
+            let is i64 as ctor = rt_global_or_undef(lit("TypeError"));
+            rt_argc = 1;
+            ex.throw(rt_new(ctor, text, UNDEF, UNDEF, UNDEF));
+            return UNDEF;
         }
         if ((ov & NUM_TAG) != 0) { start = P_NUMBER; } else { start = P_BOOLEAN; }
     } else {
@@ -1301,6 +1313,7 @@ fn rt_instanceof(a as i64, f as i64) as i64 {
     return FALSEV;
 }
 // Own keys: integer-like first in order, then the rest as they were added.
+let is i64 as gl_internal_n with mut = 0;
 fn own_keys(ov as i64, only_enum as i64, syms as i64) as i64 {
     let is i64 as r = arr_new(8);
     if (is_ptr(ov) == 0) { return r; }
@@ -1341,6 +1354,9 @@ fn own_keys(ov as i64, only_enum as i64, syms as i64) as i64 {
             // What the engine keeps on an object for itself.
             if (kk == S_prim || kk == S_nlist || kk == S_clist || kk == S_lex) { i = i + 1; continue; }
             let is i64 as issym = cast(i64, kind_of(kk) == K_SYM);
+            // Where a weak map keeps its value on its key; and the runtime's own names, on the window.
+            if (issym == 1 && cast(*Sym, kk).shape == 2) { i = i + 1; continue; }
+            if (i < gl_internal_n && ov == G_global && issym == 0 && cast(*Str, kk).len > 2 && cast(i64, cast(*Str, kk).bytes[0]) == 95 && cast(i64, cast(*Str, kk).bytes[1]) == 95) { i = i + 1; continue; }
             if (issym == syms && !(only_enum == 1 && (fs[i] & P_NONENUM) != 0)) {
                 let is i64 as idx with mut = -1;
                 if (issym == 0) { idx = str_index_of_key(kk); }
@@ -2231,6 +2247,7 @@ fn rt_tr_enter(pos as i64, src as *u8) as void {
 }
 let is i64 as rt_where_key with mut = 10;
 fn rt_where(msg as *u8) as void {
+    if (in_errs == 1) { in_err_note(msg, rt_where_key); }
     if (cast(i64, rt_at_src) == 0) { return; }
     syscall(1, 2, "js error: ", 10);
     syscall(1, 2, msg, cstrlen(msg));

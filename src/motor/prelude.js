@@ -78,12 +78,13 @@ __def(Set.prototype,"forEach",function(f,t){for(var i=0;i<this._k.length;i++)if(
 __def(Set.prototype,"values",function(){return __mapIter(this,0)});__def(Set.prototype,"keys",Set.prototype.values);__def(Set.prototype,Symbol.iterator,Set.prototype.values);
 __def(Set.prototype,"entries",function(){var m=this,i=__mapIter(m,0);var it={next:function(){var r=i.next();if(r.done)return r;return{value:[r.value,r.value],done:false}}};it[Symbol.iterator]=function(){return this};return it});
 globalThis.Set=Set;
-function WeakMap(it){__def(this,"_s",Symbol("wm"));if(it!=null)for(var e of it)this.set(e[0],e[1])}
+var __HS=__hsym();
+function WeakMap(it){__wmSet(this,__HS,__hsym());if(it!=null)for(var e of it)this.set(e[0],e[1])}
 var __wkCheck=function(k){var t=typeof k;if((t!=="object"&&t!=="function"&&t!=="symbol")||k===null)throw new TypeError("Invalid value used as weak map key")};
-__def(WeakMap.prototype,"get",function(k){if((typeof k!=="object"&&typeof k!=="function")||k===null)return undefined;return k[this._s]});
-__def(WeakMap.prototype,"has",function(k){if((typeof k!=="object"&&typeof k!=="function")||k===null)return false;return Object.prototype.hasOwnProperty.call(k,this._s)});
-__def(WeakMap.prototype,"set",function(k,v){__wkCheck(k);__def(k,this._s,v);return this});
-__def(WeakMap.prototype,"delete",function(k){if(!this.has(k))return false;delete k[this._s];return true});
+__def(WeakMap.prototype,"get",function(k){if((typeof k!=="object"&&typeof k!=="function")||k===null)return undefined;return __wmGet(k,__wmGet(this,__HS))});
+__def(WeakMap.prototype,"has",function(k){if((typeof k!=="object"&&typeof k!=="function")||k===null)return false;return __wmHas(k,__wmGet(this,__HS))});
+__def(WeakMap.prototype,"set",function(k,v){__wkCheck(k);__wmSet(k,__wmGet(this,__HS),v);return this});
+__def(WeakMap.prototype,"delete",function(k){if((typeof k!=="object"&&typeof k!=="function")||k===null)return false;return __wmDel(k,__wmGet(this,__HS))});
 globalThis.WeakMap=WeakMap;
 function WeakSet(it){WeakMap.call(this);if(it!=null)for(var e of it)this.add(e)}
 WeakSet.prototype=Object.create(WeakMap.prototype);__def(WeakSet.prototype,"constructor",WeakSet);
