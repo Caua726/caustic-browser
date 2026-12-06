@@ -970,6 +970,8 @@ fn _page_load(path as *u8) as *LoadedPage {
     let is i64 as i with mut = 0;
     while (path[i] != 0) { lp.path[i] = path[i]; i = i + 1; }
     lp.path[i] = 0;
+    // In use, so among the last the cache would let go of: an eval here still has to read its names.
+    syscall(132, path, 0);
     loaded_n = loaded_n + 1;
     return lp;
 }
@@ -1290,7 +1292,10 @@ fn _eval_work(info as *i64) as i64 {
     let is i64 as rn with mut = 0;
     let is *u8 as rt = pack.find(bundle, "rt.cst", &rn);
     // The same text with a function's names is another program than without them.
-    let is i64 as h = _text_hash(source, n) ^ (cast(i64, info[8] == 2) * 7046029254386353131);
+    let is i64 as h with mut = _text_hash(source, n) ^ (cast(i64, info[8] == 2) * 7046029254386353131);
+    // What was compiled by another build of this program is not this program's.
+    let is [18]i64 as self_st with mut;
+    if (syscall(4, "/proc/self/exe", &self_st) == 0) { h = (h ^ self_st[11]) * 1099511628211; h = (h ^ self_st[12]) * 1099511628211; }
     info[9] = h;
     let is i64 as i with mut = 0;
     while (i < evals_n) {
@@ -1324,6 +1329,13 @@ fn _eval_work(info as *i64) as i64 {
     let is *u8 as piece_runs with mut = cast(*u8, 0);
     if (must == 1) {
         _cache_trim(cast(*u8, &cache));
+        // Without the page's image to read names from, the whole runtime would be compiled in again,
+        // with state of its own that nothing set up.
+        if (syscall(21, &lp.path, 4) != 0) {
+            if (piece == 1) { syscall(87, &claim); }
+            io.write_str(2, "js: eval: the page's image is gone from the cache\n");
+            return 0;
+        }
         let is i64 as gn with mut = 0;
         let is *u8 as gtext with mut = source;
         if (piece == 1) {
