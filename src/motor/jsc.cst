@@ -7,10 +7,11 @@ struct N {
     k as i64; op as *u8; s as *u8; num as f64; flag as i64; st as i64; opt as i64; is_gen as i64; is_async as i64;
     a as *N; b as *N; c as *N; d as *N; list as *N; next as *N;
     scope as *Scope; fnc as *Func; outl as i64; iife as i64; srcs as i64; srce as i64; pos as i64; home as i64; nocons as i64;
+    ev as *u8; ic as *i64; cv as i64; ck as i64; ri as i64; rj as i64; rk as i64; cflag as i64;
 }
-struct Var { tk as i64; ts as i64; treg as i64; konst as i64; name as *u8; func as *Func; sc as *Scope; owner as *Scope; in_loop as i64; captured as i64; slot as i64; cname as *u8; next as *Var; nextf as *Var; sp as i64; dname as *u8; uses as i64; run_uses as i64; run_wrote as i64; run_early as i64; rlocal as i64; prop as i64; hnext as *Var; hash as i64; lex as i64; dend as i64; sw as i64; need_tdz as i64; }
+struct Var { tk as i64; ts as i64; treg as i64; konst as i64; name as *u8; func as *Func; sc as *Scope; owner as *Scope; in_loop as i64; captured as i64; slot as i64; cname as *u8; next as *Var; nextf as *Var; sp as i64; dname as *u8; uses as i64; run_uses as i64; run_wrote as i64; run_early as i64; rlocal as i64; prop as i64; hnext as *Var; hash as i64; lex as i64; dend as i64; sw as i64; need_tdz as i64; islot as i64; vnum as i64; }
 struct Scope { parent as *Scope; func as *Func; vars as *Var; has_env as i64; nslots as i64; ename as *u8; }
-struct Func { uses_nt as i64; derived as i64; parent as *Func; node as *N; root as *Scope; arrow as i64; has_try as i64; needs_argc as i64; this_var as *Var; args_var as *Var; self_var as *Var; vars as *Var; spec as i64; spc as *u8; args_lite as i64; nextall as *Func; cname as *u8; uses_this as i64; strict as i64; hoisted as i64; }
+struct Func { uses_nt as i64; derived as i64; parent as *Func; node as *N; root as *Scope; arrow as i64; has_try as i64; needs_argc as i64; this_var as *Var; args_var as *Var; self_var as *Var; vars as *Var; spec as i64; spc as *u8; args_lite as i64; nextall as *Func; cname as *u8; uses_this as i64; strict as i64; hoisted as i64; nlocals as i64; is_static as i64; btab as *i64; lzg as *i64; src as *u8; ctor_kind as i64; ev_scope as *Var; }
 struct Buf { p as *u8; n as i64; cap as i64; }
 struct Chunk { next as *Chunk; size as i64; }
 
@@ -382,10 +383,12 @@ let is i64 as E_YIELD with imut = 60;
 let is i64 as E_AWAIT with imut = 61;
 let is i64 as E_BIG with imut = 62;
 
+let is *u8 as in_first_ptr with mut = cast(*u8, 0);
 fn nn(k as i64) as *N {
     let is *N as n = cast(*N, ja(sizeof(N)));
     n.k = k; n.op = cast(*u8, 0); n.s = cast(*u8, 0); n.num = 0.0; n.flag = 0; n.st = 0; n.opt = 0; n.is_gen = 0; n.is_async = 0;
     n.a = cast(*N, 0); n.b = cast(*N, 0); n.c = cast(*N, 0); n.d = cast(*N, 0); n.list = cast(*N, 0); n.next = cast(*N, 0);
+    n.ev = in_first_ptr;
     n.scope = cast(*Scope, 0); n.fnc = cast(*Func, 0); n.outl = 0; n.iife = 0; n.srcs = 0; n.srce = 0; n.pos = tk_start; n.home = 0; n.nocons = 0;
     return n;
 }
@@ -2060,6 +2063,7 @@ fn name_vars() as void {
                 v.cname = "slot";
             } else if (is_top == 1) {
                 nvar = nvar + 1;
+                v.vnum = nvar;
                 if (lazy_on == 1) {
                     v.cname = fmt("lzg[%]", itos(nvar), "", "", "");
                     v = v.nextf;
@@ -2076,6 +2080,8 @@ fn name_vars() as void {
                 cur = saved;
             } else {
                 nvar = nvar + 1;
+                v.islot = f.nlocals;
+                f.nlocals = f.nlocals + 1;
                 v.cname = fmt("v%", itos(nvar), "", "", "");
             }
             v = v.nextf;
@@ -5834,14 +5840,26 @@ fn translate(source as *u8, n as i64, out_n as *i64) as *u8 {
     }
     return translate_plain(source, n, out_n);
 }
+let is i64 as tm_0 with mut = 0;
+let is i64 as tm_1 with mut = 0;
+let is i64 as tm_2 with mut = 0;
+fn tm_now() as i64 { let is [2]i64 as t with mut; syscall(228, 1, &t); return t[0] * 1000000 + t[1] / 1000; }
+fn tm_arena() as i64 { let is i64 as z with mut = 0; let is *Chunk as k with mut = chunks; while (cast(i64, k) != 0) { z = z + k.size; k = k.next; } return z; }
+let is i64 as interp_wanted with mut = 0;
+let is *N as it_prog with mut = cast(*N, 0);
+let is *Func as it_top with mut = cast(*Func, 0);
+let is i64 as it_vars with mut = 0;
+let is *i64 as it_names with mut = cast(*i64, 0);
 fn translate_plain(source as *u8, n as i64, out_n as *i64) as *u8 {
     reset();
     src = source; src_len = n; pos = 0;
     next();
+    tm_0 = tm_now();
     let is *N as prog = nn(S_BLOCK);
     let is *N as tail with mut = cast(*N, 0);
     while (tk != T_EOF && failed == 0) { tail = push(prog, tail, stmt()); }
     if (failed == 1) { return cast(*u8, 0); }
+    tm_1 = tm_now();
     if (lazy_on == 1) { outline_inside(prog); }
     let is *Func as top = func_new(cast(*Func, 0), prog, 0);
     let is *Scope as sc = scope_new(cast(*Scope, 0), top);
@@ -5880,7 +5898,33 @@ fn translate_plain(source as *u8, n as i64, out_n as *i64) as *u8 {
     }
     if (failed == 1) { return cast(*u8, 0); }
     t_pass();
+    tm_2 = tm_now();
     name_vars();
+    if (interp_wanted == 1 && with_count == 0 && nlazy == 0) {
+        top.src = source;
+        // What finds a name must outlast this translation, as the tree does. Scopes are all different, so
+        // one table does for every script there has been.
+        if (cast(i64, it_names) == 0) { it_names = cast(*i64, _map(VAR_BUCKETS * 8)); }
+        let is *Func as nf with mut = all_funcs;
+        while (cast(i64, nf) != 0) {
+            let is *Var as nv with mut = nf.vars;
+            while (cast(i64, nv) != 0) {
+                let is i64 as nb = var_bucket(nv.sc, nv.hash);
+                nv.hnext = cast(*Var, it_names[nb]);
+                it_names[nb] = cast(i64, nv);
+                nv = nv.nextf;
+            }
+            nf = nf.nextall;
+        }
+        top.btab = it_names;
+        if (eval_scoped == 1) { top.ev_scope = scope_var; }
+        it_prog = prog;
+        it_top = top;
+        it_vars = nvar + 1;
+        // All that was allocated stays, and so does the room left for the next one.
+        chunks = cast(*Chunk, 0);
+        return "";
+    }
     let is Buf as body with mut;
     body.p = cast(*u8, 0); body.n = 0; body.cap = 0;
     cur = &body; g_func = top; g_scope = sc;

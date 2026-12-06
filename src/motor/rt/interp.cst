@@ -1,0 +1,1681 @@
+// ── An interpreter, over what the translator has already understood ──
+// Compiling a big script takes minutes, and most of it never runs. So a script that has no compiled
+// code yet runs from its tree: the parser and the scope analysis are the translator's own, the variables
+// are in the same places compiled code would keep them, and a function object looks the same from outside.
+// Each node holds what to do with it in `ev`. It starts as in_first, which works out once what this node
+// is, where its name lives and so on, and leaves the function that does just that.
+struct JN {
+    tv as *JVar; tsyn as *JN; tyc as i64;
+    k as i64; op as *u8; s as *u8; num as f64; flag as i64; st as i64; opt as i64; is_gen as i64; is_async as i64;
+    a as *JN; b as *JN; c as *JN; d as *JN; list as *JN; next as *JN;
+    scope as *JScope; fnc as *JFunc; outl as i64; iife as i64; srcs as i64; srce as i64; pos as i64; home as i64; nocons as i64;
+    ev as *u8; ic as *i64; cv as i64; ck as i64; ri as i64; rj as i64; rk as i64; cflag as i64;
+}
+struct JVar { tk as i64; ts as i64; treg as i64; konst as i64; name as *u8; func as *JFunc; sc as *JScope; owner as *JScope; in_loop as i64; captured as i64; slot as i64; cname as *u8; next as *JVar; nextf as *JVar; sp as i64; dname as *u8; uses as i64; run_uses as i64; run_wrote as i64; run_early as i64; rlocal as i64; prop as i64; hnext as *JVar; hash as i64; lex as i64; dend as i64; sw as i64; need_tdz as i64; islot as i64; vnum as i64; }
+struct JScope { parent as *JScope; func as *JFunc; vars as *JVar; has_env as i64; nslots as i64; ename as *u8; }
+struct JFunc { uses_nt as i64; derived as i64; parent as *JFunc; node as *JN; root as *JScope; arrow as i64; has_try as i64; needs_argc as i64; this_var as *JVar; args_var as *JVar; self_var as *JVar; vars as *JVar; spec as i64; spc as *u8; args_lite as i64; nextall as *JFunc; cname as *u8; uses_this as i64; strict as i64; hoisted as i64; nlocals as i64; is_static as i64; btab as *i64; lzg as *i64; src as *u8; ctor_kind as i64; ev_scope as *JVar; }
+struct Fr {
+    sc as *JScope; env as *i64; v as *i64; fu as *JFunc;
+    this_v as i64; argc as i64; p0 as i64; p1 as i64; p2 as i64; p3 as i64; self_v as i64;
+    ret as i64; lab as *u8; x as *i64;
+}
+let is i64 as JS_VAR with imut = 1;
+let is i64 as JS_FN with imut = 3;
+let is i64 as JS_CLASS with imut = 4;
+let is i64 as JS_OF with imut = 11;
+let is i64 as JE_ID with imut = 32;
+let is i64 as JE_THIS with imut = 33;
+let is i64 as JE_ASSIGN with imut = 43;
+let is i64 as JE_MEM with imut = 44;
+let is i64 as JE_IDX with imut = 45;
+let is i64 as JE_CALL with imut = 46;
+let is i64 as JE_NEW with imut = 47;
+let is i64 as JE_ARR with imut = 48;
+let is i64 as JE_OBJ with imut = 49;
+let is i64 as JE_SPREAD with imut = 55;
+let is i64 as JE_SUPER with imut = 57;
+let is i64 as JE_HOLE with imut = 59;
+// Where what stays with the tree is kept, in blocks the collector goes over.
+let is i64 as IN_BLOCK with imut = 131072;
+let is [4096]i64 as in_blocks with mut;
+let is i64 as in_nblocks with mut = 0;
+let is i64 as in_used with mut = IN_BLOCK;
+let is [4096]i64 as in_ranges with mut;
+let is [4096]i64 as in_range_n with mut;
+let is i64 as in_nranges with mut = 0;
+let is *i64 as in_tab with mut = cast(*i64, 0);
+let is i64 as in_rooted with mut = 0;
+fn in_gc_roots() as void {
+    let is i64 as i with mut = 0;
+    while (i < in_nblocks) {
+        let is i64 as u = IN_BLOCK;
+        if (i == in_nblocks - 1) { gc_range(in_blocks[i], in_used * 8); } else { gc_range(in_blocks[i], u * 8); }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < in_nranges) { gc_range(in_ranges[i], in_range_n[i] * 8); i = i + 1; }
+}
+fn in_no_names() as void { }
+fn in_words(n as i64) as *i64 {
+    if (in_used + n > IN_BLOCK) {
+        if (in_nblocks >= 4096) { rt_error("EvalError", "too much in the interpreter's tables"); }
+        in_blocks[in_nblocks] = os_map(IN_BLOCK * 8);
+        in_nblocks = in_nblocks + 1;
+        in_used = 0;
+    }
+    let is *i64 as r = cast(*i64, in_blocks[in_nblocks - 1] + in_used * 8);
+    in_used = in_used + n;
+    return r;
+}
+fn in_pin(v as i64) as i64 { let is *i64 as w = in_words(1); w[0] = v; return v; }
+fn in_clen(s as *u8) as i64 { let is i64 as n with mut = 0; while (s[n] != 0) { n = n + 1; } return n; }
+fn in_str_n(s as *u8, n as i64) as i64 { return in_pin(intern(str_raw(cast(i64, s), n))); }
+fn in_str(s as *u8) as i64 { return in_str_n(s, in_clen(s)); }
+fn in_seq(a as *u8, b as *u8) as i64 {
+    let is i64 as i with mut = 0;
+    while (a[i] == b[i]) { if (a[i] == 0) { return 1; } i = i + 1; }
+    return 0;
+}
+fn in_key(n as *JN) as i64 {
+    if (n.ck == 0) { if (n.st == 1 && n.flag > 0) { n.ck = in_str_n(n.s, n.flag); } else { n.ck = in_str(n.s); } }
+    return n.ck;
+}
+fn in_ic(n as *JN, words as i64) as *i64 {
+    if (cast(i64, n.ic) == 0) { n.ic = in_words(words); }
+    return n.ic;
+}
+
+// ── Names ──
+let is *JVar as in_last_prop with mut = cast(*JVar, 0);
+fn in_here(sc as *JScope, name as *u8, h as i64, tab as *i64) as *JVar {
+    let is i64 as b = (h ^ ((cast(i64, sc) >> 4) * 40503)) & 262143;
+    let is *JVar as x with mut = cast(*JVar, tab[b]);
+    while (cast(i64, x) != 0) {
+        if (x.sc == sc && x.hash == h && in_seq(x.name, name) == 1) { return x; }
+        x = x.hnext;
+    }
+    return cast(*JVar, 0);
+}
+fn in_top(f0 as *JFunc) as *JFunc {
+    let is *JFunc as f with mut = f0;
+    while (cast(i64, f.parent) != 0) { f = f.parent; }
+    return f;
+}
+fn in_hash(s as *u8) as i64 {
+    let is i64 as h with mut = 5381;
+    let is i64 as i with mut = 0;
+    while (s[i] != 0) { h = (h * 33 + cast(i64, s[i])) & 2147483647; i = i + 1; }
+    return h;
+}
+fn in_lookup(sc0 as *JScope, f as *JFunc, name as *u8) as *JVar {
+    in_last_prop = cast(*JVar, 0);
+    let is *i64 as tab = in_top(f).btab;
+    let is i64 as h = in_hash(name);
+    let is *JScope as sc with mut = sc0;
+    while (cast(i64, sc) != 0) {
+        let is *JVar as x = in_here(sc, name, h, tab);
+        if (cast(i64, x) != 0) {
+            if (x.prop == 1) { in_last_prop = x; return cast(*JVar, 0); }
+            return x;
+        }
+        sc = sc.parent;
+    }
+    return cast(*JVar, 0);
+}
+fn in_lookup_here(s as *JScope, f as *JFunc, name as *u8) as *JVar { return in_here(s, name, in_hash(name), in_top(f).btab); }
+fn in_early(v as *JVar, f as *JFunc, pos as i64) as i64 {
+    if (v.lex == 0) { return 0; }
+    if (v.sw == 1) { return 1; }
+    if (f == v.func) { return cast(i64, pos < v.dend); }
+    let is *JFunc as g with mut = f;
+    while (cast(i64, g) != 0 && g.parent != v.func) { g = g.parent; }
+    if (cast(i64, g) == 0 || cast(i64, g.node) == 0 || g.hoisted == 1) { return 1; }
+    return cast(i64, g.node.pos < v.dend);
+}
+// A variable from here, by walking: for what is too rare to remember.
+fn in_var_ptr(v as *JVar, fr as *Fr) as *i64 {
+    if (v.slot > 0) {
+        let is *i64 as e with mut = fr.env;
+        let is *JScope as s with mut = fr.sc;
+        while (cast(i64, s) != 0) {
+            if (s.has_env == 1) {
+                if (s == v.owner) { return cast(*i64, cast(i64, e) + v.slot * 8); }
+                e = cast(*i64, e[0]);
+            }
+            s = s.parent;
+        }
+        rt_error("EvalError", "a variable out of reach");
+    }
+    if (cast(i64, v.func.parent) == 0) { return cast(*i64, cast(i64, v.func.lzg) + v.vnum * 8); }
+    return cast(*i64, cast(i64, fr.v) + v.islot * 8);
+}
+// What a name means where it is used. ri: how many environments up, or -1 this call's own, -2 a place that
+// stays, -3 a global. rk says it is known; cflag bit 1: can be read before it has a value; bit 2: const.
+fn in_res_var(t as *JN, v as *JVar, fr as *Fr) as void {
+    t.tv = v;
+    t.rk = 1;
+    if (v.slot > 0) {
+        let is i64 as h with mut = 0;
+        let is *JScope as s with mut = fr.sc;
+        while (cast(i64, s) != 0) {
+            if (s.has_env == 1) {
+                if (s == v.owner) { t.ri = h; t.rj = v.slot; return; }
+                h = h + 1;
+            }
+            s = s.parent;
+        }
+        rt_error("EvalError", "a variable out of reach");
+    }
+    if (cast(i64, v.func.parent) == 0) { t.ri = -2; t.cv = cast(i64, v.func.lzg) + v.vnum * 8; return; }
+    t.ri = -1;
+    t.rj = v.islot;
+}
+fn in_res(t as *JN, fr as *Fr) as void {
+    if (t.rk != 0) { return; }
+    let is *JVar as v = in_lookup(fr.sc, fr.fu, t.s);
+    let is *JFunc as tp = in_top(fr.fu);
+    t.cflag = 0;
+    // In an eval that sees the names where it was called, those come first: bit 4.
+    if (cast(i64, tp.ev_scope) != 0 && (cast(i64, v) == 0 || v.sc == tp.root)) { t.cflag = 4; }
+    if (cast(i64, v) == 0) {
+        t.rk = 1;
+        t.ri = -3;
+        t.tv = in_last_prop;
+        in_key(t);
+        in_ic(t, 4);
+        if (cast(i64, in_last_prop) != 0 && in_last_prop.konst == 1) { t.cflag = t.cflag | 2; }
+        return;
+    }
+    if (v.konst == 1) { t.cflag = t.cflag | 2; }
+    if (v.need_tdz == 1 && in_early(v, fr.fu, t.pos) == 1) { t.cflag = t.cflag | 1; }
+    in_key(t);
+    in_res_var(t, v, fr);
+}
+fn in_ptr(t as *JN, fr as *Fr) as *i64 {
+    let is i64 as h = t.ri;
+    if (h == -1) { return cast(*i64, cast(i64, fr.v) + t.rj * 8); }
+    if (h == -2) { return cast(*i64, t.cv); }
+    let is *i64 as e with mut = fr.env;
+    let is i64 as i with mut = 0;
+    while (i < h) { e = cast(*i64, e[0]); i = i + 1; }
+    return cast(*i64, cast(i64, e) + t.rj * 8);
+}
+fn in_scope_of(fr as *Fr) as i64 {
+    let is *JFunc as tp = in_top(fr.fu);
+    return *cast(*i64, cast(i64, tp.lzg) + tp.ev_scope.vnum * 8);
+}
+fn in_read(t as *JN, fr as *Fr) as i64 {
+    in_res(t, fr);
+    if ((t.cflag & 4) != 0) {
+        let is i64 as so = in_scope_of(fr);
+        if (rt_with_has(so, t.ck) == 1) { return rt_geti(so, t.ck); }
+    }
+    if (t.ri == -3) {
+        let is *JVar as lp = t.tv;
+        if (cast(i64, lp) != 0 && lp.lex == 1 && lp.func == fr.fu && t.pos < lp.dend) { rt_tdz(in_key(t)); }
+        return rt_global_c(t.ck, t.ic);
+    }
+    let is i64 as x = *in_ptr(t, fr);
+    if ((t.cflag & 1) != 0 && x == TDZV) { rt_tdz(t.ck); }
+    return x;
+}
+fn in_write(t as *JN, x as i64, fr as *Fr) as void {
+    if ((t.cflag & 4) != 0) {
+        let is i64 as so = in_scope_of(fr);
+        if (rt_with_has(so, t.ck) == 1) { rt_seti(so, t.ck, x); return; }
+    }
+    if (t.ri == -3) { rt_global_set_c(t.ck, x, t.ic); return; }
+    *in_ptr(t, fr) = x;
+}
+fn in_const_error() as i64 { return rt_error("TypeError", "Assignment to constant variable."); }
+fn in_tdz_enter(s as *JScope, fr as *Fr) as void {
+    let is *JVar as v with mut = s.vars;
+    while (cast(i64, v) != 0) {
+        if (v.need_tdz == 1 && v.prop == 0) { *in_var_ptr(v, fr) = TDZV; }
+        v = v.next;
+    }
+}
+fn in_scope_tdz(s as *JScope) as i64 {
+    let is *JVar as v with mut = s.vars;
+    while (cast(i64, v) != 0) {
+        if (v.need_tdz == 1 && v.prop == 0) { return 1; }
+        v = v.next;
+    }
+    return 0;
+}
+
+// ── Expressions that only read ──
+fn ev_const(n as *JN, fr as *Fr) as i64 { return n.cv; }
+fn ev_id_loc(n as *JN, fr as *Fr) as i64 { return fr.v[n.rj]; }
+fn ev_id_e0(n as *JN, fr as *Fr) as i64 { return fr.env[n.rj]; }
+fn ev_id_e1(n as *JN, fr as *Fr) as i64 { return cast(*i64, fr.env[0])[n.rj]; }
+fn ev_id_e2(n as *JN, fr as *Fr) as i64 { return cast(*i64, cast(*i64, fr.env[0])[0])[n.rj]; }
+fn ev_id_addr(n as *JN, fr as *Fr) as i64 { return *cast(*i64, n.cv); }
+fn ev_id_glob(n as *JN, fr as *Fr) as i64 { return rt_global_c(n.ck, n.ic); }
+fn ev_id_any(n as *JN, fr as *Fr) as i64 { return in_read(n, fr); }
+fn ev_this(n as *JN, fr as *Fr) as i64 { return fr.this_v; }
+fn in_this(fr as *Fr) as i64 {
+    let is *JFunc as g with mut = fr.fu;
+    while (g.arrow == 1) { g = g.parent; }
+    if (g == fr.fu) { return fr.this_v; }
+    if (cast(i64, g.this_var) != 0) { return *in_var_ptr(g.this_var, fr); }
+    return G_global;
+}
+fn ev_this_up(n as *JN, fr as *Fr) as i64 { return in_this(fr); }
+fn ev_chain(n as *JN, fr as *Fr) as i64 {
+    let is i64 as r = call(n.a.ev, n.a, fr);
+    if (r == 0) { return UNDEF; }
+    return r;
+}
+fn ev_tpl(n as *JN, fr as *Fr) as i64 {
+    let is *JN as x with mut = n.list;
+    let is i64 as r with mut = call(x.ev, x, fr);
+    x = x.next;
+    while (cast(i64, x) != 0) {
+        let is i64 as v = call(x.ev, x, fr);
+        r = rt_add(r, to_str(v));
+        x = x.next;
+        r = rt_add(r, call(x.ev, x, fr));
+        x = x.next;
+    }
+    return r;
+}
+fn ev_regex(n as *JN, fr as *Fr) as i64 {
+    if (n.ck == 0) { n.ck = in_str_n(n.s, n.flag); n.cv = in_str(n.op); }
+    return rt_regex_new(n.ck, n.cv);
+}
+fn ev_big(n as *JN, fr as *Fr) as i64 { return rt_big_lit(in_key(n)); }
+fn ev_seq(n as *JN, fr as *Fr) as i64 {
+    let is i64 as r with mut = UNDEF;
+    let is *JN as x with mut = n.list;
+    while (cast(i64, x) != 0) { r = call(x.ev, x, fr); x = x.next; }
+    return r;
+}
+fn ev_bin(n as *JN, fr as *Fr) as i64 {
+    let is i64 as a = call(n.a.ev, n.a, fr);
+    let is i64 as b = call(n.b.ev, n.b, fr);
+    return call(cast(*u8, n.cv), a, b);
+}
+fn ev_add(n as *JN, fr as *Fr) as i64 { let is i64 as a = call(n.a.ev, n.a, fr); let is i64 as b = call(n.b.ev, n.b, fr); return rt_add(a, b); }
+fn ev_sub(n as *JN, fr as *Fr) as i64 { let is i64 as a = call(n.a.ev, n.a, fr); let is i64 as b = call(n.b.ev, n.b, fr); return rt_sub(a, b); }
+fn ev_mul(n as *JN, fr as *Fr) as i64 { let is i64 as a = call(n.a.ev, n.a, fr); let is i64 as b = call(n.b.ev, n.b, fr); return rt_mul(a, b); }
+fn ev_lt(n as *JN, fr as *Fr) as i64 { let is i64 as a = call(n.a.ev, n.a, fr); let is i64 as b = call(n.b.ev, n.b, fr); return box_b(rt_lt(a, b)); }
+fn ev_le(n as *JN, fr as *Fr) as i64 { let is i64 as a = call(n.a.ev, n.a, fr); let is i64 as b = call(n.b.ev, n.b, fr); return box_b(rt_le(a, b)); }
+fn ev_gt(n as *JN, fr as *Fr) as i64 { let is i64 as a = call(n.a.ev, n.a, fr); let is i64 as b = call(n.b.ev, n.b, fr); return box_b(rt_gt(a, b)); }
+fn ev_ge(n as *JN, fr as *Fr) as i64 { let is i64 as a = call(n.a.ev, n.a, fr); let is i64 as b = call(n.b.ev, n.b, fr); return box_b(rt_ge(a, b)); }
+fn ev_seq3(n as *JN, fr as *Fr) as i64 { let is i64 as a = call(n.a.ev, n.a, fr); let is i64 as b = call(n.b.ev, n.b, fr); return box_b(rt_seq(a, b)); }
+fn ev_sne3(n as *JN, fr as *Fr) as i64 {
+    let is i64 as a = call(n.a.ev, n.a, fr);
+    let is i64 as b = call(n.b.ev, n.b, fr);
+    if (rt_seq(a, b) == 1) { return FALSEV; }
+    return TRUEV;
+}
+fn ev_eq(n as *JN, fr as *Fr) as i64 { let is i64 as a = call(n.a.ev, n.a, fr); let is i64 as b = call(n.b.ev, n.b, fr); return box_b(rt_leq(a, b)); }
+fn ev_ne(n as *JN, fr as *Fr) as i64 {
+    let is i64 as a = call(n.a.ev, n.a, fr);
+    let is i64 as b = call(n.b.ev, n.b, fr);
+    if (rt_leq(a, b) == 1) { return FALSEV; }
+    return TRUEV;
+}
+fn ev_in(n as *JN, fr as *Fr) as i64 {
+    let is i64 as a with mut = 0;
+    if (n.a.k == JE_ID && n.a.s[0] == 35) { a = in_key(n.a); } else { a = call(n.a.ev, n.a, fr); }
+    let is i64 as b = call(n.b.ev, n.b, fr);
+    return rt_in(a, b);
+}
+fn ev_instanceof(n as *JN, fr as *Fr) as i64 { let is i64 as a = call(n.a.ev, n.a, fr); let is i64 as b = call(n.b.ev, n.b, fr); return rt_instanceof(a, b); }
+fn ev_and(n as *JN, fr as *Fr) as i64 {
+    let is i64 as r = call(n.a.ev, n.a, fr);
+    if (rt_truthy(r) == 1) { return call(n.b.ev, n.b, fr); }
+    return r;
+}
+fn ev_or(n as *JN, fr as *Fr) as i64 {
+    let is i64 as r = call(n.a.ev, n.a, fr);
+    if (rt_truthy(r) == 0) { return call(n.b.ev, n.b, fr); }
+    return r;
+}
+fn ev_coal(n as *JN, fr as *Fr) as i64 {
+    let is i64 as r = call(n.a.ev, n.a, fr);
+    if (r == UNDEF || r == NULLV) { return call(n.b.ev, n.b, fr); }
+    return r;
+}
+fn ev_cond(n as *JN, fr as *Fr) as i64 {
+    if (rt_truthy(call(n.a.ev, n.a, fr)) == 1) { return call(n.b.ev, n.b, fr); }
+    return call(n.c.ev, n.c, fr);
+}
+fn ev_not(n as *JN, fr as *Fr) as i64 {
+    if (rt_truthy(call(n.a.ev, n.a, fr)) == 1) { return FALSEV; }
+    return TRUEV;
+}
+fn ev_neg(n as *JN, fr as *Fr) as i64 { return rt_neg(call(n.a.ev, n.a, fr)); }
+fn ev_pos(n as *JN, fr as *Fr) as i64 { return rt_pos(call(n.a.ev, n.a, fr)); }
+fn ev_bnot(n as *JN, fr as *Fr) as i64 { return rt_bnot(call(n.a.ev, n.a, fr)); }
+fn ev_typeof(n as *JN, fr as *Fr) as i64 { return rt_typeof(call(n.a.ev, n.a, fr)); }
+fn ev_typeof_id(n as *JN, fr as *Fr) as i64 {
+    in_res(n.a, fr);
+    if ((n.a.cflag & 4) != 0) {
+        let is i64 as so = in_scope_of(fr);
+        if (rt_with_has(so, n.a.ck) == 1) { return rt_typeof(rt_geti(so, n.a.ck)); }
+    }
+    if (n.a.ri == -3) { return rt_typeof(rt_global_soft(n.a.ck)); }
+    return rt_typeof(in_read(n.a, fr));
+}
+fn ev_void(n as *JN, fr as *Fr) as i64 { call(n.a.ev, n.a, fr); return UNDEF; }
+fn ev_delete(n as *JN, fr as *Fr) as i64 {
+    let is *JN as t = n.a;
+    if (t.k == JE_MEM) { let is i64 as b = call(t.a.ev, t.a, fr); return rt_delete(b, in_key(t)); }
+    if (t.k == JE_IDX) { let is i64 as b = call(t.a.ev, t.a, fr); let is i64 as kk = call(t.b.ev, t.b, fr); return rt_delete(b, kk); }
+    call(t.ev, t, fr);
+    return TRUEV;
+}
+// ── Properties ──
+fn ev_mem(n as *JN, fr as *Fr) as i64 {
+    let is i64 as o = call(n.a.ev, n.a, fr);
+    if (o == 0) { return 0; }
+    return rt_get(o, n.ck, n.ic);
+}
+fn ev_len(n as *JN, fr as *Fr) as i64 {
+    let is i64 as o = call(n.a.ev, n.a, fr);
+    if (o == 0) { return 0; }
+    return rt_length(o, n.ck, n.ic);
+}
+fn ev_mem_opt(n as *JN, fr as *Fr) as i64 {
+    let is i64 as o = call(n.a.ev, n.a, fr);
+    if (o == 0 || o == UNDEF || o == NULLV) { return 0; }
+    return rt_get(o, n.ck, n.ic);
+}
+fn ev_idx(n as *JN, fr as *Fr) as i64 {
+    let is i64 as o = call(n.a.ev, n.a, fr);
+    if (o == 0) { return 0; }
+    let is i64 as kk = call(n.b.ev, n.b, fr);
+    return rt_geti(o, kk);
+}
+fn ev_idx_opt(n as *JN, fr as *Fr) as i64 {
+    let is i64 as o = call(n.a.ev, n.a, fr);
+    if (o == 0 || o == UNDEF || o == NULLV) { return 0; }
+    let is i64 as kk = call(n.b.ev, n.b, fr);
+    return rt_geti(o, kk);
+}
+fn in_parent(fr as *Fr) as i64 {
+    let is *JVar as v = in_lookup(fr.sc, fr.fu, "%parent");
+    if (cast(i64, v) == 0) { return rt_error("SyntaxError", "super outside a class"); }
+    return *in_var_ptr(v, fr);
+}
+fn in_is_static(fr as *Fr) as i64 {
+    let is *JFunc as g with mut = fr.fu;
+    while (g.arrow == 1 && cast(i64, g.parent) != 0) { g = g.parent; }
+    return g.is_static;
+}
+fn in_super_base(fr as *Fr) as i64 {
+    let is i64 as p = in_parent(fr);
+    if (in_is_static(fr) == 1) { return rt_super_static(p); }
+    return rt_super_base(p);
+}
+fn ev_super_mem(n as *JN, fr as *Fr) as i64 {
+    let is i64 as b = in_super_base(fr);
+    return rt_super_get(b, in_key(n), in_this(fr));
+}
+fn ev_super_idx(n as *JN, fr as *Fr) as i64 {
+    let is i64 as kk = call(n.b.ev, n.b, fr);
+    let is i64 as b = in_super_base(fr);
+    return rt_super_get(b, kk, in_this(fr));
+}
+fn in_mem_set(t as *JN, o as i64, v as i64) as void {
+    // Apart from the place that remembers how it was read, in what both reads and writes.
+    let is *i64 as w = cast(*i64, cast(i64, in_ic(t, 12)) + 32);
+    if (t.a.k == JE_THIS) { rt_set2(o, in_key(t), v, w); return; }
+    rt_set(o, in_key(t), v, w);
+}
+// ── Calls ──
+fn in_count(first as *JN) as i64 {
+    let is i64 as c with mut = 0;
+    let is *JN as x with mut = first;
+    while (cast(i64, x) != 0) {
+        if (x.k == JE_SPREAD) { return -1; }
+        c = c + 1;
+        x = x.next;
+    }
+    return c;
+}
+fn in_array(first as *JN, fr as *Fr) as i64 {
+    let is i64 as r = arr_new(4);
+    let is *JN as x with mut = first;
+    while (cast(i64, x) != 0) {
+        if (x.k == JE_SPREAD) { let is i64 as sv = call(x.a.ev, x.a, fr); rt_arr_spread(r, sv); }
+        else if (x.k == JE_HOLE) { arr_push(r, UNDEF); cast(*Arr, r).code = ARR_HOLES; }
+        else { let is i64 as v = call(x.ev, x, fr); arr_push(r, v); }
+        x = x.next;
+    }
+    return r;
+}
+fn ev_arr(n as *JN, fr as *Fr) as i64 { return in_array(n.list, fr); }
+// What is called and on what is known; the arguments, in order, and the call.
+fn in_call_with(n as *JN, fr as *Fr, f as i64, th as i64) as i64 {
+    let is i64 as c = n.rj;
+    let is *JN as x with mut = n.list;
+    if (c == 0) { rt_argc = 0; return rt_jcall(f, th, UNDEF, UNDEF, UNDEF, UNDEF); }
+    if (c < 0 || c > 4) {
+        if (c < 0 && x.k == JE_SPREAD && cast(i64, x.next) == 0) { let is i64 as whole = call(x.a.ev, x.a, fr); return rt_apply_sp(f, th, whole); }
+        let is i64 as av = in_array(x, fr);
+        return rt_apply(f, th, av);
+    }
+    let is i64 as a0 = call(x.ev, x, fr);
+    if (c == 1) { rt_argc = 1; return rt_jcall(f, th, a0, UNDEF, UNDEF, UNDEF); }
+    x = x.next;
+    let is i64 as a1 = call(x.ev, x, fr);
+    if (c == 2) { rt_argc = 2; return rt_jcall(f, th, a0, a1, UNDEF, UNDEF); }
+    x = x.next;
+    let is i64 as a2 = call(x.ev, x, fr);
+    if (c == 3) { rt_argc = 3; return rt_jcall(f, th, a0, a1, a2, UNDEF); }
+    x = x.next;
+    let is i64 as a3 = call(x.ev, x, fr);
+    rt_argc = 4;
+    return rt_jcall(f, th, a0, a1, a2, a3);
+}
+fn ev_call_f(n as *JN, fr as *Fr) as i64 {
+    let is i64 as f = call(n.a.ev, n.a, fr);
+    if (f == 0) { return 0; }
+    return in_call_with(n, fr, f, UNDEF);
+}
+fn ev_call_m(n as *JN, fr as *Fr) as i64 {
+    let is *JN as c = n.a;
+    let is i64 as th = call(c.a.ev, c.a, fr);
+    if (th == 0) { return 0; }
+    let is i64 as f = rt_get(th, c.ck, c.ic);
+    return in_call_with(n, fr, f, th);
+}
+fn ev_call_push(n as *JN, fr as *Fr) as i64 {
+    let is *JN as c = n.a;
+    let is i64 as th = call(c.a.ev, c.a, fr);
+    if (th == 0) { return 0; }
+    let is i64 as f = rt_get(th, c.ck, c.ic);
+    let is i64 as v = call(n.list.ev, n.list, fr);
+    if (f == rt_f_push) { let is i64 as r = rt_push1(th, v); if (r != 0) { return r; } }
+    rt_argc = 1;
+    return rt_jcall(f, th, v, UNDEF, UNDEF, UNDEF);
+}
+fn ev_call_x(n as *JN, fr as *Fr) as i64 {
+    let is *JN as c = n.a;
+    if (c.k == JE_ID && in_seq(c.s, "__newTarget") == 1) {
+        let is i64 as me with mut = 0;
+        if (fr.fu.arrow == 0 && cast(i64, fr.fu.parent) != 0) { me = fr.self_v; }
+        return rt_new_target(in_this(fr), me);
+    }
+    let is i64 as th with mut = UNDEF;
+    let is i64 as f with mut = 0;
+    if ((c.k == JE_MEM || c.k == JE_IDX) && c.a.k == JE_SUPER) {
+        th = in_this(fr);
+        if (c.k == JE_MEM) { f = ev_super_mem(c, fr); } else { f = ev_super_idx(c, fr); }
+    } else if (c.k == JE_MEM || c.k == JE_IDX) {
+        th = call(c.a.ev, c.a, fr);
+        if (th == 0) { return 0; }
+        if (c.opt == 1 && (th == UNDEF || th == NULLV)) { return 0; }
+        if (c.k == JE_MEM) { f = rt_get(th, in_key(c), in_ic(c, 4)); }
+        else { let is i64 as kk = call(c.b.ev, c.b, fr); f = rt_geti(th, kk); }
+    } else if (c.k == JE_ID && (c.cflag & 4) != 0 && rt_with_has(in_scope_of(fr), c.ck) == 1) {
+        th = in_scope_of(fr);
+        f = rt_geti(th, c.ck);
+    } else {
+        f = call(c.ev, c, fr);
+        if (f == 0) { return 0; }
+    }
+    if (n.opt == 1 && (f == UNDEF || f == NULLV)) { return 0; }
+    return in_call_with(n, fr, f, th);
+}
+fn ev_super_call(n as *JN, fr as *Fr) as i64 {
+    let is i64 as p = in_parent(fr);
+    let is i64 as t0 = in_this(fr);
+    let is i64 as was_f = rt_nt_f;
+    let is i64 as made with mut = 0;
+    if (in_count(n.list) < 0) {
+        let is i64 as sargs = in_array(n.list, fr);
+        rt_nt_f = p;
+        made = rt_apply(p, t0, sargs);
+    } else {
+        let is i64 as c = in_count(n.list);
+        if (c > 4) {
+            let is i64 as sargs2 = in_array(n.list, fr);
+            rt_nt_f = p;
+            made = rt_apply(p, t0, sargs2);
+        } else {
+            let is [4]i64 as a with mut;
+            a[0] = UNDEF; a[1] = UNDEF; a[2] = UNDEF; a[3] = UNDEF;
+            let is *JN as x with mut = n.list;
+            let is i64 as i with mut = 0;
+            while (i < c) { a[i] = call(x.ev, x, fr); x = x.next; i = i + 1; }
+            rt_nt_f = p;
+            rt_argc = c;
+            made = rt_call(p, t0, a[0], a[1], a[2], a[3]);
+        }
+    }
+    rt_nt_f = was_f;
+    let is *JFunc as owner with mut = fr.fu;
+    while (owner.arrow == 1) { owner = owner.parent; }
+    if (is_obj(made) == 1) {
+        rt_super_made(made, t0);
+        if (owner == fr.fu) { fr.this_v = made; }
+        if (cast(i64, owner.this_var) != 0) { *in_var_ptr(owner.this_var, fr) = made; }
+    }
+    let is i64 as t = in_this(fr);
+    let is *JVar as fv = in_lookup(fr.sc, fr.fu, "%fields");
+    if (cast(i64, fv) != 0) { rt_run_fields(*in_var_ptr(fv, fr), t); }
+    return t;
+}
+fn ev_new(n as *JN, fr as *Fr) as i64 {
+    let is i64 as f = call(n.a.ev, n.a, fr);
+    let is i64 as c = n.rj;
+    if (c < 0 || c > 4) { let is i64 as av = in_array(n.list, fr); return rt_new_apply(f, av); }
+    let is [4]i64 as a with mut;
+    a[0] = UNDEF; a[1] = UNDEF; a[2] = UNDEF; a[3] = UNDEF;
+    let is *JN as x with mut = n.list;
+    let is i64 as i with mut = 0;
+    while (i < c) { a[i] = call(x.ev, x, fr); x = x.next; i = i + 1; }
+    rt_argc = c;
+    return rt_new(f, a[0], a[1], a[2], a[3]);
+}
+// ── Functions ──
+fn in_params_len(n as *JN) as i64 {
+    let is i64 as plen with mut = 0;
+    let is *JN as p with mut = n.list;
+    while (cast(i64, p) != 0 && p.k != JE_SPREAD && p.k != JE_ASSIGN) { plen = plen + 1; p = p.next; }
+    return plen;
+}
+fn in_fn_id(n as *JN, fr as *Fr) as i64 {
+    lz_ready();
+    if (cast(i64, in_tab) == 0) { in_tab = cast(*i64, os_map(LZ_MAX * 8)); }
+    if (lz_next + 1 >= LZ_MAX) { rt_error("EvalError", "too many functions"); }
+    let is i64 as id = lz_next;
+    lz_next = lz_next + 1;
+    let is i64 as nv with mut = 0;
+    let is *u8 as shown with mut = n.s;
+    if (cast(i64, shown) == 0) { shown = n.op; }
+    if (cast(i64, shown) != 0) { nv = in_str(shown); }
+    if (n.srce > 0) { rt_lz_name(id, nv, in_params_len(n), in_top(n.fnc).src, n.srcs, n.srce); }
+    else { rt_lz_name(id, nv, in_params_len(n), cast(*u8, 0), 0, 0); }
+    in_tab[id] = cast(i64, n);
+    n.ri = id;
+    return id;
+}
+fn in_make_fn(n as *JN, fr as *Fr) as i64 {
+    let is i64 as id with mut = n.ri;
+    if (id == 0) { id = in_fn_id(n, fr); }
+    let is *i64 as pair = cast(*i64, alloc(16));
+    pair[0] = id;
+    pair[1] = cast(i64, fr.env);
+    let is i64 as f = fn_new(fn_ptr(in_entry), pair);
+    if (n.is_gen == 1) { return rt_noctor(f, 2); }
+    if (n.flag == 1 || n.is_async == 1 || n.nocons == 1) { return rt_noctor(f, 6); }
+    return f;
+}
+fn ev_fn(n as *JN, fr as *Fr) as i64 { return in_make_fn(n, fr); }
+fn in_store_name(st as *JN, x as i64, fr as *Fr) as void {
+    in_res(st, fr);
+    in_write(st, x, fr);
+}
+fn in_hoist(first as *JN, fr as *Fr) as void {
+    let is *JN as st with mut = first;
+    while (cast(i64, st) != 0) {
+        if (st.k == JS_FN) { in_store_name(st, in_make_fn(st.a, fr), fr); }
+        st = st.next;
+    }
+}
+fn in_has_fn(first as *JN) as i64 {
+    let is *JN as st with mut = first;
+    while (cast(i64, st) != 0) { if (st.k == JS_FN) { return 1; } st = st.next; }
+    return 0;
+}
+fn in_body_run(n as *JN, real as *i64, this_in as i64, p0 as i64, p1 as i64, p2 as i64, p3 as i64) as i64 {
+    let is i64 as here = 0;
+    if (cast(i64, &here) < stack_limit) { return too_deep(); }
+    let is *JFunc as f = n.fnc;
+    let is Fr as fm;
+    let is *Fr as fr = &fm;
+    let is [16]i64 as small with mut;
+    let is i64 as argc = rt_argc;
+    fm.self_v = rt_callee;
+    fm.argc = argc;
+    fm.p0 = p0; fm.p1 = p1; fm.p2 = p2; fm.p3 = p3;
+    fm.fu = f;
+    fm.lab = cast(*u8, 0);
+    fm.ret = UNDEF;
+    let is i64 as nl = f.nlocals;
+    if (nl <= 16) { fm.v = cast(*i64, &small); } else { fm.v = cast(*i64, alloc(nl * 8)); }
+    let is i64 as li with mut = 0;
+    while (li < nl) { fm.v[li] = UNDEF; li = li + 1; }
+    // Arguments past the fourth are read now: anything called from here on writes over them.
+    fm.x = cast(*i64, 0);
+    let is *JN as ps = n.list;
+    if (argc > 4) {
+        fm.x = cast(*i64, alloc(argc * 8));
+        let is i64 as xi with mut = 4;
+        while (xi < argc) { fm.x[xi] = rt_x[xi - 4]; xi = xi + 1; }
+    }
+    fm.this_v = this_in;
+    if (f.strict == 0 && f.arrow == 0 && f.uses_this == 1 && (this_in == UNDEF || this_in == NULLV)) { fm.this_v = G_global; }
+    fm.sc = n.scope;
+    fm.env = real;
+    if (n.scope.has_env == 1) { fm.env = rt_env(real, n.scope.nslots); }
+    if (n.cflag == 0) { n.cflag = 1 + 2 * in_scope_tdz(n.scope) + 4 * in_has_fn(n.a.list); }
+    if ((n.cflag & 2) != 0) { in_tdz_enter(n.scope, fr); }
+    if (n.nocons == 8) { rt_class_called(fm.this_v); }
+    if (cast(i64, f.this_var) != 0) { *in_var_ptr(f.this_var, fr) = fm.this_v; }
+    if (cast(i64, f.self_var) != 0) { *in_var_ptr(f.self_var, fr) = fm.self_v; }
+    if (cast(i64, f.args_var) != 0) {
+        let is i64 as ar = rt_arguments(argc, p0, p1, p2, p3);
+        *in_var_ptr(f.args_var, fr) = ar;
+    }
+    let is *JN as p with mut = ps;
+    let is i64 as pi with mut = 0;
+    while (cast(i64, p) != 0) {
+        if (p.k == JE_SPREAD) {
+            in_pat(p.a, in_rest(pi, fr), fr, 0);
+        } else {
+            let is i64 as src with mut = UNDEF;
+            if (pi == 0) { if (argc > 0) { src = p0; } }
+            else if (pi == 1) { if (argc > 1) { src = p1; } }
+            else if (pi == 2) { if (argc > 2) { src = p2; } }
+            else if (pi == 3) { if (argc > 3) { src = p3; } }
+            else if (cast(i64, fm.x) != 0 && pi < argc) { src = fm.x[pi]; }
+            in_pat(p, src, fr, 0);
+        }
+        pi = pi + 1;
+        p = p.next;
+    }
+    if (f.ctor_kind == 1) {
+        let is *JVar as fv = in_lookup(fr.sc, f, "%fields");
+        if (cast(i64, fv) != 0) { rt_run_fields(*in_var_ptr(fv, fr), fm.this_v); }
+    }
+    if ((n.cflag & 4) != 0) { in_hoist(n.a.list, fr); }
+    let is *JN as st with mut = n.a.list;
+    while (cast(i64, st) != 0) {
+        if (call(st.ev, st, fr) != 0) {
+            // Only a return gets out of a function's body.
+            return fm.ret;
+        }
+        st = st.next;
+    }
+    if (f.derived == 1) {
+        if (cast(i64, f.this_var) != 0) { return *in_var_ptr(f.this_var, fr); }
+        return fm.this_v;
+    }
+    return UNDEF;
+}
+fn in_rest(from as i64, fr as *Fr) as i64 {
+    let is i64 as argc = fr.argc;
+    if (argc <= from) { return arr_new(0); }
+    let is i64 as r = arr_new(argc - from);
+    let is i64 as i with mut = from;
+    while (i < argc) {
+        let is i64 as v with mut = UNDEF;
+        if (i == 0) { v = fr.p0; } else if (i == 1) { v = fr.p1; } else if (i == 2) { v = fr.p2; } else if (i == 3) { v = fr.p3; }
+        else if (cast(i64, fr.x) != 0) { v = fr.x[i]; }
+        arr_push(r, v);
+        i = i + 1;
+    }
+    return r;
+}
+fn in_body(env as *i64, this_in as i64, p0 as i64, p1 as i64, p2 as i64, p3 as i64) as i64 {
+    return in_body_run(cast(*JN, in_tab[env[0]]), cast(*i64, env[1]), this_in, p0, p1, p2, p3);
+}
+fn in_entry(env as *i64, this_in as i64, p0 as i64, p1 as i64, p2 as i64, p3 as i64) as i64 {
+    let is *JN as n = cast(*JN, in_tab[env[0]]);
+    if (n.is_gen == 1 || n.is_async == 1) {
+        return rt_coroutine(fn_ptr(in_body), env, this_in, p0, p1, p2, p3, n.is_async * (1 + n.is_gen));
+    }
+    return in_body_run(n, cast(*i64, env[1]), this_in, p0, p1, p2, p3);
+}
+// ── Objects and classes ──
+fn in_obj_plain(first as *JN) as i64 {
+    let is *JN as x with mut = first;
+    while (cast(i64, x) != 0) {
+        if (cast(i64, x.op) != 0 && x.op[0] != 0) { if (in_seq(x.op, "spread") == 1 || in_seq(x.op, "get") == 1 || in_seq(x.op, "set") == 1) { return 0; } }
+        if (cast(i64, x.b) != 0 || x.st == 1 || cast(i64, x.s) == 0 || in_seq(x.s, "__proto__") == 1) { return 0; }
+        let is i64 as c0 = cast(i64, x.s[0]);
+        if (c0 == 0 || (c0 >= 48 && c0 <= 57)) { return 0; }
+        let is *JN as y with mut = first;
+        while (y != x) { if (in_seq(y.s, x.s) == 1) { return 0; } y = y.next; }
+        if (x.a.k == JE_SPREAD) { return 0; }
+        x = x.next;
+    }
+    return 1;
+}
+fn ev_obj_plain(n as *JN, fr as *Fr) as i64 {
+    let is i64 as np = n.rj;
+    let is [6]i64 as vals with mut;
+    let is *JN as x with mut = n.list;
+    let is i64 as i with mut = 0;
+    while (i < np) { vals[i] = call(x.a.ev, x.a, fr); x = x.next; i = i + 1; }
+    let is *i64 as ic = n.ic;
+    if (ic[0] != 0) {
+        let is i64 as r = rt_obj_s(ic[0], np);
+        let is *i64 as sl = cast(*i64, cast(*Obj, r).slots);
+        i = 0;
+        while (i < np) { sl[i] = vals[i]; i = i + 1; }
+        return r;
+    }
+    let is i64 as r = rt_obj_n(np);
+    x = n.list;
+    i = 0;
+    while (i < np) { obj_add(cast(*Obj, r), in_key(x), vals[i]); x = x.next; i = i + 1; }
+    ic[0] = cast(i64, cast(*Obj, r).shape);
+    return r;
+}
+fn ev_obj(n as *JN, fr as *Fr) as i64 {
+    let is *JScope as old_sc = fr.sc;
+    let is *i64 as old_env = fr.env;
+    if (n.home == 1) {
+        fr.sc = n.scope;
+        if (n.scope.has_env == 1) { fr.env = rt_env(fr.env, n.scope.nslots); }
+    }
+    let is i64 as r = rt_obj_n(n.rj);
+    if (n.home == 1) { *in_var_ptr(in_lookup_here(n.scope, fr.fu, "%parent"), fr) = rt_home(r); }
+    let is *JN as x with mut = n.list;
+    while (cast(i64, x) != 0) {
+        if (in_seq(x.op, "spread") == 1) { let is i64 as sv = call(x.a.ev, x.a, fr); rt_obj_spread(r, sv); }
+        else if (in_seq(x.op, "get") == 1 || in_seq(x.op, "set") == 1) {
+            let is i64 as key with mut = 0;
+            if (cast(i64, x.b) != 0) { key = call(x.b.ev, x.b, fr); } else { key = in_key(x); }
+            let is i64 as mf = in_make_fn(x.a, fr);
+            if (in_seq(x.op, "get") == 1) { rt_def_accessor(r, key, mf, UNDEF, 1); }
+            else { rt_def_accessor(r, key, UNDEF, mf, 1); }
+        }
+        else if (cast(i64, x.b) != 0) {
+            let is i64 as key = call(x.b.ev, x.b, fr);
+            let is i64 as v = call(x.a.ev, x.a, fr);
+            rt_seti(r, key, v);
+        }
+        else if (in_seq(x.s, "__proto__") == 1) { let is i64 as v = call(x.a.ev, x.a, fr); rt_set_proto(r, v); }
+        else {
+            let is i64 as v = call(x.a.ev, x.a, fr);
+            rt_set(r, in_key(x), v, in_ic(x, 4));
+        }
+        x = x.next;
+    }
+    fr.sc = old_sc;
+    fr.env = old_env;
+    return r;
+}
+fn in_class(n as *JN, fr as *Fr) as i64 {
+    let is *JScope as old_sc = fr.sc;
+    let is *i64 as old_env = fr.env;
+    fr.sc = n.scope;
+    if (n.scope.has_env == 1) { fr.env = rt_env(fr.env, n.scope.nslots); }
+    let is *JVar as pv = in_lookup_here(n.scope, fr.fu, "%parent");
+    let is *JVar as fv = in_lookup_here(n.scope, fr.fu, "%fields");
+    let is i64 as parent with mut = UNDEF;
+    if (cast(i64, n.a) != 0) { parent = call(n.a.ev, n.a, fr); }
+    *in_var_ptr(pv, fr) = parent;
+    if (cast(i64, n.b) != 0) { *in_var_ptr(fv, fr) = in_make_fn(n.b, fr); }
+    let is *JN as ctor with mut = cast(*JN, 0);
+    let is *JN as m with mut = n.list;
+    while (cast(i64, m) != 0) {
+        if (cast(i64, m.s) != 0 && in_seq(m.s, "constructor") == 1 && m.st == 0) { ctor = m.a; }
+        m = m.next;
+    }
+    let is i64 as f with mut = 0;
+    if (cast(i64, ctor) != 0) {
+        ctor.nocons = 8;
+        ctor.srcs = n.srcs;
+        ctor.srce = n.srce;
+        if (cast(i64, n.a) != 0) { ctor.fnc.derived = 1; ctor.fnc.ctor_kind = 2; } else { ctor.fnc.ctor_kind = 1; }
+        f = in_make_fn(ctor, fr);
+    } else {
+        f = rt_default_ctor(*in_var_ptr(pv, fr), *in_var_ptr(fv, fr));
+        if (n.srce > 0) { rt_ctor_src(f, in_top(fr.fu).src, n.srcs, n.srce); }
+    }
+    if (cast(i64, n.s) != 0) {
+        *in_var_ptr(in_lookup_here(n.scope, fr.fu, n.s), fr) = f;
+        rt_def_hidden(f, in_str("name"), in_str(n.s));
+    } else if (cast(i64, n.op) != 0) {
+        rt_def_hidden(f, in_str("name"), in_str(n.op));
+    }
+    let is i64 as p = rt_class_proto(f, *in_var_ptr(pv, fr));
+    m = n.list;
+    while (cast(i64, m) != 0) {
+        if (!(cast(i64, m.s) != 0 && in_seq(m.s, "constructor") == 1 && m.st == 0)) {
+            let is i64 as holder with mut = p;
+            if (m.st == 1) { holder = f; }
+            let is i64 as key with mut = 0;
+            if (cast(i64, m.b) != 0) { key = call(m.b.ev, m.b, fr); } else { if (m.ck == 0) { m.ck = in_str(m.s); } key = m.ck; }
+            if (cast(i64, m.s) != 0) { m.a.op = m.s; }
+            m.a.fnc.is_static = m.st;
+            let is i64 as mf = in_make_fn(m.a, fr);
+            if (in_seq(m.op, "get") == 1) { rt_def_accessor(holder, key, mf, UNDEF, 0); }
+            else if (in_seq(m.op, "set") == 1) { rt_def_accessor(holder, key, UNDEF, mf, 0); }
+            else { rt_def_hidden(holder, key, mf); }
+        }
+        m = m.next;
+    }
+    if (cast(i64, n.c) != 0) {
+        let is i64 as sf = in_make_fn(n.c, fr);
+        rt_argc = 0;
+        rt_call(sf, f, UNDEF, UNDEF, UNDEF, UNDEF);
+    }
+    fr.sc = old_sc;
+    fr.env = old_env;
+    return f;
+}
+fn ev_class(n as *JN, fr as *Fr) as i64 { return in_class(n, fr); }
+fn ev_await(n as *JN, fr as *Fr) as i64 { return rt_yield(call(n.a.ev, n.a, fr)); }
+fn ev_yield(n as *JN, fr as *Fr) as i64 {
+    let is i64 as is_a = cast(i64, cast(i64, fr.fu.node) != 0 && fr.fu.node.is_async == 1);
+    if (n.flag == 1) {
+        let is i64 as v = call(n.a.ev, n.a, fr);
+        if (is_a == 1) { return rt_yield_all_a(v); }
+        return rt_yield_all(v);
+    }
+    let is i64 as v with mut = UNDEF;
+    if (cast(i64, n.a) != 0) { v = call(n.a.ev, n.a, fr); }
+    if (is_a == 1) { return rt_yield(rt_agen_wrap(v)); }
+    return rt_yield(v);
+}
+// ── Assignment ──
+fn ev_as_loc(n as *JN, fr as *Fr) as i64 { let is i64 as x = call(n.b.ev, n.b, fr); fr.v[n.a.rj] = x; return x; }
+fn ev_as_e0(n as *JN, fr as *Fr) as i64 { let is i64 as x = call(n.b.ev, n.b, fr); fr.env[n.a.rj] = x; return x; }
+fn ev_as_any(n as *JN, fr as *Fr) as i64 { let is i64 as x = call(n.b.ev, n.b, fr); in_write(n.a, x, fr); return x; }
+fn ev_as_const(n as *JN, fr as *Fr) as i64 { call(n.b.ev, n.b, fr); return in_const_error(); }
+fn ev_as_tdz(n as *JN, fr as *Fr) as i64 {
+    let is i64 as x = call(n.b.ev, n.b, fr);
+    if (*in_ptr(n.a, fr) == TDZV) { rt_tdz(n.a.ck); }
+    in_write(n.a, x, fr);
+    return x;
+}
+fn ev_as_op(n as *JN, fr as *Fr) as i64 {
+    let is i64 as cv = in_read(n.a, fr);
+    let is i64 as r = call(n.b.ev, n.b, fr);
+    let is i64 as x = call(cast(*u8, n.cv), cv, r);
+    if ((n.a.cflag & 2) != 0) { return in_const_error(); }
+    in_write(n.a, x, fr);
+    return x;
+}
+fn in_log_go(which as i64, r as i64) as i64 {
+    if (which == 1) { return cast(i64, rt_truthy(r) == 1); }
+    if (which == 2) { return cast(i64, rt_truthy(r) == 0); }
+    return cast(i64, r == UNDEF || r == NULLV);
+}
+fn ev_as_log(n as *JN, fr as *Fr) as i64 {
+    let is i64 as r = in_read(n.a, fr);
+    if (in_log_go(n.rj, r) == 0) { return r; }
+    if ((n.a.cflag & 2) != 0) { return in_const_error(); }
+    let is i64 as x = call(n.b.ev, n.b, fr);
+    in_write(n.a, x, fr);
+    return x;
+}
+fn ev_as_pat(n as *JN, fr as *Fr) as i64 {
+    let is i64 as x = call(n.b.ev, n.b, fr);
+    in_pat(n.a, x, fr, 1);
+    return x;
+}
+fn in_obj_of(t as *JN, fr as *Fr) as i64 {
+    if (t.a.k == JE_SUPER) { return in_this(fr); }
+    return call(t.a.ev, t.a, fr);
+}
+fn ev_as_mem(n as *JN, fr as *Fr) as i64 {
+    let is *JN as t = n.a;
+    let is i64 as o = in_obj_of(t, fr);
+    let is i64 as x = call(n.b.ev, n.b, fr);
+    rt_set(o, t.ck, x, t.ic);
+    return x;
+}
+fn ev_as_this(n as *JN, fr as *Fr) as i64 {
+    let is *JN as t = n.a;
+    let is i64 as o = call(t.a.ev, t.a, fr);
+    let is i64 as x = call(n.b.ev, n.b, fr);
+    rt_set2(o, t.ck, x, t.ic);
+    return x;
+}
+fn ev_as_idx(n as *JN, fr as *Fr) as i64 {
+    let is *JN as t = n.a;
+    let is i64 as o = in_obj_of(t, fr);
+    let is i64 as kk = call(t.b.ev, t.b, fr);
+    let is i64 as x = call(n.b.ev, n.b, fr);
+    rt_seti(o, kk, x);
+    return x;
+}
+fn ev_as_mem_op(n as *JN, fr as *Fr) as i64 {
+    let is *JN as t = n.a;
+    let is i64 as o = in_obj_of(t, fr);
+    let is i64 as kk with mut = 0;
+    if (t.k == JE_IDX) { kk = call(t.b.ev, t.b, fr); }
+    let is i64 as c with mut = 0;
+    if (t.k == JE_IDX) { c = rt_geti(o, kk); } else { c = rt_get(o, t.ck, t.ic); }
+    if (n.rj != 0) {
+        if (in_log_go(n.rj, c) == 0) { return c; }
+        let is i64 as x = call(n.b.ev, n.b, fr);
+        if (t.k == JE_IDX) { rt_seti(o, kk, x); } else { in_mem_set(t, o, x); }
+        return x;
+    }
+    let is i64 as r = call(n.b.ev, n.b, fr);
+    let is i64 as x = call(cast(*u8, n.cv), c, r);
+    if (t.k == JE_IDX) { rt_seti(o, kk, x); } else { in_mem_set(t, o, x); }
+    return x;
+}
+fn ev_upd_id(n as *JN, fr as *Fr) as i64 {
+    let is *JN as t = n.a;
+    let is i64 as cv = in_read(t, fr);
+    if ((t.cflag & 2) != 0) { return in_const_error(); }
+    let is i64 as old = rt_numeric(cv);
+    let is i64 as nv = rt_inc(old, n.cv);
+    in_write(t, nv, fr);
+    if (n.flag == 1) { return nv; }
+    return old;
+}
+fn ev_upd_loc(n as *JN, fr as *Fr) as i64 {
+    let is i64 as old = rt_numeric(fr.v[n.a.rj]);
+    let is i64 as nv = rt_inc(old, n.cv);
+    fr.v[n.a.rj] = nv;
+    if (n.flag == 1) { return nv; }
+    return old;
+}
+fn ev_upd_mem(n as *JN, fr as *Fr) as i64 {
+    let is *JN as t = n.a;
+    let is i64 as o = call(t.a.ev, t.a, fr);
+    let is i64 as kk with mut = 0;
+    if (t.k == JE_IDX) { kk = call(t.b.ev, t.b, fr); }
+    let is i64 as c with mut = 0;
+    if (t.k == JE_IDX) { c = rt_geti(o, kk); } else { c = rt_get(o, t.ck, t.ic); }
+    let is i64 as old = rt_numeric(c);
+    let is i64 as nv = rt_inc(old, n.cv);
+    if (t.k == JE_IDX) { rt_seti(o, kk, nv); } else { in_mem_set(t, o, nv); }
+    if (n.flag == 1) { return nv; }
+    return old;
+}
+// A pattern takes a value apart, in a declaration or an assignment alike.
+fn in_pat(n as *JN, val as i64, fr as *Fr, assign as i64) as void {
+    let is i64 as k = n.k;
+    if (k == JE_ID) {
+        in_res(n, fr);
+        if (assign == 1) {
+            if ((n.cflag & 2) != 0) { in_const_error(); return; }
+            if ((n.cflag & 1) != 0 && n.ri != -3 && *in_ptr(n, fr) == TDZV) { rt_tdz(n.ck); }
+            in_write(n, val, fr);
+            return;
+        }
+        if (n.ri == -3 && cast(i64, n.tv) != 0 && n.tv.lex == 1) { rt_lex_init(n.ck, val); return; }
+        in_write(n, val, fr);
+        return;
+    }
+    if (k == JE_MEM) { let is i64 as o = call(n.a.ev, n.a, fr); in_mem_set(n, o, val); return; }
+    if (k == JE_IDX) { let is i64 as o = call(n.a.ev, n.a, fr); let is i64 as kk = call(n.b.ev, n.b, fr); rt_seti(o, kk, val); return; }
+    if (k == JE_ASSIGN) {
+        let is i64 as t with mut = val;
+        if (t == UNDEF) { t = call(n.b.ev, n.b, fr); }
+        in_pat(n.a, t, fr, assign);
+        return;
+    }
+    if (k == JE_ARR) {
+        let is i64 as want with mut = 0;
+        let is i64 as has_rest with mut = 0;
+        let is *JN as w with mut = n.list;
+        while (cast(i64, w) != 0) { if (w.k == JE_SPREAD) { has_rest = 1; } else { want = want + 1; } w = w.next; }
+        let is i64 as a = rt_iter_take(val, want, has_rest);
+        let is i64 as i with mut = 0;
+        let is *JN as x with mut = n.list;
+        while (cast(i64, x) != 0) {
+            if (x.k == JE_SPREAD) { in_pat(x.a, rt_arr_from(a, i), fr, assign); }
+            else if (x.k != JE_HOLE) { in_pat(x, rt_geti(a, box_i(i)), fr, assign); }
+            i = i + 1;
+            x = x.next;
+        }
+        return;
+    }
+    if (k == JE_OBJ) {
+        rt_need_obj(val);
+        let is i64 as seen with mut = 0;
+        let is *JN as y with mut = n.list;
+        while (cast(i64, y) != 0) { if (in_seq(y.op, "spread") == 1) { seen = arr_new(4); } y = y.next; }
+        let is *JN as x with mut = n.list;
+        while (cast(i64, x) != 0) {
+            if (in_seq(x.op, "spread") == 1) {
+                in_pat(x.a, rt_obj_rest(val, seen), fr, assign);
+            } else {
+                let is i64 as key with mut = 0;
+                if (cast(i64, x.b) != 0) { key = call(x.b.ev, x.b, fr); } else { key = in_key(x); }
+                if (seen != 0) { arr_push(seen, rt_key_value(key)); }
+                if (cast(i64, x.b) == 0 && !(cast(i64, x.s[0]) >= 48 && cast(i64, x.s[0]) <= 57)) {
+                    in_pat(x.a, rt_get(val, key, in_ic(x, 4)), fr, assign);
+                } else {
+                    in_pat(x.a, rt_geti(val, key), fr, assign);
+                }
+            }
+            x = x.next;
+        }
+        return;
+    }
+    rt_error("SyntaxError", "a pattern this does not know");
+}
+// ── Statements: 0 goes on, 1 a break, 2 a continue, 3 a return ──
+fn st_expr(n as *JN, fr as *Fr) as i64 { call(n.a.ev, n.a, fr); return 0; }
+fn st_empty(n as *JN, fr as *Fr) as i64 { return 0; }
+fn st_var(n as *JN, fr as *Fr) as i64 {
+    let is *JN as d with mut = n.list;
+    while (cast(i64, d) != 0) {
+        if (cast(i64, d.a) != 0) {
+            let is i64 as x = call(d.a.ev, d.a, fr);
+            in_pat(d.b, x, fr, 0);
+        } else if (n.flag == 1 && d.b.k == JE_ID) {
+            in_pat(d.b, UNDEF, fr, 0);
+        }
+        d = d.next;
+    }
+    return 0;
+}
+fn st_var1_loc(n as *JN, fr as *Fr) as i64 {
+    let is *JN as d = n.list;
+    fr.v[d.b.rj] = call(d.a.ev, d.a, fr);
+    return 0;
+}
+fn st_class(n as *JN, fr as *Fr) as i64 {
+    let is i64 as x = in_class(n.a, fr);
+    in_res(n, fr);
+    if (n.ri == -3 && cast(i64, n.tv) != 0 && n.tv.lex == 1) { rt_lex_init(n.ck, x); return 0; }
+    in_write(n, x, fr);
+    return 0;
+}
+fn st_ret(n as *JN, fr as *Fr) as i64 { fr.ret = call(n.a.ev, n.a, fr); return 3; }
+fn st_ret0(n as *JN, fr as *Fr) as i64 {
+    if (fr.fu.derived == 1) { fr.ret = in_this(fr); } else { fr.ret = UNDEF; }
+    return 3;
+}
+fn st_if(n as *JN, fr as *Fr) as i64 {
+    if (rt_truthy(call(n.a.ev, n.a, fr)) == 1) { return call(n.b.ev, n.b, fr); }
+    if (cast(i64, n.c) != 0) { return call(n.c.ev, n.c, fr); }
+    return 0;
+}
+fn st_block(n as *JN, fr as *Fr) as i64 {
+    let is *JN as x with mut = n.list;
+    while (cast(i64, x) != 0) {
+        let is i64 as s = call(x.ev, x, fr);
+        if (s != 0) { return s; }
+        x = x.next;
+    }
+    return 0;
+}
+fn st_block_sc(n as *JN, fr as *Fr) as i64 {
+    let is *JScope as old_sc = fr.sc;
+    let is *i64 as old_env = fr.env;
+    fr.sc = n.scope;
+    if (n.scope.has_env == 1) { fr.env = rt_env(fr.env, n.scope.nslots); }
+    if ((n.rj & 1) != 0) { in_tdz_enter(n.scope, fr); }
+    if ((n.rj & 2) != 0) { in_hoist(n.list, fr); }
+    let is i64 as s = st_block(n, fr);
+    fr.sc = old_sc;
+    fr.env = old_env;
+    return s;
+}
+// Whether a jump is meant for this loop or this labeled statement.
+fn in_mine(fr as *Fr, label as *u8, plain as i64) as i64 {
+    if (cast(i64, fr.lab) == 0) { return plain; }
+    if (cast(i64, label) != 0 && in_seq(fr.lab, label) == 1) { fr.lab = cast(*u8, 0); return 1; }
+    return 0;
+}
+fn st_label(n as *JN, fr as *Fr) as i64 {
+    let is i64 as s = call(n.a.ev, n.a, fr);
+    if (s == 1 && in_mine(fr, n.s, 0) == 1) { return 0; }
+    return s;
+}
+fn st_while(n as *JN, fr as *Fr) as i64 {
+    let is *u8 as lb = cast(*u8, n.cv);
+    while (rt_truthy(call(n.a.ev, n.a, fr)) == 1) {
+        let is i64 as s = call(n.b.ev, n.b, fr);
+        if (s != 0) {
+            if (s == 3) { return 3; }
+            if (in_mine(fr, lb, 1) == 0) { return s; }
+            if (s == 1) { break; }
+        }
+    }
+    return 0;
+}
+fn st_do(n as *JN, fr as *Fr) as i64 {
+    let is *u8 as lb = cast(*u8, n.cv);
+    while (1 == 1) {
+        let is i64 as s = call(n.b.ev, n.b, fr);
+        if (s != 0) {
+            if (s == 3) { return 3; }
+            if (in_mine(fr, lb, 1) == 0) { return s; }
+            if (s == 1) { break; }
+        }
+        if (rt_truthy(call(n.a.ev, n.a, fr)) == 0) { break; }
+    }
+    return 0;
+}
+fn st_for(n as *JN, fr as *Fr) as i64 {
+    let is *JScope as old_sc = fr.sc;
+    let is *i64 as old_env = fr.env;
+    let is *JScope as sc = n.scope;
+    let is *u8 as lb = cast(*u8, n.cv);
+    let is i64 as out with mut = 0;
+    fr.sc = sc;
+    if (sc.has_env == 1) { fr.env = rt_env(fr.env, sc.nslots); }
+    if (n.rj == 1) { in_tdz_enter(sc, fr); }
+    if (cast(i64, n.a) != 0) { call(n.a.ev, n.a, fr); }
+    while (1 == 1) {
+        if (cast(i64, n.b) != 0) { if (rt_truthy(call(n.b.ev, n.b, fr)) == 0) { break; } }
+        let is i64 as s = call(n.d.ev, n.d, fr);
+        if (s != 0) {
+            if (s == 3) { out = 3; break; }
+            if (in_mine(fr, lb, 1) == 0) { out = s; break; }
+            if (s == 1) { break; }
+        }
+        if (sc.has_env == 1) { fr.env = rt_env_copy(fr.env, sc.nslots); }
+        if (cast(i64, n.c) != 0) { call(n.c.ev, n.c, fr); }
+    }
+    fr.sc = old_sc;
+    fr.env = old_env;
+    return out;
+}
+fn st_of(n as *JN, fr as *Fr) as i64 {
+    let is *JScope as old_sc = fr.sc;
+    let is *i64 as old_env = fr.env;
+    let is *u8 as lb = cast(*u8, n.cv);
+    let is i64 as subject = call(n.b.ev, n.b, fr);
+    let is *JScope as sc = n.scope;
+    fr.sc = sc;
+    let is i64 as is_of = cast(i64, n.k == JS_OF);
+    let is i64 as it with mut = 0;
+    if (is_of == 1 && n.flag == 1) { it = rt_aiter(subject); }
+    else if (is_of == 1) { it = rt_iter_for(subject); }
+    else { it = rt_iter(rt_forin_keys(subject)); }
+    let is i64 as out with mut = 0;
+    while (1 == 1) {
+        let is i64 as v with mut = 0;
+        if (is_of == 1 && n.flag == 1) { v = rt_anext(it); } else { v = rt_iter_next(it); }
+        if (v == 0) { break; }
+        if (sc.has_env == 1) { fr.env = rt_env(old_env, sc.nslots); }
+        if (n.rj == 1) { in_tdz_enter(sc, fr); }
+        if (n.a.k == JS_VAR) { in_pat(n.a.list.b, v, fr, 0); } else { in_pat(n.a, v, fr, 1); }
+        let is i64 as s with mut = call(n.c.ev, n.c, fr);
+        if (s != 0) {
+            if (s == 2 && in_mine(fr, lb, 1) == 1) { continue; }
+            if (s == 1 && in_mine(fr, lb, 1) == 1) { s = 0; }
+            if (is_of == 1) { if (n.flag == 1) { rt_aclose(it); } else { rt_iter_close(it); } }
+            out = s;
+            break;
+        }
+    }
+    fr.sc = old_sc;
+    fr.env = old_env;
+    return out;
+}
+fn st_break(n as *JN, fr as *Fr) as i64 { fr.lab = n.s; return 1; }
+fn st_cont(n as *JN, fr as *Fr) as i64 { fr.lab = n.s; return 2; }
+fn st_throw(n as *JN, fr as *Fr) as i64 { ex.throw(call(n.a.ev, n.a, fr)); return 0; }
+fn in_catch_part(n as *JN, fr as *Fr) as i64 {
+    if (cast(i64, n.c) == 0) { return call(n.a.ev, n.a, fr); }
+    let is *JScope as old_sc = fr.sc;
+    let is *i64 as old_env = fr.env;
+    let is i64 as iti = iter_top;
+    let is ex.Frame as fi;
+    let is i64 as ci = ex.begin(&fi);
+    if (ci == 0) {
+        ex.enter(&fi);
+        let is i64 as s = call(n.a.ev, n.a, fr);
+        ex.leave(&fi);
+        return s;
+    }
+    rt_gw = rt_gw + 1;
+    rt_iters_close(iti);
+    fr.sc = n.scope;
+    fr.env = old_env;
+    if (n.scope.has_env == 1) { fr.env = rt_env(fr.env, n.scope.nslots); }
+    if (cast(i64, n.b) != 0) { in_pat(n.b, ci, fr, 0); }
+    let is i64 as s = call(n.c.ev, n.c, fr);
+    fr.sc = old_sc;
+    fr.env = old_env;
+    return s;
+}
+fn st_try(n as *JN, fr as *Fr) as i64 {
+    if (cast(i64, n.d) == 0) { return in_catch_part(n, fr); }
+    let is *JScope as old_sc = fr.sc;
+    let is *i64 as old_env = fr.env;
+    let is i64 as ito = iter_top;
+    let is ex.Frame as fo;
+    let is i64 as co = ex.begin(&fo);
+    if (co == 0) {
+        ex.enter(&fo);
+        let is i64 as s = in_catch_part(n, fr);
+        ex.leave(&fo);
+        let is i64 as ret = fr.ret;
+        let is *u8 as lab = fr.lab;
+        fr.lab = cast(*u8, 0);
+        let is i64 as sf = call(n.d.ev, n.d, fr);
+        if (sf != 0) { return sf; }
+        fr.ret = ret;
+        fr.lab = lab;
+        return s;
+    }
+    rt_gw = rt_gw + 1;
+    rt_iters_close(ito);
+    fr.sc = old_sc;
+    fr.env = old_env;
+    fr.lab = cast(*u8, 0);
+    let is i64 as sf = call(n.d.ev, n.d, fr);
+    if (sf != 0) { return sf; }
+    ex.throw(co);
+    return 0;
+}
+fn st_switch(n as *JN, fr as *Fr) as i64 {
+    let is *JScope as old_sc = fr.sc;
+    let is *i64 as old_env = fr.env;
+    let is *u8 as lb = cast(*u8, n.cv);
+    let is i64 as dv = call(n.a.ev, n.a, fr);
+    fr.sc = n.scope;
+    if (n.scope.has_env == 1) { fr.env = rt_env(fr.env, n.scope.nslots); }
+    if (n.rj == 1) { in_tdz_enter(n.scope, fr); }
+    let is i64 as hit with mut = 0;
+    let is i64 as dflt with mut = 0;
+    let is i64 as i with mut = 1;
+    let is *JN as c with mut = n.list;
+    while (cast(i64, c) != 0) {
+        if (cast(i64, c.a) == 0) { dflt = i; }
+        else if (hit == 0) {
+            let is i64 as tv = call(c.a.ev, c.a, fr);
+            if (rt_seq(dv, tv) == 1) { hit = i; }
+        }
+        i = i + 1;
+        c = c.next;
+    }
+    if (hit == 0) { hit = dflt; }
+    let is i64 as out with mut = 0;
+    i = 1;
+    c = n.list;
+    while (cast(i64, c) != 0 && out == 0) {
+        if (hit != 0 && hit <= i) {
+            in_hoist(c.list, fr);
+            let is *JN as b with mut = c.list;
+            while (cast(i64, b) != 0) {
+                let is i64 as s = call(b.ev, b, fr);
+                if (s != 0) { out = s; break; }
+                b = b.next;
+            }
+        }
+        i = i + 1;
+        c = c.next;
+    }
+    if (out == 1 && in_mine(fr, lb, 1) == 1) { out = 0; }
+    fr.sc = old_sc;
+    fr.env = old_env;
+    return out;
+}
+// ── What a node is, worked out the first time it is reached ──
+fn in_binfn(op as *u8) as i64 {
+    if (in_seq(op, "+") == 1) { return cast(i64, fn_ptr(rt_add)); }
+    if (in_seq(op, "-") == 1) { return cast(i64, fn_ptr(rt_sub)); }
+    if (in_seq(op, "*") == 1) { return cast(i64, fn_ptr(rt_mul)); }
+    if (in_seq(op, "/") == 1) { return cast(i64, fn_ptr(rt_div)); }
+    if (in_seq(op, "%") == 1) { return cast(i64, fn_ptr(rt_mod)); }
+    if (in_seq(op, "&") == 1) { return cast(i64, fn_ptr(rt_band)); }
+    if (in_seq(op, "|") == 1) { return cast(i64, fn_ptr(rt_bor)); }
+    if (in_seq(op, "^") == 1) { return cast(i64, fn_ptr(rt_bxor)); }
+    if (in_seq(op, "<<") == 1) { return cast(i64, fn_ptr(rt_shl)); }
+    if (in_seq(op, ">>") == 1) { return cast(i64, fn_ptr(rt_shr)); }
+    if (in_seq(op, ">>>") == 1) { return cast(i64, fn_ptr(rt_ushr)); }
+    if (in_seq(op, "**") == 1) { return cast(i64, fn_ptr(rt_pow)); }
+    return cast(i64, fn_ptr(rt_add));
+}
+fn in_num(x as f64) as i64 {
+    if (x >= -2147483648.0 && x <= 2147483647.0 && cast(f64, cast(i64, x)) == x && !(x == 0.0 && *cast(*i64, &x) != 0)) { return box_i(cast(i64, x)); }
+    return *cast(*i64, &x) + 562949953421312;
+}
+fn in_spec_id(n as *JN, fr as *Fr) as void {
+    if (in_seq(n.s, "undefined") == 1) { n.cv = UNDEF; n.ev = fn_ptr(ev_const); return; }
+    in_res(n, fr);
+    if ((n.cflag & 5) != 0) { n.ev = fn_ptr(ev_id_any); return; }
+    if (n.ri == -3) {
+        let is *JVar as lp = n.tv;
+        if (cast(i64, lp) != 0 && lp.lex == 1 && lp.func == fr.fu && n.pos < lp.dend) { n.ev = fn_ptr(ev_id_any); return; }
+        n.ev = fn_ptr(ev_id_glob);
+        return;
+    }
+    if (n.ri == -1) { n.ev = fn_ptr(ev_id_loc); return; }
+    if (n.ri == -2) { n.ev = fn_ptr(ev_id_addr); return; }
+    if (n.ri == 0) { n.ev = fn_ptr(ev_id_e0); return; }
+    if (n.ri == 1) { n.ev = fn_ptr(ev_id_e1); return; }
+    if (n.ri == 2) { n.ev = fn_ptr(ev_id_e2); return; }
+    n.ev = fn_ptr(ev_id_any);
+}
+fn in_spec_bin(n as *JN) as void {
+    let is *u8 as o = n.op;
+    if (in_seq(o, "+") == 1) { n.ev = fn_ptr(ev_add); return; }
+    if (in_seq(o, "-") == 1) { n.ev = fn_ptr(ev_sub); return; }
+    if (in_seq(o, "*") == 1) { n.ev = fn_ptr(ev_mul); return; }
+    if (in_seq(o, "<") == 1) { n.ev = fn_ptr(ev_lt); return; }
+    if (in_seq(o, "<=") == 1) { n.ev = fn_ptr(ev_le); return; }
+    if (in_seq(o, ">") == 1) { n.ev = fn_ptr(ev_gt); return; }
+    if (in_seq(o, ">=") == 1) { n.ev = fn_ptr(ev_ge); return; }
+    if (in_seq(o, "===") == 1) { n.ev = fn_ptr(ev_seq3); return; }
+    if (in_seq(o, "!==") == 1) { n.ev = fn_ptr(ev_sne3); return; }
+    if (in_seq(o, "==") == 1) { n.ev = fn_ptr(ev_eq); return; }
+    if (in_seq(o, "!=") == 1) { n.ev = fn_ptr(ev_ne); return; }
+    if (in_seq(o, "in") == 1) { n.ev = fn_ptr(ev_in); return; }
+    if (in_seq(o, "instanceof") == 1) { n.ev = fn_ptr(ev_instanceof); return; }
+    n.cv = in_binfn(o);
+    n.ev = fn_ptr(ev_bin);
+}
+fn in_spec_assign(n as *JN, fr as *Fr) as void {
+    let is *JN as t = n.a;
+    let is *u8 as o = n.op;
+    let is i64 as plain = cast(i64, o[0] == 61 && o[1] == 0);
+    if (t.k == JE_ARR || t.k == JE_OBJ) { n.ev = fn_ptr(ev_as_pat); return; }
+    // How a shorter assignment goes on from here: its operator without the =.
+    let is i64 as ol = in_clen(o);
+    let is i64 as lg with mut = 0;
+    if (ol == 3 && o[0] == 38 && o[1] == 38) { lg = 1; }
+    if (ol == 3 && o[0] == 124 && o[1] == 124) { lg = 2; }
+    if (ol == 3 && o[0] == 63 && o[1] == 63) { lg = 3; }
+    n.rj = lg;
+    if (plain == 0 && lg == 0) {
+        let is [8]u8 as b with mut;
+        let is i64 as i with mut = 0;
+        while (i < ol - 1 && i < 7) { b[i] = o[i]; i = i + 1; }
+        b[i] = 0;
+        n.cv = in_binfn(cast(*u8, &b));
+    }
+    if (t.k == JE_ID) {
+        in_res(t, fr);
+        if (plain == 1) {
+            if ((t.cflag & 2) != 0) { n.ev = fn_ptr(ev_as_const); return; }
+            if ((t.cflag & 4) != 0) { n.ev = fn_ptr(ev_as_any); return; }
+            if (t.ri != -3 && cast(i64, t.tv) != 0 && t.tv.need_tdz == 1 && (t.cflag & 1) != 0) { n.ev = fn_ptr(ev_as_tdz); return; }
+            if (t.ri == -1) { n.ev = fn_ptr(ev_as_loc); return; }
+            if (t.ri == 0) { n.ev = fn_ptr(ev_as_e0); return; }
+            n.ev = fn_ptr(ev_as_any);
+            return;
+        }
+        if (lg != 0) { n.ev = fn_ptr(ev_as_log); return; }
+        n.ev = fn_ptr(ev_as_op);
+        return;
+    }
+    if (t.k == JE_MEM) { in_key(t); in_ic(t, 12); }
+    if (plain == 1) {
+        if (t.k == JE_IDX) { n.ev = fn_ptr(ev_as_idx); return; }
+        if (t.a.k == JE_THIS) { n.ev = fn_ptr(ev_as_this); return; }
+        n.ev = fn_ptr(ev_as_mem);
+        return;
+    }
+    n.ev = fn_ptr(ev_as_mem_op);
+}
+fn in_spec_call(n as *JN, fr as *Fr) as void {
+    let is *JN as c = n.a;
+    n.rj = in_count(n.list);
+    if (c.k == JE_SUPER) { n.ev = fn_ptr(ev_super_call); return; }
+    if (n.opt == 0 && c.k == JE_MEM && c.opt == 0 && c.a.k != JE_SUPER) {
+        in_key(c);
+        in_ic(c, 4);
+        if (n.rj == 1 && in_seq(c.s, "push") == 1) { n.ev = fn_ptr(ev_call_push); return; }
+        n.ev = fn_ptr(ev_call_m);
+        return;
+    }
+    if (c.k == JE_ID) {
+        in_res(c, fr);
+        if ((c.cflag & 4) != 0) { n.ev = fn_ptr(ev_call_x); return; }
+    }
+    if (n.opt == 0 && c.k != JE_MEM && c.k != JE_IDX && !(c.k == JE_ID && in_seq(c.s, "__newTarget") == 1)) { n.ev = fn_ptr(ev_call_f); return; }
+    n.ev = fn_ptr(ev_call_x);
+}
+fn in_spec(n as *JN, fr as *Fr) as void {
+    let is i64 as k = n.k;
+    if (k == JE_ID) { in_spec_id(n, fr); return; }
+    if (k == JE_MEM) {
+        if (n.a.k == JE_SUPER) { n.ev = fn_ptr(ev_super_mem); return; }
+        in_key(n);
+        in_ic(n, 4);
+        if (n.opt == 1) { n.ev = fn_ptr(ev_mem_opt); return; }
+        if (in_seq(n.s, "length") == 1) { n.ev = fn_ptr(ev_len); return; }
+        n.ev = fn_ptr(ev_mem);
+        return;
+    }
+    if (k == JE_IDX) {
+        if (n.a.k == JE_SUPER) { n.ev = fn_ptr(ev_super_idx); return; }
+        if (n.opt == 1) { n.ev = fn_ptr(ev_idx_opt); return; }
+        n.ev = fn_ptr(ev_idx);
+        return;
+    }
+    if (k == JE_CALL) { in_spec_call_or_new(n, fr); return; }
+    if (k == JE_NEW) { in_spec_call_or_new(n, fr); return; }
+    in_spec_rest(n, fr);
+}
+fn in_spec_call_or_new(n as *JN, fr as *Fr) as void {
+    if (n.k == JE_CALL) { in_spec_call(n, fr); return; }
+    n.rj = in_count(n.list);
+    n.ev = fn_ptr(ev_new);
+}
+fn in_spec_rest(n as *JN, fr as *Fr) as void { in_spec2(n, fr); }
+fn in_first(n as *JN, fr as *Fr) as i64 {
+    in_spec(n, fr);
+    return call(n.ev, n, fr);
+}
+fn st_label_loop(n as *JN, fr as *Fr) as i64 { return call(n.a.ev, n.a, fr); }
+fn st_block_h(n as *JN, fr as *Fr) as i64 { in_hoist(n.list, fr); return st_block(n, fr); }
+fn st_loop_sc(n as *JN, fr as *Fr) as i64 {
+    let is *JScope as old_sc = fr.sc;
+    let is *i64 as old_env = fr.env;
+    fr.sc = n.scope;
+    if (n.scope.has_env == 1) { fr.env = rt_env(fr.env, n.scope.nslots); }
+    if (n.rj == 1) { in_tdz_enter(n.scope, fr); }
+    let is i64 as s = call(cast(*u8, n.ck), n, fr);
+    fr.sc = old_sc;
+    fr.env = old_env;
+    return s;
+}
+fn in_named(x as *JN, name as *u8) as void {
+    if (cast(i64, x) != 0 && (x.k == 51 || x.k == 53)) { x.op = name; }
+}
+fn in_spec2(n as *JN, fr as *Fr) as void {
+    let is i64 as k = n.k;
+    if (k == 30) { n.cv = in_num(n.num); n.ev = fn_ptr(ev_const); return; }
+    if (k == 31) {
+        if (n.flag > 0) { n.cv = in_str_n(n.s, n.flag); } else { n.cv = in_str(n.s); }
+        n.ev = fn_ptr(ev_const);
+        return;
+    }
+    if (k == 34) { n.cv = NULLV; n.ev = fn_ptr(ev_const); return; }
+    if (k == 35) { n.cv = TRUEV; n.ev = fn_ptr(ev_const); return; }
+    if (k == 36) { n.cv = FALSEV; n.ev = fn_ptr(ev_const); return; }
+    if (k == 59) { n.cv = UNDEF; n.ev = fn_ptr(ev_const); return; }
+    if (k == 33) {
+        let is *JFunc as g with mut = fr.fu;
+        while (g.arrow == 1) { g = g.parent; }
+        if (g == fr.fu) { n.ev = fn_ptr(ev_this); return; }
+        if (cast(i64, g.this_var) != 0) { n.ev = fn_ptr(ev_this_up); return; }
+        n.cv = G_global;
+        n.ev = fn_ptr(ev_const);
+        return;
+    }
+    if (k == 37) { n.ev = fn_ptr(ev_tpl); return; }
+    if (k == 38) { in_spec_bin(n); return; }
+    if (k == 39) {
+        if (n.op[0] == 38) { n.ev = fn_ptr(ev_and); return; }
+        if (n.op[0] == 124) { n.ev = fn_ptr(ev_or); return; }
+        n.ev = fn_ptr(ev_coal);
+        return;
+    }
+    if (k == 40) { n.ev = fn_ptr(ev_cond); return; }
+    if (k == 41) {
+        let is *u8 as o = n.op;
+        if (in_seq(o, "!") == 1) { n.ev = fn_ptr(ev_not); return; }
+        if (in_seq(o, "delete") == 1) { n.ev = fn_ptr(ev_delete); return; }
+        if (in_seq(o, "typeof") == 1) {
+            if (n.a.k == 32) { n.ev = fn_ptr(ev_typeof_id); return; }
+            n.ev = fn_ptr(ev_typeof);
+            return;
+        }
+        if (in_seq(o, "-") == 1) { n.ev = fn_ptr(ev_neg); return; }
+        if (in_seq(o, "+") == 1) { n.ev = fn_ptr(ev_pos); return; }
+        if (in_seq(o, "~") == 1) { n.ev = fn_ptr(ev_bnot); return; }
+        n.ev = fn_ptr(ev_void);
+        return;
+    }
+    if (k == 42) {
+        if (n.op[0] == 45) { n.cv = box_i(-1); } else { n.cv = box_i(1); }
+        let is *JN as t = n.a;
+        if (t.k == 32) {
+            in_res(t, fr);
+            if (t.ri == -1 && t.cflag == 0) { n.ev = fn_ptr(ev_upd_loc); return; }
+            n.ev = fn_ptr(ev_upd_id);
+            return;
+        }
+        if (t.k == 44) { in_key(t); in_ic(t, 12); }
+        n.ev = fn_ptr(ev_upd_mem);
+        return;
+    }
+    if (k == 43) {
+        if (n.a.k == 32) { in_named(n.b, n.a.s); }
+        in_spec_assign(n, fr);
+        return;
+    }
+    if (k == 48) { n.ev = fn_ptr(ev_arr); return; }
+    if (k == 49) {
+        let is i64 as np with mut = 0;
+        let is *JN as x with mut = n.list;
+        while (cast(i64, x) != 0) {
+            if (cast(i64, x.b) == 0 && x.st != 1 && cast(i64, x.s) != 0) {
+                let is i64 as acc = cast(i64, cast(i64, x.op) != 0 && (in_seq(x.op, "get") == 1 || in_seq(x.op, "set") == 1 || in_seq(x.op, "spread") == 1));
+                if (acc == 0) { in_named(x.a, x.s); }
+            }
+            if (cast(i64, x.op) == 0) { x.op = ""; }
+            np = np + 1;
+            x = x.next;
+        }
+        n.rj = np;
+        if (n.home == 0 && np >= 1 && np <= 6 && in_obj_plain(n.list) == 1) {
+            in_ic(n, 4);
+            n.ev = fn_ptr(ev_obj_plain);
+            return;
+        }
+        n.ev = fn_ptr(ev_obj);
+        return;
+    }
+    if (k == 51) { n.ev = fn_ptr(ev_fn); return; }
+    if (k == 52) { n.ev = fn_ptr(ev_seq); return; }
+    if (k == 53) { n.ev = fn_ptr(ev_class); return; }
+    if (k == 56) { n.ev = fn_ptr(ev_regex); return; }
+    if (k == 58) { n.ev = fn_ptr(ev_chain); return; }
+    if (k == 60) { n.ev = fn_ptr(ev_yield); return; }
+    if (k == 61) { n.ev = fn_ptr(ev_await); return; }
+    if (k == 62) { n.ev = fn_ptr(ev_big); return; }
+    // Statements.
+    if (k == 16) { n.ev = fn_ptr(st_expr); return; }
+    if (k == 1) {
+        let is *JN as d with mut = n.list;
+        while (cast(i64, d) != 0) {
+            if (d.b.k == 32) { in_named(d.a, d.b.s); }
+            d = d.next;
+        }
+        d = n.list;
+        if (cast(i64, d) != 0 && cast(i64, d.next) == 0 && cast(i64, d.a) != 0 && d.b.k == 32) {
+            in_res(d.b, fr);
+            if (d.b.ri == -1 && (d.b.cflag & 4) == 0) { n.ev = fn_ptr(st_var1_loc); return; }
+        }
+        n.ev = fn_ptr(st_var);
+        return;
+    }
+    if (k == 3 || k == 15) { n.ev = fn_ptr(st_empty); return; }
+    if (k == 4) { n.ev = fn_ptr(st_class); return; }
+    if (k == 5) {
+        if (cast(i64, n.a) != 0) { n.ev = fn_ptr(st_ret); } else { n.ev = fn_ptr(st_ret0); }
+        return;
+    }
+    if (k == 6) { n.ev = fn_ptr(st_if); return; }
+    if (k == 7) {
+        if (cast(i64, n.scope) != 0) {
+            n.rj = in_scope_tdz(n.scope) + 2 * in_has_fn(n.list);
+            n.ev = fn_ptr(st_block_sc);
+            return;
+        }
+        if (in_has_fn(n.list) == 1) { n.ev = fn_ptr(st_block_h); return; }
+        n.ev = fn_ptr(st_block);
+        return;
+    }
+    if (k == 8 || k == 9) {
+        n.rj = in_scope_tdz(n.scope);
+        if (k == 8) { n.ck = cast(i64, fn_ptr(st_while)); } else { n.ck = cast(i64, fn_ptr(st_do)); }
+        n.ev = fn_ptr(st_loop_sc);
+        return;
+    }
+    if (k == 10) { n.rj = in_scope_tdz(n.scope); n.ev = fn_ptr(st_for); return; }
+    if (k == 11 || k == 21) { n.rj = in_scope_tdz(n.scope); n.ev = fn_ptr(st_of); return; }
+    if (k == 12) { n.ev = fn_ptr(st_break); return; }
+    if (k == 13) { n.ev = fn_ptr(st_cont); return; }
+    if (k == 14) { n.ev = fn_ptr(st_throw); return; }
+    if (k == 17) { n.rj = in_scope_tdz(n.scope); n.ev = fn_ptr(st_switch); return; }
+    if (k == 19) { n.ev = fn_ptr(st_try); return; }
+    if (k == 20) {
+        let is i64 as b = n.a.k;
+        if (b == 8 || b == 10 || b == 9 || b == 11 || b == 21) {
+            n.a.cv = cast(i64, n.s);
+            n.ev = fn_ptr(st_label_loop);
+            return;
+        }
+        n.ev = fn_ptr(st_label);
+        return;
+    }
+    rt_error("SyntaxError", "the interpreter met something it does not know");
+}
+// A whole script, from its tree. Each of a page's scripts stands alone: one that throws does not stop
+// the next, and each begins with its marker.
+fn in_is_mark(st as *JN) as i64 {
+    return cast(i64, st.k == 16 && st.a.k == 32 && in_seq(st.a.s, "__script__") == 1);
+}
+fn in_stmt(st as *JN, fr as *Fr) as void {
+    if (st.k == 16 && cast(i64, st.next) == 0) { rt_ev_value = call(st.a.ev, st.a, fr); return; }
+    call(st.ev, st, fr);
+}
+fn in_region(first as *JN, stop as *JN, fr as *Fr) as void {
+    let is ex.Frame as f;
+    let is i64 as c = ex.begin(&f);
+    if (c != 0) {
+        rt_gw = rt_gw + 1;
+        report_uncaught(c);
+        return;
+    }
+    ex.enter(&f);
+    let is *JN as st with mut = first;
+    while (st != stop) { in_stmt(st, fr); st = st.next; }
+    ex.leave(&f);
+}
+fn in_run_top(info as *i64) as void {
+    let is *JN as prog = cast(*JN, info[3]);
+    let is *JFunc as top = cast(*JFunc, info[4]);
+    let is i64 as nv = info[5];
+    if (in_rooted == 0) {
+        in_rooted = 1;
+        if (ev_n >= EV_MAX) { rt_error("EvalError", "too many evaluated scripts"); return; }
+        ev_roots[ev_n] = cast(i64, fn_ptr(in_gc_roots));
+        ev_names[ev_n] = cast(i64, fn_ptr(in_no_names));
+        ev_n = ev_n + 1;
+    }
+    top.lzg = rt_lz_vars(nv);
+    if (in_nranges < 4096) {
+        in_ranges[in_nranges] = cast(i64, top.lzg);
+        in_range_n[in_nranges] = nv;
+        in_nranges = in_nranges + 1;
+    }
+    let is Fr as fm;
+    let is *Fr as fr = &fm;
+    fm.sc = top.root; fm.env = cast(*i64, 0); fm.v = cast(*i64, 0); fm.fu = top;
+    fm.this_v = G_global; fm.argc = 0; fm.p0 = UNDEF; fm.p1 = UNDEF; fm.p2 = UNDEF; fm.p3 = UNDEF; fm.self_v = 0;
+    fm.ret = UNDEF; fm.lab = cast(*u8, 0); fm.x = cast(*i64, 0);
+    rt_gw = rt_gw + 1;
+    let is *JVar as tv with mut = top.root.vars;
+    while (cast(i64, tv) != 0) {
+        if (tv.prop == 1 && tv.lex == 1) { rt_lex_decl(in_str(tv.name), tv.konst); }
+        else if (tv.prop == 1) { rt_global_decl(in_str(tv.name)); }
+        tv = tv.next;
+    }
+    in_tdz_enter(top.root, fr);
+    if (cast(i64, top.ev_scope) != 0) { *cast(*i64, cast(i64, top.lzg) + top.ev_scope.vnum * 8) = rt_ev_scope; }
+    in_hoist(prog.list, fr);
+    let is *JN as st with mut = prog.list;
+    while (cast(i64, st) != 0) {
+        if (in_is_mark(st) == 1) {
+            let is *JN as stop with mut = st.next;
+            while (cast(i64, stop) != 0 && in_is_mark(stop) == 0) { stop = stop.next; }
+            in_region(st.next, stop, fr);
+            st = stop;
+        } else {
+            in_stmt(st, fr);
+            st = st.next;
+        }
+    }
+}
