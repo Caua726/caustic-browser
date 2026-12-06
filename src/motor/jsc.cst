@@ -2948,6 +2948,10 @@ fn gen_call(n as *N) as *u8 {
         f = gx(c);
     }
     if (n.opt == 1) { e1("if (rt_nullish(%) == 1) { break; }\n", f); }
+    if (has_spread(n.list) == 1 && n.list.k == E_SPREAD && is_null(n.list.next) == 1) {
+        let is *u8 as whole = gx(n.list.a);
+        return sp(fmt("rt_apply_sp(%, %, %)", f, th, whole, ""));
+    }
     if (has_spread(n.list) == 1) { return sp(fmt("rt_apply(%, %, %)", f, th, array_of(n.list), "")); }
     // push and pop are most of what happens to a list: as long as they are the runtime's own.
     if (c.k == E_MEM && trace_calls == 0 && n.opt == 0 && c.opt == 0 && cast(i64, c.s) != 0 && c.a.k != E_SUPER) {
@@ -2983,6 +2987,21 @@ fn gx(n as *N) as *u8 {
         if (t != T_BOX && ty(n.a) != T_BOX && (ok == E_UN || ty(n.b) != T_BOX)) { return box_t(t, tx(n)); }
     }
     return gx_plain(n);
+}
+// Every property a plain name given once, and none that means something else or goes in another order.
+fn obj_lit_plain(first as *N) as i64 {
+    let is *N as x with mut = first;
+    while (is_null(x) == 0) {
+        if (cast(i64, x.op) != 0 && seq(x.op, "") == 0) { if (seq(x.op, "spread") == 1 || seq(x.op, "get") == 1 || seq(x.op, "set") == 1) { return 0; } }
+        if (is_null(x.b) == 0 || x.st == 1 || cast(i64, x.s) == 0 || seq(x.s, "__proto__") == 1) { return 0; }
+        let is i64 as c0 = cast(i64, x.s[0]);
+        if (c0 == 0 || (c0 >= 48 && c0 <= 57)) { return 0; }
+        let is *N as y with mut = first;
+        while (y != x) { if (seq(y.s, x.s) == 1) { return 0; } y = y.next; }
+        if (x.a.k == E_SPREAD) { return 0; }
+        x = x.next;
+    }
+    return 1;
 }
 fn gx_plain(n as *N) as *u8 {
     let is i64 as k = n.k;
@@ -3266,6 +3285,38 @@ fn gx_plain(n as *N) as *u8 {
         let is i64 as nprops with mut = 0;
         let is *N as pc with mut = n.list;
         while (is_null(pc) == 0) { nprops = nprops + 1; pc = pc.next; }
+        // Plain names only: after the first time, its shape is known, and the values just go in.
+        if (n.home == 0 && nprops >= 1 && nprops <= 6 && obj_lit_plain(n.list) == 1) {
+            let is **u8 as vals = cast(**u8, ja(nprops * 8));
+            let is *N as vx with mut = n.list;
+            let is i64 as vi with mut = 0;
+            while (is_null(vx) == 0) {
+                if ((vx.a.k == E_FN || vx.a.k == E_CLASS) && vx.st != 1) { vx.a.op = vx.s; }
+                vals[vi] = sp(gx(vx.a));
+                vi = vi + 1;
+                vx = vx.next;
+            }
+            let is i64 as lk = nic * 4;
+            nic = nic + 1;
+            e1("let is i64 as % with mut = 0;\n", r);
+            e1("if (ics[%] != 0) {\n", itos(lk));
+            e3("% = rt_obj_s(ics[%], %);\n", r, itos(lk), itos(nprops));
+            let is *u8 as sl = fmt("cast(*i64, cast(*Obj, %).slots)", r, "", "", "");
+            vi = 0;
+            while (vi < nprops) { e3("%[%] = %;\n", sl, itos(vi), vals[vi]); vi = vi + 1; }
+            e2("} else {\n% = rt_obj_n(%);\n", r, itos(nprops));
+            vx = n.list;
+            vi = 0;
+            while (is_null(vx) == 0) {
+                e3("obj_add(cast(*Obj, %), %, %);\n", r, strv(vx.s), vals[vi]);
+                vi = vi + 1;
+                vx = vx.next;
+            }
+            e2("ics[%] = cast(i64, cast(*Obj, %).shape);\n}\n", itos(lk), r);
+            g_scope = obj_outer;
+            in_static = obj_static;
+            return r;
+        }
         e2("let is i64 as % = rt_obj_n(%);\n", r, itos(nprops));
         if (n.home == 1) { e2("% = rt_home(%);\n", var_ref(lookup_here(n.scope, "%parent")), r); }
         let is *N as x with mut = n.list;
