@@ -10,14 +10,15 @@ let is i64 as SEG with imut = 1048576;
 let is i64 as SEG_HDR with imut = 8192;
 let is i64 as MAX_SMALL with imut = 65536;
 let is i64 as BYTE_CHUNK_SEGS with imut = 4;
-let is i64 as GC_MIN with imut = 268435456;
+let is i64 as GC_MIN with imut = 33554432;
+let is i64 as GC_KEEP_SEGS with imut = 512;
 let is i64 as NCLS with imut = 28;
 let is i64 as SK_FREE with imut = 0;
 let is i64 as SK_SMALL with imut = 1;
 let is i64 as SK_LARGE with imut = 2;
 let is i64 as SK_CONT with imut = 3;
 let is i64 as SK_BYTES with imut = 4;
-struct Seg { kind as i64; size as i64; head as i64; marked as i64; nsegs as i64; next as i64; }
+struct Seg { kind as i64; size as i64; head as i64; marked as i64; nsegs as i64; next as i64; dirty as i64; }
 
 let is i64 as heap_lo with mut = 0;
 let is i64 as heap_hi with mut = 0;
@@ -31,7 +32,7 @@ let is [28]i64 as gc_free with mut;
 let is [28]i64 as gc_bump with mut;
 let is [28]i64 as gc_bump_end with mut;
 let is i64 as gc_debt with mut = 0;
-let is i64 as gc_limit with mut = 268435456;
+let is i64 as gc_limit with mut = 33554432;
 let is i64 as gc_count with mut = 0;
 let is i64 as gc_live with mut = 0;
 let is i64 as gc_ms_total with mut = 0;
@@ -71,10 +72,16 @@ fn gc_init() as void {
     mstack_cap = 262144;
     mstack = cast(*i64, os_map(mstack_cap * 16));
 }
+fn seg_zero(p as i64, words as i64) as void with naked {
+    // rep stosq, which this assembler has no name for.
+    asm("mov rcx, rsi\nxor eax, eax\n.byte 0xf3, 0x48, 0xab\nret\n");
+}
 fn seg_take(n as i64) as i64 {
     if (n == 1 && nfree_segs > 0) {
         nfree_segs = nfree_segs - 1;
-        return free_segs[nfree_segs];
+        let is i64 as fs = free_segs[nfree_segs];
+        if (segs[fs].dirty == 1) { segs[fs].dirty = 0; seg_zero(heap_lo + fs * SEG, SEG / 8); }
+        return fs;
     }
     let is i64 as s = heap_next;
     heap_next = heap_next + n;
@@ -82,11 +89,14 @@ fn seg_take(n as i64) as i64 {
     return s;
 }
 fn seg_give(s as i64, n as i64) as void {
-    // Back to the system, which hands it back zeroed.
-    syscall(28, heap_lo + s * SEG, n * SEG, 4);
+    // Kept for the next use while there is little of it, cleaned then: asking the system for the same
+    // memory a page at a time is most of what allocating would cost. Past that, back to the system.
+    let is i64 as keep = cast(i64, n == 1 && nfree_segs < GC_KEEP_SEGS);
+    if (keep == 0) { syscall(28, heap_lo + s * SEG, n * SEG, 4); }
     let is i64 as i with mut = 0;
     while (i < n) {
         segs[s + i].kind = SK_FREE;
+        segs[s + i].dirty = keep;
         free_segs[nfree_segs] = s + i;
         nfree_segs = nfree_segs + 1;
         i = i + 1;
@@ -308,8 +318,8 @@ fn gc_sweep() as void {
             if (any == 0 && is_bump == 0) {
                 seg_give(s, 1);
             } else if (any == 0) {
-                // The one being cut from starts over, with its memory given back.
-                syscall(28, base, SEG, 4);
+                // The one being cut from starts over, clean.
+                seg_zero(base, (gc_bump[cl] - base + 7) / 8);
                 gc_bump[cl] = base + SEG_HDR;
             } else if (is_bump == 1) {
                 // What is cut from it from now on has no mark, so this one cannot wait.
@@ -340,27 +350,36 @@ fn gc_itab_is_live(v as i64) as i64 {
     return (cast(i64, bits[idx >> 3]) >> (idx & 7)) & 1;
 }
 fn gc_itab_clean() as void {
+    let is *i64 as old = cast(*i64, it_slots);
+    let is i64 as n = it_n;
     let is i64 as dead with mut = 0;
     let is i64 as i with mut = 0;
-    while (i < INTERN_SZ) {
-        let is i64 as e = *cast(*i64, itab + i * 8);
-        if (e != 0 && gc_itab_is_live(e) == 0) { dead = 1; break; }
+    while (i < n) {
+        if (gc_itab_is_live(*cast(*i64, itab + old[i] * 8)) == 0) { dead = 1; break; }
         i = i + 1;
     }
     if (dead == 0) { return; }
-    let is i64 as fresh = os_map(INTERN_SZ * 8);
+    // Taken out by where each one is and those alive put back: the table is far bigger than what is in it.
+    let is *i64 as live = cast(*i64, os_map((n + 1) * 8));
+    let is i64 as m with mut = 0;
     i = 0;
-    while (i < INTERN_SZ) {
-        let is i64 as e = *cast(*i64, itab + i * 8);
-        if (e != 0 && gc_itab_is_live(e) == 1) {
-            let is i64 as h with mut = cast(*Str, e).hash & (INTERN_SZ - 1);
-            while (*cast(*i64, fresh + h * 8) != 0) { h = (h + 1) & (INTERN_SZ - 1); }
-            *cast(*i64, fresh + h * 8) = e;
-        }
+    while (i < n) {
+        let is i64 as e = *cast(*i64, itab + old[i] * 8);
+        *cast(*i64, itab + old[i] * 8) = 0;
+        if (gc_itab_is_live(e) == 1) { live[m] = e; m = m + 1; }
         i = i + 1;
     }
-    syscall(11, itab, INTERN_SZ * 8);
-    itab = fresh;
+    it_n = 0;
+    i = 0;
+    while (i < m) {
+        let is i64 as e = live[i];
+        let is i64 as h with mut = cast(*Str, e).hash & (INTERN_SZ - 1);
+        while (*cast(*i64, itab + h * 8) != 0) { h = (h + 1) & (INTERN_SZ - 1); }
+        *cast(*i64, itab + h * 8) = e;
+        it_note(h);
+        i = i + 1;
+    }
+    syscall(11, live, (n + 1) * 8);
 }
 // This function's frame is below the collector's, whose saved registers it must see.
 fn gc_mark_all(regs as i64) as void {
@@ -407,6 +426,8 @@ fn gc_collect() as void {
     let is [2]i64 as t0;
     syscall(228, 1, &t0);
     gc_sweep_rest();
+    let is i64 as gi with mut = 0;
+    while (gi < 8) { grow_used[gi] = 0; grow_end[gi] = 0; gi = gi + 1; }
     gc_live = 0;
     let is ex.Frame as regs;
     ex.begin(&regs);
@@ -415,8 +436,9 @@ fn gc_collect() as void {
     gc_sweep();
     gc_count = gc_count + 1;
     gc_debt = 0;
-    // As much again as is alive before the next: marking is what a collection costs.
-    gc_limit = gc_live * 2;
+    // Marking costs what is alive and memory not touched lately costs misses: with little alive, stay in
+    // the little memory the cache already holds; with much alive, wait until there is much more.
+    gc_limit = gc_live * 4;
     if (gc_limit < GC_MIN) { gc_limit = GC_MIN; }
     let is [2]i64 as t1;
     syscall(228, 1, &t1);

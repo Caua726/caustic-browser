@@ -113,6 +113,361 @@ fn arr_this(t as i64) as *Arr {
     if (arr_real(t) == 1) { return cast(*Arr, t); }
     return cast(*Arr, arr_like(t));
 }
+// JSON for what is plainly data. Anything else, anything that could run a script or that has its own
+// way of being written, answers undefined here, and the long way in the prelude deals with all of it.
+let is i64 as j_b with mut = 0;
+let is i64 as j_n with mut = 0;
+let is i64 as j_cap with mut = 0;
+fn j_room(n as i64) as void {
+    if (j_n + n <= j_cap) { return; }
+    let is i64 as cap with mut = j_cap * 2;
+    if (cap < 65536) { cap = 65536; }
+    while (cap < j_n + n) { cap = cap * 2; }
+    let is i64 as nb = os_map(cap);
+    copy_bytes(nb, j_b, j_n);
+    if (j_b != 0) { syscall(11, j_b, j_cap); }
+    j_b = nb; j_cap = cap;
+}
+fn j_c(c as i64) as void { j_room(1); *cast(*u8, j_b + j_n) = cast(u8, c); j_n = j_n + 1; }
+fn j_str(p as i64, n as i64) as void { j_room(n); copy_bytes(j_b + j_n, p, n); j_n = j_n + n; }
+fn j_hex(v as i64) as i64 { if (v < 10) { return 48 + v; } return 87 + v; }
+// A string in quotes, or 0 if it has half a character in it.
+fn j_q(s as *Str) as i64 {
+    j_room(s.len * 6 + 2);
+    let is i64 as w with mut = j_b + j_n;
+    *cast(*u8, w) = cast(u8, 34);
+    w = w + 1;
+    let is i64 as i with mut = 0;
+    while (i < s.len) {
+        let is i64 as c = cast(i64, s.bytes[i]);
+        i = i + 1;
+        if (c >= 32 && c != 34 && c != 92) {
+            if (c == 237) { return 0; }
+            *cast(*u8, w) = cast(u8, c);
+            w = w + 1;
+        } else {
+            *cast(*u8, w) = cast(u8, 92);
+            w = w + 1;
+            let is i64 as sh with mut = 0;
+            if (c == 34 || c == 92) { sh = c; }
+            else if (c == 8) { sh = 98; } else if (c == 12) { sh = 102; } else if (c == 10) { sh = 110; }
+            else if (c == 13) { sh = 114; } else if (c == 9) { sh = 116; }
+            if (sh != 0) { *cast(*u8, w) = cast(u8, sh); w = w + 1; }
+            else {
+                *cast(*u8, w) = cast(u8, 117); *cast(*u8, w + 1) = cast(u8, 48); *cast(*u8, w + 2) = cast(u8, 48);
+                *cast(*u8, w + 3) = cast(u8, j_hex(c >> 4)); *cast(*u8, w + 4) = cast(u8, j_hex(c & 15));
+                w = w + 5;
+            }
+        }
+    }
+    *cast(*u8, w) = cast(u8, 34);
+    j_n = w + 1 - j_b;
+    return 1;
+}
+fn j_plain_chain(ov as i64, key as i64) as i64 {
+    let is i64 as w with mut = ov;
+    while (is_ptr(w) == 1) {
+        let is i64 as kd = kind_of(w);
+        if (kd != K_OBJ && kd != K_ARR) { return 0; }
+        if (shape_find(cast(*Obj, w).shape, key) >= 0) { return 0; }
+        w = cast(*Obj, w).proto;
+    }
+    return 1;
+}
+fn j_val(v as i64, depth as i64, tj as i64) as i64 {
+    if ((v >> 49) == -1) {
+        let is i64 as x with mut = int_of(v);
+        if (x < 0 || x > 999999) { let is *Str as ns = cast(*Str, to_str(v)); j_str(cast(i64, ns.bytes), ns.len); return 1; }
+        if (x >= 100000) { j_c(48 + x / 100000); x = x % 100000; j_c(48 + x / 10000); x = x % 10000; j_c(48 + x / 1000); x = x % 1000; j_c(48 + x / 100); x = x % 100; j_c(48 + x / 10); j_c(48 + x % 10); return 1; }
+        let is *Str as ns = cast(*Str, to_str(v));
+        j_str(cast(i64, ns.bytes), ns.len);
+        return 1;
+    }
+    if ((v & NUM_TAG) != 0) {
+        let is f64 as d = unbox_d(v);
+        if (d != d || d - d != 0.0) { j_str(cast(i64, "null"), 4); return 1; }
+        let is *Str as ns = cast(*Str, to_str(v));
+        j_str(cast(i64, ns.bytes), ns.len);
+        return 1;
+    }
+    if (v == NULLV) { j_str(cast(i64, "null"), 4); return 1; }
+    if (v == TRUEV) { j_str(cast(i64, "true"), 4); return 1; }
+    if (v == FALSEV) { j_str(cast(i64, "false"), 5); return 1; }
+    if (is_ptr(v) == 0 || depth > 400) { return 0; }
+    let is i64 as kd = kind_of(v);
+    if (kd == K_STR) { return j_q(cast(*Str, v)); }
+    if (kd == K_ARR) {
+        let is *Arr as a = cast(*Arr, v);
+        if (a.code != cast(*u8, 0) || a.shape != root_for(a.proto) || j_plain_chain(a.proto, tj) == 0) { return 0; }
+        j_c(91);
+        let is i64 as i with mut = 0;
+        while (i < a.len) {
+            if (i > 0) { j_c(44); }
+            let is i64 as x = a.data[i];
+            if (x == UNDEF || (is_ptr(x) == 1 && (kind_of(x) == K_FN || kind_of(x) == K_SYM))) { j_str(cast(i64, "null"), 4); }
+            else if (j_val(x, depth + 1, tj) == 0) { return 0; }
+            i = i + 1;
+        }
+        j_c(93);
+        return 1;
+    }
+    if (kd != K_OBJ || prim_of(v) != 0 || j_plain_chain(v, tj) == 0) { return 0; }
+    let is *Arr as ks = cast(*Arr, own_keys(v, 1, 0));
+    let is *Obj as o = cast(*Obj, v);
+    j_c(123);
+    let is i64 as first with mut = 1;
+    let is i64 as i with mut = 0;
+    while (i < ks.len) {
+        let is i64 as key = ks.data[i];
+        let is i64 as si = shape_find(o.shape, key);
+        if (si < 0) { return 0; }
+        let is i64 as x = o.slots[si];
+        if (cast(i64, acc_of(x)) != 0) { return 0; }
+        if (!(x == UNDEF || (is_ptr(x) == 1 && (kind_of(x) == K_FN || kind_of(x) == K_SYM)))) {
+            if (first == 0) { j_c(44); }
+            first = 0;
+            if (j_q(cast(*Str, key)) == 0) { return 0; }
+            j_c(58);
+            if (j_val(x, depth + 1, tj) == 0) { return 0; }
+        }
+        i = i + 1;
+    }
+    j_c(125);
+    return 1;
+}
+fn n_jfast(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    let is i64 as tj = lit("toJSON");
+    if (shape_find(cast(*Obj, P_STRING).shape, tj) >= 0 || shape_find(cast(*Obj, P_NUMBER).shape, tj) >= 0 || shape_find(cast(*Obj, P_BOOLEAN).shape, tj) >= 0) { return UNDEF; }
+    if (a == UNDEF) { return UNDEF; }
+    j_n = 0;
+    if (j_val(a, 0, tj) == 0) { return UNDEF; }
+    return str_new(j_b, j_n);
+}
+let is *u8 as jp_s with mut = cast(*u8, 0);
+let is i64 as jp_n with mut = 0;
+let is i64 as jp_i with mut = 0;
+fn jp_ws() as void {
+    while (jp_i < jp_n) {
+        let is i64 as c = cast(i64, jp_s[jp_i]);
+        if (c != 32 && c != 10 && c != 13 && c != 9) { return; }
+        jp_i = jp_i + 1;
+    }
+}
+fn jp_str() as i64 {
+    jp_i = jp_i + 1;
+    let is i64 as st = jp_i;
+    while (jp_i < jp_n) {
+        let is i64 as c = cast(i64, jp_s[jp_i]);
+        if (c == 34) { let is i64 as r = str_new(cast(i64, jp_s) + st, jp_i - st); jp_i = jp_i + 1; return r; }
+        if (c < 32 || c == 237) { return 0; }
+        if (c == 92) { break; }
+        jp_i = jp_i + 1;
+    }
+    if (jp_i >= jp_n) { return 0; }
+    // With escapes: written out somewhere else.
+    j_n = 0;
+    j_str(cast(i64, jp_s) + st, jp_i - st);
+    while (jp_i < jp_n) {
+        let is i64 as c = cast(i64, jp_s[jp_i]);
+        jp_i = jp_i + 1;
+        if (c == 34) { return str_new(j_b, j_n); }
+        if (c < 32 || c == 237) { return 0; }
+        if (c != 92) { j_c(c); continue; }
+        if (jp_i >= jp_n) { return 0; }
+        let is i64 as x = cast(i64, jp_s[jp_i]);
+        jp_i = jp_i + 1;
+        if (x == 110) { j_c(10); } else if (x == 116) { j_c(9); } else if (x == 114) { j_c(13); }
+        else if (x == 98) { j_c(8); } else if (x == 102) { j_c(12); }
+        else if (x == 34 || x == 92 || x == 47) { j_c(x); }
+        else { return 0; }
+    }
+    return 0;
+}
+fn jp_val(depth as i64) as i64 {
+    jp_ws();
+    if (jp_i >= jp_n || depth > 400) { return 0; }
+    let is i64 as c = cast(i64, jp_s[jp_i]);
+    if (c == 34) { return jp_str(); }
+    if (c == 123) {
+        jp_i = jp_i + 1;
+        let is i64 as o with mut = obj_new();
+        jp_ws();
+        if (jp_i < jp_n && cast(i64, jp_s[jp_i]) == 125) { jp_i = jp_i + 1; return o; }
+        while (1 == 1) {
+            jp_ws();
+            if (jp_i >= jp_n || cast(i64, jp_s[jp_i]) != 34) { return 0; }
+            let is i64 as ks = jp_str();
+            if (ks == 0) { return 0; }
+            let is i64 as key = intern(ks);
+            if (key == S_proto) { return 0; }
+            jp_ws();
+            if (jp_i >= jp_n || cast(i64, jp_s[jp_i]) != 58) { return 0; }
+            jp_i = jp_i + 1;
+            let is i64 as v = jp_val(depth + 1);
+            if (v == 0) { return 0; }
+            let is *Obj as ob = cast(*Obj, o);
+            let is i64 as si = shape_find(ob.shape, key);
+            if (si >= 0) { ob.slots[si] = v; } else { obj_add(ob, key, v); }
+            jp_ws();
+            if (jp_i >= jp_n) { return 0; }
+            let is i64 as d = cast(i64, jp_s[jp_i]);
+            jp_i = jp_i + 1;
+            if (d == 125) { return o; }
+            if (d != 44) { return 0; }
+        }
+    }
+    if (c == 91) {
+        jp_i = jp_i + 1;
+        let is i64 as a with mut = arr_new(4);
+        jp_ws();
+        if (jp_i < jp_n && cast(i64, jp_s[jp_i]) == 93) { jp_i = jp_i + 1; return a; }
+        while (1 == 1) {
+            let is i64 as v = jp_val(depth + 1);
+            if (v == 0) { return 0; }
+            arr_push(a, v);
+            jp_ws();
+            if (jp_i >= jp_n) { return 0; }
+            let is i64 as d = cast(i64, jp_s[jp_i]);
+            jp_i = jp_i + 1;
+            if (d == 93) { return a; }
+            if (d != 44) { return 0; }
+        }
+    }
+    if (c == 116) { if (jp_i + 4 <= jp_n && jp_s[jp_i + 1] == 114 && jp_s[jp_i + 2] == 117 && jp_s[jp_i + 3] == 101) { jp_i = jp_i + 4; return TRUEV; } return 0; }
+    if (c == 102) { if (jp_i + 5 <= jp_n && jp_s[jp_i + 1] == 97 && jp_s[jp_i + 2] == 108 && jp_s[jp_i + 3] == 115 && jp_s[jp_i + 4] == 101) { jp_i = jp_i + 5; return FALSEV; } return 0; }
+    if (c == 110) { if (jp_i + 4 <= jp_n && jp_s[jp_i + 1] == 117 && jp_s[jp_i + 2] == 108 && jp_s[jp_i + 3] == 108) { jp_i = jp_i + 4; return NULLV; } return 0; }
+    // A number, by the grammar: anything looser is the long way's to say.
+    let is i64 as st = jp_i;
+    if (c == 45) { jp_i = jp_i + 1; }
+    if (jp_i >= jp_n) { return 0; }
+    let is i64 as d0 = cast(i64, jp_s[jp_i]);
+    if (d0 < 48 || d0 > 57) { return 0; }
+    jp_i = jp_i + 1;
+    if (d0 == 48 && jp_i < jp_n && cast(i64, jp_s[jp_i]) >= 48 && cast(i64, jp_s[jp_i]) <= 57) { return 0; }
+    let is i64 as iv with mut = d0 - 48;
+    let is i64 as simple with mut = cast(i64, c != 45);
+    while (jp_i < jp_n && cast(i64, jp_s[jp_i]) >= 48 && cast(i64, jp_s[jp_i]) <= 57) {
+        iv = iv * 10 + cast(i64, jp_s[jp_i]) - 48;
+        if (jp_i - st > 8) { simple = 0; }
+        jp_i = jp_i + 1;
+    }
+    if (jp_i < jp_n && cast(i64, jp_s[jp_i]) == 46) {
+        simple = 0;
+        jp_i = jp_i + 1;
+        let is i64 as fd with mut = 0;
+        while (jp_i < jp_n && cast(i64, jp_s[jp_i]) >= 48 && cast(i64, jp_s[jp_i]) <= 57) { jp_i = jp_i + 1; fd = 1; }
+        if (fd == 0) { return 0; }
+    }
+    if (jp_i < jp_n && (cast(i64, jp_s[jp_i]) == 101 || cast(i64, jp_s[jp_i]) == 69)) {
+        simple = 0;
+        jp_i = jp_i + 1;
+        if (jp_i < jp_n && (cast(i64, jp_s[jp_i]) == 43 || cast(i64, jp_s[jp_i]) == 45)) { jp_i = jp_i + 1; }
+        let is i64 as ed with mut = 0;
+        while (jp_i < jp_n && cast(i64, jp_s[jp_i]) >= 48 && cast(i64, jp_s[jp_i]) <= 57) { jp_i = jp_i + 1; ed = 1; }
+        if (ed == 0) { return 0; }
+    }
+    if (simple == 1) { return box_i(iv); }
+    return box_num(parse_num(cast(*Str, str_raw(cast(i64, jp_s) + st, jp_i - st)), 1));
+}
+fn n_jparse(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    if (is_ptr(a) == 0 || kind_of(a) != K_STR) { return UNDEF; }
+    jp_s = cast(*Str, a).bytes;
+    jp_n = cast(*Str, a).len;
+    jp_i = 0;
+    let is i64 as v = jp_val(0);
+    if (v == 0) { return UNDEF; }
+    jp_ws();
+    if (jp_i < jp_n) { return UNDEF; }
+    return v;
+}
+fn n_areal(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    if (is_ptr(a) == 1 && kind_of(a) == K_ARR && cast(*Arr, a).code == cast(*u8, 0) && (b == UNDEF || (is_ptr(b) == 1 && kind_of(b) == K_FN))) { return TRUEV; }
+    return FALSEV;
+}
+// Sort, as the long way in the prelude does it, for a real array with nothing odd in it: in order and
+// stable, undefined last, and without the prelude's cost for every comparison.
+fn s_less(cmp as i64, x as i64, y as i64) as i64 {
+    if (cmp == 0) { return cast(i64, lt_slow(x, y)); }
+    rt_argc = 2;
+    let is i64 as r = a_call(cmp, UNDEF, x, y, UNDEF, UNDEF);
+    if ((r >> 49) == -1) { return cast(i64, int_of(r) < 0); }
+    return cast(i64, to_num_f(r) < 0.0);
+}
+fn n_asort(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    a_room();
+    let is *Arr as ar = cast(*Arr, a);
+    let is i64 as cmp with mut = b;
+    if (b == UNDEF) { cmp = 0; }
+    let is i64 as n with mut = 0;
+    let is i64 as total = ar.len;
+    // Without a function they are compared as strings: made once each.
+    let is i64 as src = arr_new(total + 1);
+    let is i64 as keys with mut = 0;
+    if (cmp == 0) { keys = arr_new(total + 1); }
+    let is i64 as i with mut = 0;
+    while (i < total) {
+        let is i64 as v = ar.data[i];
+        if (v != UNDEF) {
+            arr_push(src, v);
+            if (cmp == 0) { arr_push(keys, to_str(v)); }
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    let is i64 as tmp = arr_new(total + 1);
+    let is *Arr as sa with mut = cast(*Arr, src);
+    let is *Arr as ta with mut = cast(*Arr, tmp);
+    i = 0;
+    while (i < n) { arr_push(tmp, UNDEF); i = i + 1; }
+    let is i64 as kt with mut = 0;
+    if (cmp == 0) {
+        kt = arr_new(total + 1);
+        i = 0;
+        while (i < n) { arr_push(kt, UNDEF); i = i + 1; }
+    }
+    let is i64 as w with mut = 1;
+    while (w < n) {
+        let is i64 as l with mut = 0;
+        while (l < n) {
+            let is i64 as m with mut = l + w;
+            if (m > n) { m = n; }
+            let is i64 as h with mut = l + 2 * w;
+            if (h > n) { h = n; }
+            let is i64 as x with mut = l;
+            let is i64 as y with mut = m;
+            let is i64 as k with mut = l;
+            while (x < m && y < h) {
+                let is i64 as take_y with mut = 0;
+                if (cmp == 0) { take_y = s_less(0, cast(*Arr, keys).data[y], cast(*Arr, keys).data[x]); }
+                else { take_y = s_less(cmp, sa.data[y], sa.data[x]); }
+                if (take_y == 1) {
+                    ta.data[k] = sa.data[y];
+                    if (cmp == 0) { cast(*Arr, kt).data[k] = cast(*Arr, keys).data[y]; }
+                    y = y + 1;
+                } else {
+                    ta.data[k] = sa.data[x];
+                    if (cmp == 0) { cast(*Arr, kt).data[k] = cast(*Arr, keys).data[x]; }
+                    x = x + 1;
+                }
+                k = k + 1;
+            }
+            while (x < m) { ta.data[k] = sa.data[x]; if (cmp == 0) { cast(*Arr, kt).data[k] = cast(*Arr, keys).data[x]; } x = x + 1; k = k + 1; }
+            while (y < h) { ta.data[k] = sa.data[y]; if (cmp == 0) { cast(*Arr, kt).data[k] = cast(*Arr, keys).data[y]; } y = y + 1; k = k + 1; }
+            l = l + 2 * w;
+        }
+        let is *Arr as sw = sa; sa = ta; ta = sw;
+        if (cmp == 0) { let is i64 as ks = keys; keys = kt; kt = ks; }
+        w = w * 2;
+    }
+    // Back in, with whatever a comparison may have done to its length in mind.
+    while (ar.len < total) { arr_push(a, UNDEF); }
+    i = 0;
+    while (i < total) {
+        if (i < n) { ar.data[i] = sa.data[i]; } else { ar.data[i] = UNDEF; }
+        i = i + 1;
+    }
+    return a;
+}
 // The array methods that call back, for a real array and a real function, without paying for a
 // script's way of asking the same things. Each looks again at the array after every call, as they must.
 fn n_afn(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
@@ -237,6 +592,7 @@ fn n_push(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     }
     let is i64 as n = rt_argc;
     arr_this(t);
+    if (cast(*Arr, t).frozen != 0 && n > 0) { return rt_error("TypeError", "Cannot add property, object is not extensible"); }
     if (n > 4) {
         let is i64 as args = rt_rest(0, n, a, b, c, d);
         let is i64 as i with mut = 0;
@@ -261,6 +617,7 @@ fn n_pop(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     }
     let is *Arr as r = arr_this(t);
     if (r.len == 0) { return UNDEF; }
+    if (r.frozen != 0) { return rt_error("TypeError", "Cannot delete property of a frozen array"); }
     r.len = r.len - 1;
     return r.data[r.len];
 }
@@ -277,8 +634,10 @@ fn n_shift(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     let is *Arr as r = arr_this(t);
     if (r.len == 0) { return UNDEF; }
     let is i64 as v = r.data[0];
-    let is i64 as i with mut = 1;
-    while (i < r.len) { r.data[i - 1] = r.data[i]; i = i + 1; }
+    // The list starts one further on: what is before it goes when the whole does.
+    r.data[0] = UNDEF;
+    r.data = cast(*i64, cast(i64, r.data) + 8);
+    r.acap = r.acap - 1;
     r.len = r.len - 1;
     return v;
 }
@@ -1344,6 +1703,8 @@ fn ta_bytes(kind as i64) as i64 {
 fn ta_get(a as *Arr, i as i64) as i64 {
     let is i64 as kind = cast(i64, a.env);
     let is i64 as p = cast(i64, a.data);
+    if (kind == 9) { return box_num(*cast(*f64, p + i * 8)); }
+    if (kind == 6) { return box_i(cast(i64, *cast(*i32, p + i * 4))); }
     if (kind == 2 || kind == 3) { return box_i(cast(i64, *cast(*u8, p + i))); }
     if (kind == 1) { return box_i((cast(i64, *cast(*u8, p + i)) ^ 128) - 128); }
     if (kind == 5) { return box_i(cast(i64, *cast(*u16, p + i * 2))); }
@@ -1362,6 +1723,12 @@ fn ta_set(a as *Arr, i as i64, v as i64) as void {
         let is i64 as u = bn_to_u64(v);
         if (i < a.len) { *cast(*i64, p + i * 8) = u; }
         return;
+    }
+    if (i < a.len && (v >> 49) == -1) {
+        // The common ways first, with nothing to work out.
+        if (kind == 6 || kind == 7) { *cast(*i32, p + i * 4) = cast(i32, v); return; }
+        if (kind == 2 || kind == 1) { *cast(*u8, p + i) = cast(u8, v); return; }
+        if (kind == 9) { *cast(*f64, p + i * 8) = cast(f64, int_of(v)); return; }
     }
     let is f64 as x = to_num_f(v);
     if (i >= a.len) { return; }

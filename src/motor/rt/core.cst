@@ -37,6 +37,7 @@ let is i64 as P_ACC with imut = 8;
 // The same numbers as DBL_OFF and the top of what a box of a double can be, somewhere code can load
 // them from once instead of building them each time.
 let is i64 as rt_dbl_off with mut = 562949953421312;
+
 let is i64 as rt_dbl_lim with mut = -1125899906842624;
 
 let is i64 as NUM_TAG with imut = -562949953421312;
@@ -129,13 +130,29 @@ fn bytes_eq(a as *Str, b as *Str) as i32 {
     while (i < a.len) { if (cast(i64, a.bytes[i]) != cast(i64, b.bytes[i])) { return 0; } i = i + 1; }
     return 1;
 }
+// Where each entry of the table is, so that going through them does not mean going through all of it.
+let is i64 as it_slots with mut = 0;
+let is i64 as it_n with mut = 0;
+let is i64 as it_cap with mut = 0;
+fn it_note(slot as i64) as void {
+    if (it_n == it_cap) {
+        let is i64 as nc with mut = it_cap * 2;
+        if (nc == 0) { nc = 65536; }
+        let is i64 as nb = os_map(nc * 8);
+        copy_bytes(nb, it_slots, it_n * 8);
+        if (it_slots != 0) { syscall(11, it_slots, it_cap * 8); }
+        it_slots = nb; it_cap = nc;
+    }
+    *cast(*i64, it_slots + it_n * 8) = slot;
+    it_n = it_n + 1;
+}
 fn intern(v as i64) as i64 {
     let is *Str as s = cast(*Str, v);
     if (s.canon != 0) { return s.canon; }
     let is i64 as i with mut = str_hash(s) & (INTERN_SZ - 1);
     while (1 == 1) {
         let is i64 as e = *cast(*i64, itab + i * 8);
-        if (e == 0) { *cast(*i64, itab + i * 8) = v; s.canon = v; return v; }
+        if (e == 0) { *cast(*i64, itab + i * 8) = v; s.canon = v; it_note(i); return v; }
         if (bytes_eq(cast(*Str, e), s) == 1) { s.canon = e; return e; }
         i = (i + 1) & (INTERN_SZ - 1);
     }
@@ -227,6 +244,9 @@ fn unit_at(s as *Str, i as i64) as i64 {
     if (s.cu == i) { return 55296 + ((cp - 65536) >> 10); }
     return 56320 + ((cp - 65536) & 1023);
 }
+let is [8]i64 as grow_used with mut;
+let is [8]i64 as grow_end with mut;
+let is i64 as grow_next with mut = 0;
 fn str_concat(av as i64, bv as i64) as i64 {
     let is *Str as a = cast(*Str, av);
     let is *Str as b = cast(*Str, bv);
@@ -253,10 +273,39 @@ fn str_concat(av as i64, bv as i64) as i64 {
         byte_p = byte_p + b.len;
         return str_raw(ab, n);
     }
+    // A string being built up piece by piece: room is left behind it, so that the next piece, and only
+    // a next piece of this same string, goes where it can without copying all of it again.
+    if (n >= 256) {
+        let is i64 as bi with mut = 0;
+        while (bi < 8) {
+            if (grow_used[bi] == ab + a.len && ab + n <= grow_end[bi]) {
+                copy_bytes(grow_used[bi], cast(i64, b.bytes), b.len);
+                grow_used[bi] = ab + n;
+                return concat_len(str_raw(ab, n), a, b);
+            }
+            bi = bi + 1;
+        }
+        let is i64 as room = n * 2;
+        let is i64 as nb = byte_alloc(room);
+        copy_bytes(nb, ab, a.len);
+        copy_bytes(nb + a.len, cast(i64, b.bytes), b.len);
+        grow_next = (grow_next + 1) & 7;
+        grow_used[grow_next] = nb + n;
+        grow_end[grow_next] = nb + room;
+        return concat_len(str_raw(nb, n), a, b);
+    }
     let is i64 as d = byte_alloc(n);
     copy_bytes(d, ab, a.len);
     copy_bytes(d + a.len, cast(i64, b.bytes), b.len);
     return str_raw(d, n);
+}
+// How long it is in the language's units, when that is known of both: asked of a long string again after
+// every piece, it would be counted again from the start.
+fn concat_len(r as i64, a as *Str, b as *Str) as i64 {
+    if (a.ulen1 != 0) {
+        if (b.ulen1 != 0 || b.len <= 64) { cast(*Str, r).ulen1 = a.ulen1 + s_ulen(b); }
+    }
+    return r;
 }
 let is [64]u8 as nbuf with mut;
 fn int_str(x as i64) as i64 {

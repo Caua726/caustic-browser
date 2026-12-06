@@ -334,6 +334,7 @@ let is i64 as S_input with mut = 0;
 let is i64 as S_groups with mut = 0;
 let is i64 as S_name with mut = 0;
 let is i64 as S_message with mut = 0;
+let is i64 as S_home with mut = 0;
 let is i64 as SYM_iterator with mut = 0;
 let is i64 as SYM_hasInstance with mut = 0;
 let is i64 as SYM_toPrimitive with mut = 0;
@@ -491,8 +492,8 @@ fn get_slow(ov as i64, key as i64, ic as *i64) as i64 {
             }
             if (k == K_HOST) { let is i64 as hv = host_get(ov, key); if (hv != 0) { return hv; } }
             if (k == K_STYLE) { let is i64 as sv = style_get(ov, key); if (sv != 0) { return sv; } }
-            if (key == S_proto) { return cast(*Obj, ov).proto; }
             let is *Obj as o = cast(*Obj, ov);
+            if (key == S_proto && (shape_find(o.shape, key) < 0)) { return cast(*Obj, ov).proto; }
             let is i64 as i = shape_find(o.shape, key);
             if (i >= 0) {
                 let is i64 as val = o.slots[i];
@@ -898,19 +899,199 @@ fn geti_slow(ov as i64, k as i64) as i64 {
     }
     return get_slow(ov, key_of(k), NOIC());
 }
-fn geti_i_slow(ov as i64, i as i64) as i64 { return geti_slow(ov, rt_box_l(i)); }
-fn seti_i_slow(ov as i64, i as i64, v as i64) as void { seti_slow(ov, rt_box_l(i), v); }
+fn geti_i_slow(ov as i64, i as i64) as i64 {
+    if ((ov & PTR_MASK) == 0 && kind_of(ov) == K_TYPED && cast(u64, i) < cast(u64, cast(*Arr, ov).len)) { return ta_get(cast(*Arr, ov), i); }
+    return geti_slow(ov, rt_box_l(i));
+}
+fn seti_i_slow(ov as i64, i as i64, v as i64) as void {
+    if ((ov & PTR_MASK) == 0 && kind_of(ov) == K_TYPED && i >= 0) { ta_set(cast(*Arr, ov), i, v); return; }
+    seti_slow(ov, rt_box_l(i), v);
+}
+// A number from a list of numbers, as a double. Anything that does not simply give one says so in
+// rt_idx_bad: code that was assuming stops there.
+let is i64 as rt_idx_bad with mut = 0;
+fn idx_d_slow(ov as i64, i as i64) as f64 {
+    if ((ov & PTR_MASK) == 0 && ov != 0) {
+        let is i64 as kd = kind_of(ov);
+        let is *Arr as a = cast(*Arr, ov);
+        if (cast(u64, i) < cast(u64, a.len)) {
+            if (kd == K_ARR) {
+                let is i64 as v = a.data[i];
+                if ((v & NUM_TAG) != 0) { return num_f(v); }
+            } else if (kd == K_TYPED && cast(i64, a.env) < 10) { return num_f(ta_get(a, i)); }
+        }
+    }
+    rt_idx_bad = 1;
+    return 0.0;
+}
+fn rt_idx_d(ov as i64, i as i64) as f64 {
+    if ((ov & PTR_MASK) == 0) {
+        let is *Arr as a = cast(*Arr, ov);
+        if (a.kind == K_TYPED && cast(u64, i) < cast(u64, a.len)) {
+            let is i64 as k = cast(i64, a.env);
+            if (k == 9) { return *cast(*f64, cast(i64, a.data) + i * 8); }
+            if (k == 6) { return cast(f64, cast(i64, *cast(*i32, cast(i64, a.data) + i * 4))); }
+            if (k == 2) { return cast(f64, cast(i64, *cast(*u8, cast(i64, a.data) + i))); }
+        }
+    }
+    return idx_d_slow(ov, i);
+}
+// For a loop that has made sure this is a typed array: past the end is undefined, which is NaN in
+// arithmetic, and that is all a loop like that does with it.
+fn ta_d_slow(ov as i64, i as i64) as f64 {
+    let is *Arr as a = cast(*Arr, ov);
+    if (cast(u64, i) < cast(u64, a.len)) { return num_f(ta_get(a, i)); }
+    return 0.0 / rt_zero_d;
+}
+let is f64 as rt_zero_d with mut = 0.0;
+fn rt_ta_d(ov as i64, i as i64) as f64 {
+    let is *Arr as a = cast(*Arr, ov);
+    if (cast(u64, i) < cast(u64, a.len)) {
+        let is i64 as k = cast(i64, a.env);
+        if (k == 9) { return *cast(*f64, cast(i64, a.data) + i * 8); }
+        if (k == 6) { return cast(f64, cast(i64, *cast(*i32, cast(i64, a.data) + i * 4))); }
+        if (k == 2) { return cast(f64, cast(i64, *cast(*u8, cast(i64, a.data) + i))); }
+    }
+    return ta_d_slow(ov, i);
+}
+// The same with what cannot change while such a loop runs already in hand, for the kinds it has checked
+// for. No calls at all, so that nothing around it has to leave its register for them.
+let is f64 as rt_nan_d with mut = 0.0;
+fn rt_ta_dl(k as i64, p as i64, n as i64, i as i64) as f64 {
+    if (cast(u64, i) < cast(u64, n)) {
+        if (k == 9) { return *cast(*f64, p + i * 8); }
+        if (k == 6) { return cast(f64, cast(i64, *cast(*i32, p + i * 4))); }
+        return cast(f64, cast(i64, *cast(*u8, p + i)));
+    }
+    return rt_nan_d;
+}
+fn rt_ta_setil(k as i64, p as i64, n as i64, i as i64, x as i64) as void {
+    if (cast(u64, i) < cast(u64, n)) {
+        if (k == 6) { *cast(*i32, p + i * 4) = cast(i32, x); }
+        else if (k == 2) { *cast(*u8, p + i) = cast(u8, x); }
+        else { *cast(*f64, p + i * 8) = cast(f64, x); }
+    }
+}
+fn rt_ta_setl(k as i64, p as i64, n as i64, i as i64, x as f64) as void {
+    if (cast(u64, i) < cast(u64, n)) {
+        if (k == 9) { *cast(*f64, p + i * 8) = x; }
+        else {
+            let is i64 as w = rt_d2i(x);
+            if (k == 6) { *cast(*i32, p + i * 4) = cast(i32, w); } else { *cast(*u8, p + i) = cast(u8, w); }
+        }
+    }
+}
+fn rt_is_ta(v as i64) as i64 {
+    if (is_ptr(v) == 1 && kind_of(v) == K_TYPED) {
+        let is i64 as k = cast(i64, cast(*Arr, v).env);
+        if (k == 9 || k == 6 || k == 2) { return v; }
+    }
+    return 0;
+}
+// A global a loop can read a typed array of numbers from without asking again: 0 if it is anything else.
+fn rt_gl_typed(key as i64) as i64 {
+    if (G_lex != 0 && shape_find(cast(*Obj, G_lex).shape, key) >= 0) { return 0; }
+    let is *Obj as g = cast(*Obj, G_global);
+    let is i64 as gi = shape_find(g.shape, key);
+    if (gi < 0 || key == S_proto) { return 0; }
+    let is i64 as v = g.slots[gi];
+    return rt_is_ta(v);
+}
+// Writing one: 1 when it could be done with nothing else happening.
+fn idx_set_slow(ov as i64, i as i64, x as f64) as void {
+    if ((ov & PTR_MASK) == 0 && ov != 0) {
+        let is i64 as kd = kind_of(ov);
+        let is *Arr as a = cast(*Arr, ov);
+        if (cast(u64, i) < cast(u64, a.len)) {
+            if (kd == K_ARR && a.frozen == 0) { a.data[i] = box_num(x); return; }
+            if (kd == K_TYPED && cast(i64, a.env) < 10) { ta_set(a, i, box_d(x)); return; }
+        }
+    }
+    rt_idx_bad = 1;
+}
+fn rt_idx_set(ov as i64, i as i64, x as f64) as void {
+    if ((ov & PTR_MASK) == 0) {
+        let is *Arr as a = cast(*Arr, ov);
+        if (a.kind == K_TYPED && cast(u64, i) < cast(u64, a.len)) {
+            let is i64 as k = cast(i64, a.env);
+            if (k == 9) { *cast(*f64, cast(i64, a.data) + i * 8) = x; return; }
+        }
+    }
+    idx_set_slow(ov, i, x);
+}
+fn idx_seti_slow(ov as i64, i as i64, x as i64) as void { idx_set_slow(ov, i, cast(f64, x)); }
+// The same with a whole number of 32 bits: what most typed arrays are filled with.
+fn rt_idx_seti(ov as i64, i as i64, x as i64) as void {
+    if ((ov & PTR_MASK) == 0) {
+        let is *Arr as a = cast(*Arr, ov);
+        if (a.kind == K_TYPED && cast(u64, i) < cast(u64, a.len)) {
+            let is i64 as k = cast(i64, a.env);
+            if (k == 6) { *cast(*i32, cast(i64, a.data) + i * 4) = cast(i32, x); return; }
+            if (k == 2) { *cast(*u8, cast(i64, a.data) + i) = cast(u8, x); return; }
+            if (k == 9) { *cast(*f64, cast(i64, a.data) + i * 8) = cast(f64, x); return; }
+        }
+    }
+    idx_seti_slow(ov, i, x);
+}
+// What a call of Array.prototype.push or pop comes to, on a plain array with room: 0 for the long way.
+let is i64 as rt_f_push with mut = 0;
+let is i64 as rt_f_pop with mut = 0;
+fn rt_push1(ov as i64, v as i64) as i64 {
+    if ((ov & PTR_MASK) == 0) {
+        let is *Arr as a = cast(*Arr, ov);
+        if (a.kind == K_ARR && a.len < a.acap && a.frozen == 0 && a.len < 1073741824) {
+            a.data[a.len] = v;
+            a.len = a.len + 1;
+            return box_i(a.len);
+        }
+    }
+    return 0;
+}
+fn rt_pop1(ov as i64) as i64 {
+    if ((ov & PTR_MASK) == 0) {
+        let is *Arr as a = cast(*Arr, ov);
+        if (a.kind == K_ARR && a.len > 0 && a.frozen == 0 && a.code == cast(*u8, 0)) {
+            a.len = a.len - 1;
+            return a.data[a.len];
+        }
+    }
+    return 0;
+}
+// arguments[k] where nothing else is ever done with arguments.
+fn arg_at_slow(k as i64, argc as i64, p0 as i64, p1 as i64, p2 as i64, p3 as i64) as i64 {
+    return rt_geti(rt_arguments(argc, p0, p1, p2, p3), k);
+}
+fn rt_arg_at(k as i64, argc as i64, p0 as i64, p1 as i64, p2 as i64, p3 as i64) as i64 {
+    if ((k >> 49) == -1) {
+        let is i64 as i = int_of(k);
+        if (i >= 0 && i < argc && i < 4) {
+            if (i == 0) { return p0; }
+            if (i == 1) { return p1; }
+            if (i == 2) { return p2; }
+            return p3;
+        }
+    }
+    return arg_at_slow(k, argc, p0, p1, p2, p3);
+}
 fn rt_geti_i(ov as i64, i as i64) as i64 {
     if ((ov & PTR_MASK) == 0) {
         let is *Arr as a = cast(*Arr, ov);
-        if (a.kind == K_ARR && cast(u64, i) < cast(u64, a.len)) { return a.data[i]; }
+        if (cast(u64, i) < cast(u64, a.len)) {
+            if (a.kind == K_ARR) { return a.data[i]; }
+            if (a.kind == K_TYPED) {
+                let is i64 as k = cast(i64, a.env);
+                if (k == 9) { return box_d(*cast(*f64, cast(i64, a.data) + i * 8)); }
+                if (k == 6) { return box_i(cast(i64, *cast(*i32, cast(i64, a.data) + i * 4))); }
+                if (k == 2) { return box_i(cast(i64, *cast(*u8, cast(i64, a.data) + i))); }
+            }
+        }
     }
     return geti_i_slow(ov, i);
 }
 fn rt_seti_i(ov as i64, i as i64, v as i64) as void {
     if ((ov & PTR_MASK) == 0) {
         let is *Arr as a = cast(*Arr, ov);
-        if (a.kind == K_ARR && cast(u64, i) < cast(u64, a.len)) { a.data[i] = v; return; }
+        if (a.kind == K_ARR && cast(u64, i) < cast(u64, a.len) && a.frozen == 0) { a.data[i] = v; return; }
     }
     seti_i_slow(ov, i, v);
 }
@@ -921,6 +1102,7 @@ fn rt_geti(ov as i64, k as i64) as i64 {
             let is i64 as i = int_of(k);
             if (i >= 0 && i < a.len) { return a.data[i]; }
         }
+        return geti_i_slow(ov, int_of(k));
     }
     return geti_slow(ov, k);
 }
@@ -950,6 +1132,7 @@ fn seti_slow(ov as i64, k as i64, v as i64) as void {
         let is i64 as i = cast(i64, d);
         if (cast(f64, i) == d && i >= 0) {
             let is *Arr as a = cast(*Arr, ov);
+            if (a.frozen != 0) { return; }
             if (a.len < i) { a.code = ARR_HOLES; }
             while (a.len <= i) { arr_push(ov, UNDEF); }
             a.data[i] = v;
@@ -963,7 +1146,7 @@ fn rt_seti(ov as i64, k as i64, v as i64) as void {
         let is *Arr as a = cast(*Arr, ov);
         if (a.kind == K_ARR) {
             let is i64 as i = int_of(k);
-            if (i >= 0 && i < a.len) { a.data[i] = v; return; }
+            if (i >= 0 && i < a.len && a.frozen == 0) { a.data[i] = v; return; }
         }
     }
     seti_slow(ov, k, v);
@@ -1311,7 +1494,10 @@ fn rt_new(f as i64, a0 as i64, a1 as i64, a2 as i64, a3 as i64) as i64 {
     rt_nt_this = t;
     rt_nt_f = f;
     rt_argc = n;
-    let is i64 as r = rt_call(f, t, a0, a1, a2, a3);
+    // Known to be a function; whichever it is asks about the stack itself, or calls back through here.
+    rt_callee = f;
+    rt_ran = rt_ran + 1;
+    let is i64 as r = call(cast(*Obj, f).code, cast(*Obj, f).env, t, a0, a1, a2, a3);
     rt_nt = was_nt;
     rt_nt_this = was_this;
     rt_nt_f = was_f;
@@ -1397,6 +1583,9 @@ fn rt_strs_init(out as *i64, n as i64, blob as *u8) as void {
 }
 // Classes.
 // A class runs only under new, or under super(), which keeps the same object.
+fn rt_super_made(m as i64, t as i64) as void {
+    if (m != t && kind_of(m) == K_ARR && cast(*Obj, m).proto == P_ARRAY && is_obj(t) == 1 && cast(*Obj, t).proto != P_ARRAY) { rt_set_proto(m, cast(*Obj, t).proto); }
+}
 fn rt_class_called(t as i64) as void {
     if (t != rt_nt_this) { rt_error("TypeError", "Class constructor cannot be invoked without 'new'"); }
 }
@@ -1411,7 +1600,7 @@ fn n_default_ctor(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) a
         rt_nt_f = e[0];
         let is i64 as r = rt_apply(e[0], t, args);
         rt_nt_f = was_f;
-        if (is_obj(r) == 1) { made = r; }
+        if (is_obj(r) == 1) { rt_super_made(r, t); made = r; }
     }
     rt_run_fields(e[1], made);
     return made;
@@ -1471,7 +1660,8 @@ fn rt_super_static(parent as i64) as i64 {
 fn rt_super_base(parent as i64) as i64 {
     if (parent == UNDEF || parent == NULLV) { return P_OBJECT; }
     let is *Obj as ho = cast(*Obj, parent);
-    let is i64 as hi = shape_find(ho.shape, lit("%home"));
+    if (S_home == 0) { S_home = lit("%home"); }
+    let is i64 as hi = shape_find(ho.shape, S_home);
     if (hi >= 0) { return cast(*Obj, ho.slots[hi]).proto; }
     return get_slow(parent, S_prototype, NOIC());
 }
@@ -1749,8 +1939,15 @@ fn rt_box_l(x as i64) as i64 {
     return box_d(cast(f64, x));
 }
 fn rt_d2i(x as f64) as i64 {
-    if (x > -2147483649.0 && x < 2147483648.0) { return cast(i64, x); }
-    return to_i32(box_d(x));
+    // Within what a 64-bit integer holds, the low 32 bits of the whole part are the answer.
+    if (x > -9000000000000000000.0 && x < 9000000000000000000.0) { return cast(i64, cast(i32, cast(i64, x))); }
+    // From its bits, with no call in the way of whatever is being kept in registers around this.
+    let is i64 as b = *cast(*i64, &x);
+    let is i64 as e = ((b >> 52) & 2047) - 1075;
+    if (e < 0 || e >= 32 || ((b >> 52) & 2047) == 2047) { return 0; }
+    let is i64 as m = ((b & 4503599627370495) | 4503599627370496) << e;
+    if (b < 0) { return cast(i64, cast(i32, 0 - m)); }
+    return cast(i64, cast(i32, m));
 }
 fn rt_modd(fa as f64, fb as f64) as f64 {
     if (fa >= 0.0 && fa < 9007199254740992.0 && fb > 0.0 && fb < 9007199254740992.0) {
@@ -2153,6 +2350,11 @@ fn rt_global_set_c(key as i64, v as i64, ic as *i64) as void {
 }
 // A global a loop may hold in a local while it runs: a plain number there, written to freely, with
 // nothing hiding it. 0 when it is anything else.
+fn rt_lc_num(v as i64, want_int as i64) as i64 {
+    if ((v & NUM_TAG) == 0) { return 0; }
+    if (want_int == 1 && (v >> 49) != -1) { return 0; }
+    return v;
+}
 fn rt_gl_num(key as i64, want_int as i64) as i64 {
     if (G_lex != 0 && shape_find(cast(*Obj, G_lex).shape, key) >= 0) { return 0; }
     let is *Obj as g = cast(*Obj, G_global);
@@ -2336,6 +2538,17 @@ fn rt_iter_next(cv as i64) as i64 {
         c.idx = c.idx + n;
         return r;
     }
+    if (is_ptr(c.next_fn) == 1 && kind_of(c.next_fn) == K_FN && cast(*Obj, c.next_fn).code == fn_ptr(n_gen_next)
+        && is_ptr(c.subject) == 1 && kind_of(c.subject) == K_OBJ && cast(i64, cast(*Obj, c.subject).code) == 1) {
+        co_raw = 1;
+        let is i64 as gv = co_resume(cast(*Co, cast(*Obj, c.subject).env), UNDEF, 0);
+        if (co_raw_done == 1) {
+            if (iter_top == cv) { iter_top = c.prev; }
+            c.mode = 3;
+            return 0;
+        }
+        return gv;
+    }
     let is i64 as r = rt_fcall(c.next_fn, c.subject, 0, UNDEF, UNDEF, UNDEF, UNDEF);
     if (rt_truthy(get_slow(r, S_done, NOIC())) == 1) {
         if (iter_top == cv) { iter_top = c.prev; }
@@ -2366,6 +2579,12 @@ fn rt_iter_to_array(v as i64) as i64 {
     return r;
 }
 fn rt_arr_spread(r as i64, v as i64) as void {
+    if (is_ptr(v) == 1 && kind_of(v) == K_ARR) {
+        let is *Arr as va = cast(*Arr, v);
+        let is i64 as i with mut = 0;
+        while (i < va.len) { arr_push(r, va.data[i]); i = i + 1; }
+        return;
+    }
     let is i64 as it = rt_iter(v);
     while (1 == 1) {
         let is i64 as x = rt_iter_next(it);
@@ -2435,11 +2654,17 @@ fn co_entry() as void {
     c.state = 3;
     co_switch(&c.sp, c.caller_sp);
 }
+let is i64 as co_raw with mut = 0;
+let is i64 as co_raw_done with mut = 0;
 fn co_resume(c as *Co, v as i64, mode as i64) as i64 {
+    // Asked for by a for-of that will only take it apart again: no object is made for it.
+    let is i64 as raw = co_raw;
+    co_raw = 0;
     if (c.state == 2) { return rt_error("TypeError", "Generator is already running"); }
     if (c.state == 3) {
         if (mode == 1) { ex.throw(v); }
         if (mode == 2) { return iter_result(v, 1); }
+        if (raw == 1) { co_raw_done = 1; return UNDEF; }
         return iter_result(UNDEF, 1);
     }
     if (c.state == 0 && mode != 0) {
@@ -2486,9 +2711,11 @@ fn co_resume(c as *Co, v as i64, mode as i64) as i64 {
         *cast(*i64, c.stack) = co_free;
         co_free = c.stack;
         if (c.threw == 1) { ex.throw(c.out); }
+        if (raw == 1) { co_raw_done = 1; return c.out; }
         return iter_result(c.out, 1);
     }
     c.state = 1;
+    if (raw == 1) { co_raw_done = 0; return c.out; }
     return iter_result(c.out, 0);
 }
 fn iter_result(v as i64, done as i64) as i64 {

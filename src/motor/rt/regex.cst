@@ -26,7 +26,13 @@ struct Rx {
     icase as i64; multi as i64; dotall as i64; global as i64; sticky as i64;
     names as i64;           // an array of [name, group]
     src as i64; flags as i64;
+    first as *u8;           // which bytes a match can start with, or 0 if that cannot be said
 }
+// x*, greedily, of one character at a time: runs ahead in one go, and gives back one at a time.
+// a: the class, or the byte. b: 0 a class, 1 a byte, 2 anything but a line end, 3 anything.
+let is i64 as RX_STAR with imut = 42;
+let is i64 as RX_BIG with imut = 1099511627776;
+let is i64 as RX_MINMARK with imut = -2000000000;
 let is *u8 as rxp with mut = cast(*u8, 0);
 let is i64 as rxn with mut = 0;
 let is i64 as rxi with mut = 0;
@@ -615,6 +621,13 @@ fn rx_repeat(at0 as i64, min as i64, max as i64, lazy as i64) as void {
         while (i < len) { rx_emit(saved[i * 3], saved[i * 3 + 1], saved[i * 3 + 2]); i = i + 1; }
         k = k + 1;
     }
+    if (max < 0 && lazy == 0 && len == 1) {
+        let is i64 as aop = saved[0];
+        if (aop == RX_CLASS) { rx_emit(RX_STAR, saved[1], 0); return; }
+        if (aop == RX_CHAR && r.icase == 0) { rx_emit(RX_STAR, saved[1], 1); return; }
+        if (aop == RX_ANY) { rx_emit(RX_STAR, 0, 2); return; }
+        if (aop == RX_ANYNL) { rx_emit(RX_STAR, 0, 3); return; }
+    }
     if (max < 0) {
         // Loop: split out or into a copy, with a check against matching nothing forever.
         let is i64 as mk = r.nmarks;
@@ -880,6 +893,10 @@ fn rt_regex_new(src as i64, flags as i64) as i64 {
     if (rxi < rxn) { rx_err("Unmatched ')'"); }
     rx_emit(RX_MATCH, 0, 0);
     rxp = sp0; rxn = sn; rxi = si; rxc = sc;
+    r.first = cast(*u8, 0);
+    let is *u8 as fset = cast(*u8, alloc(256));
+    let is *u8 as fseen = cast(*u8, alloc(r.n + 1));
+    if (rx_first(r, 0, fset, fseen) == 1) { r.first = fset; }
     let is i64 as o = obj_with(P_REGEX, root_for(P_REGEX));
     let is *Obj as ob = cast(*Obj, o);
     ob.kind = K_REGEX;
@@ -934,6 +951,41 @@ fn rx_run(r as *Rx, pc0 as i64, s as *u8, n as i64, sp0 as i64, caps as *i64, ma
         } else if (op == RX_CLASS) {
             let is i64 as cw with mut = 1;
             if (sp < n && cls_match(cast(*RxCls, a), s, sp, n, &cw) == 1) { sp = sp + cw; pc = pc + 1; } else { ok = 0; }
+        } else if (op == RX_STAR) {
+            let is i64 as from0 = sp;
+            if (b == 0) {
+                let is *RxCls as k = cast(*RxCls, a);
+                let is i64 as neg0 = k.neg;
+                let is *u8 as bits = k.bits;
+                while (sp < n) {
+                    let is i64 as c0 = cast(i64, s[sp]);
+                    if (c0 < 128) {
+                        if (((cast(i64, bits[c0 >> 3]) >> (c0 & 7)) & 1) == neg0) { break; }
+                        sp = sp + 1;
+                    } else {
+                        let is i64 as cw with mut = 1;
+                        if (cls_match(k, s, sp, n, &cw) == 0) { break; }
+                        sp = sp + cw;
+                    }
+                }
+            } else if (b == 1) {
+                while (sp < n && cast(i64, s[sp]) == a) { sp = sp + 1; }
+            } else if (b == 2) {
+                while (sp < n && cast(i64, s[sp]) != 10 && cast(i64, s[sp]) != 13) { sp = sp + cplen(cast(i64, s[sp])); }
+            } else {
+                while (sp < n) { sp = sp + cplen(cast(i64, s[sp])); }
+            }
+            if (sp > n) { sp = n; }
+            pc = pc + 1;
+            if (sp > from0) {
+                if (top + 4 >= stcap) { st = rx_grow(st, stcap, top); stcap = stcap * 2; }
+                st[top * 2] = RX_MINMARK;
+                st[top * 2 + 1] = from0;
+                top = top + 1;
+                st[top * 2] = RX_BIG + pc;
+                st[top * 2 + 1] = sp;
+                top = top + 1;
+            }
         } else if (op == RX_SPLIT) {
             if (top + 2 >= stcap) { st = rx_grow(st, stcap, top); stcap = stcap * 2; }
             st[top * 2] = pc + 1 + b;
@@ -1009,6 +1061,17 @@ fn rx_run(r as *Rx, pc0 as i64, s as *u8, n as i64, sp0 as i64, caps as *i64, ma
             while (top > 0) {
                 top = top - 1;
                 let is i64 as t0 = st[top * 2];
+                if (t0 >= RX_BIG) {
+                    // One character less of what a star took.
+                    let is i64 as low = st[(top - 1) * 2 + 1];
+                    let is i64 as v with mut = st[top * 2 + 1] - 1;
+                    while (v > low && (cast(i64, s[v]) & 192) == 128) { v = v - 1; }
+                    pc = t0 - RX_BIG;
+                    sp = v;
+                    if (v > low) { st[top * 2 + 1] = v; top = top + 1; } else { top = top - 1; }
+                    resumed = 1;
+                    break;
+                }
                 if (t0 >= 0) { pc = t0; sp = st[top * 2 + 1]; resumed = 1; break; }
                 if (t0 > -1000000) { caps[-1 - t0] = st[top * 2 + 1]; }
                 else { marks[-1000000 - t0] = st[top * 2 + 1]; }
@@ -1023,6 +1086,41 @@ fn rx_run(r as *Rx, pc0 as i64, s as *u8, n as i64, sp0 as i64, caps as *i64, ma
     } else { syscall(11, st, stcap * 16); }
     return res;
 }
+// Every byte a match could start with, if every way through has to take one.
+fn rx_first(r as *Rx, pc as i64, set as *u8, seen as *u8) as i64 {
+    if (cast(i64, seen[pc]) == 1) { return 1; }
+    seen[pc] = cast(u8, 1);
+    let is i64 as op = r.code[pc * 3];
+    let is i64 as a = r.code[pc * 3 + 1];
+    let is i64 as b = r.code[pc * 3 + 2];
+    if (op == RX_SAVE || op == RX_MARK || op == RX_CHECK) { return rx_first(r, pc + 1, set, seen); }
+    if (op == RX_JMP) { return rx_first(r, pc + 1 + a, set, seen); }
+    if (op == RX_SPLIT) {
+        if (rx_first(r, pc + 1 + a, set, seen) == 0) { return 0; }
+        return rx_first(r, pc + 1 + b, set, seen);
+    }
+    if (op == RX_CHAR) {
+        if (r.icase == 1) { return 0; }
+        set[a & 255] = cast(u8, 1);
+        return 1;
+    }
+    if (op == RX_CLASS || (op == RX_STAR && b == 0)) {
+        let is *RxCls as k = cast(*RxCls, a);
+        let is i64 as c with mut = 0;
+        while (c < 128) {
+            if (cls_has(k, c) != k.neg) { set[c] = cast(u8, 1); }
+            c = c + 1;
+        }
+        while (c < 256) { set[c] = cast(u8, 1); c = c + 1; }
+        if (op == RX_STAR) { return rx_first(r, pc + 1, set, seen); }
+        return 1;
+    }
+    if (op == RX_STAR && b == 1) {
+        set[a & 255] = cast(u8, 1);
+        return rx_first(r, pc + 1, set, seen);
+    }
+    return 0;
+}
 fn rx_of(v as i64) as *Rx {
     if (is_ptr(v) == 0 || kind_of(v) != K_REGEX) { rt_error("TypeError", "not a regular expression"); }
     return cast(*Rx, cast(*Obj, v).env);
@@ -1032,7 +1130,13 @@ fn rx_search(r as *Rx, s as *Str, from as i64, caps as *i64, sticky as i64) as i
     let is i64 as nc = (r.ngroups + 1) * 2;
     let is *i64 as marks = cast(*i64, alloc((r.nmarks + 1) * 8));
     let is i64 as at0 with mut = from;
+    let is *u8 as first = r.first;
     while (at0 <= s.len) {
+        if (cast(i64, first) != 0 && sticky == 0) {
+            // Nothing can begin on most of what is there, so nothing need be set up to find that out.
+            while (at0 < s.len && (first[cast(i64, s.bytes[at0])] == cast(u8, 0) || (cast(i64, s.bytes[at0]) & 192) == 128)) { at0 = at0 + 1; }
+            if (at0 >= s.len) { return 0; }
+        }
         let is i64 as i with mut = 0;
         while (i < nc) { caps[i] = -1; i = i + 1; }
         i = 0;
@@ -1410,7 +1514,8 @@ fn rt_init() as void {
     def_n(G_Math, "min", fn_ptr(n_min)); def_n(G_Math, "max", fn_ptr(n_max)); def_n(G_Math, "imul", fn_ptr(n_imul));
     def_n(G_Math, "clz32", fn_ptr(n_clz32)); def_n(G_Math, "random", fn_ptr(n_random));
 
-    def_n(P_ARRAY, "push", fn_ptr(n_push)); def_n(P_ARRAY, "pop", fn_ptr(n_pop)); def_n(P_ARRAY, "shift", fn_ptr(n_shift));
+    def_n(P_ARRAY, "push", fn_ptr(n_push)); def_n(P_ARRAY, "pop", fn_ptr(n_pop));
+    rt_f_push = get_slow(P_ARRAY, lit("push"), NOIC()); rt_f_pop = get_slow(P_ARRAY, lit("pop"), NOIC()); def_n(P_ARRAY, "shift", fn_ptr(n_shift));
     def_n(P_ARRAY, "unshift", fn_ptr(n_unshift)); def_n(P_ARRAY, "slice", fn_ptr(n_arr_slice)); def_n(P_ARRAY, "splice", fn_ptr(n_splice));
     def_n(P_ARRAY, "concat", fn_ptr(n_concat)); def_n(P_ARRAY, "indexOf", fn_ptr(n_index_of)); def_n(P_ARRAY, "join", fn_ptr(n_join));
     def_n(P_ARRAY, "toString", fn_ptr(n_arr_tostring));
@@ -1483,6 +1588,9 @@ fn rt_init() as void {
     let is i64 as g = G_global;
     def_n(g, "Proxy", fn_ptr(n_proxy));
     def_n(g, "__gcInfo", fn_ptr(n_gc_info));
+    def_n(g, "__jfast", fn_ptr(n_jfast)); def_n(g, "__jparse", fn_ptr(n_jparse));
+    def_n(g, "__asort", fn_ptr(n_asort)); def_n(g, "__areal", fn_ptr(n_areal));
+    rt_nan_d = math.nan();
     def_n(g, "__afn", fn_ptr(n_afn)); def_n(g, "__aeach", fn_ptr(n_aeach)); def_n(g, "__amap", fn_ptr(n_amap));
     def_n(g, "__afilter", fn_ptr(n_afilter)); def_n(g, "__areduce", fn_ptr(n_areduce)); def_n(g, "__asome", fn_ptr(n_asome));
     def_n(g, "__hnew", fn_ptr(n_hnew)); def_n(g, "__hget", fn_ptr(n_hget)); def_n(g, "__hset", fn_ptr(n_hset)); def_n(g, "__hdel", fn_ptr(n_hdel));
