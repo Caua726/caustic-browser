@@ -98,9 +98,8 @@ fn h_query(root as i64, s as i64, sl as i64) as i64 {
     }
     return 0;
 }
-// With CAUSTIC_JS_TRACE: a file of script, named by CAUSTIC_JS_INJECT, that every page runs first.
+// A file of script, named by CAUSTIC_JS_INJECT, that every page runs first.
 fn h_inject(out as i64) as i64 {
-    if (env.getenv("CAUSTIC_JS_TRACE") == null) { return 0; }
     let is *u8 as path = env.getenv("CAUSTIC_JS_INJECT");
     if (path == null) { return 0; }
     let is i64 as fd = syscall(2, path, 0, 0);
@@ -936,7 +935,7 @@ fn _compile_here(bundle as *u8, text as *u8, n as i64, opt as *u8, out as *u8, l
         let is *u8 as lk = image.resolve(&im, "motor_link_to");
         if (cast(i64, lk) != 0) { call(lk, cast(i64, link_to)); }
     }
-    av[9] = cast(*u8, 0);
+    av[9] = env.getenv("CAUSTIC_JS_CFLAG");
     av[10] = cast(*u8, 0);
     let is [4096]u8 as obj;
     let is i64 as ol with mut = 0;
@@ -1000,7 +999,7 @@ fn _eval_error(s as *u8) as void {
 // the way out, the module's four functions, or the error text; and 1 if it has not run before.
 // Most the compiled scripts may take on disk. A script's files go together, oldest first, and a
 // script that was thrown away is simply compiled again.
-let is i64 as CACHE_LIMIT with imut = 1073741824;
+let is i64 as CACHE_LIMIT with imut = 3221225472;
 let is i64 as CACHE_GROUPS with imut = 16384;
 let is i64 as cache_trimmed with mut = 0;
 fn _key_len(name as *u8) as i64 {
@@ -1065,6 +1064,15 @@ fn _for_each_cached(dir as *u8, table as *i64, ngroups as *i64, unlink_key as *u
 fn _cache_trim(dir as *u8) as void {
     if (cache_trimmed == 1) { return; }
     cache_trimmed = 1;
+    // Going through a full cache takes a while, and nothing is waiting for it: a process of its own,
+    // at the lowest priority, that nobody has to wait for either.
+    let is i64 as pid = syscall(57);
+    if (pid != 0) {
+        if (pid > 0) { let is i32 as st with mut = 0; syscall(61, pid, cast(i64, &st), 0, 0); }
+        return;
+    }
+    if (syscall(57) != 0) { syscall(231, 0); }
+    syscall(141, 0, 0, 19);
     let is *i64 as table = cast(*i64, syscall(9, 0, CACHE_GROUPS * 48, 3, 34, -1, 0));
     let is i64 as n with mut = 0;
     let is i64 as total with mut = _for_each_cached(dir, table, &n, cast(*u8, 0), 0);
@@ -1083,7 +1091,7 @@ fn _cache_trim(dir as *u8) as void {
         n = 0;
         total = _for_each_cached(dir, table, &n, cast(*u8, 0), 0);
     }
-    syscall(11, table, CACHE_GROUPS * 48);
+    syscall(231, 0);
 }
 // A piece of a very big script: where its text was left, by the script's own hash.
 fn _piece_path(to as *u8, cache as *u8, hash as i64, k as i64) as void {
@@ -1298,8 +1306,97 @@ fn _pieces_ahead(bundle as *u8, rt as *u8, rn as i64, cache as *u8, script as i6
     }
     syscall(231, 0);
 }
+// The runtime as a unit at -O0 needs it: every function the image has reduced to what it is called,
+// since no body of one is ever read then. It is most of what compiling a small unit takes.
+let is *u8 as _rtd_p with mut = cast(*u8, 0);
+let is i64 as _rtd_n with mut = 0;
+fn _rt_decls(rt as *u8, rn as i64, im as *image.Image) as void {
+    if (_rtd_n != 0) { return; }
+    let is *u8 as out = cast(*u8, syscall(9, 0, rn + 1, 3, 34, -1, 0));
+    let is i64 as w with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < rn) {
+        let is i64 as e with mut = i;
+        while (e < rn && rt[e] != 10) { e = e + 1; }
+        // This line, and if it is a function that goes on, up to its closing line.
+        let is i64 as end with mut = e;
+        let is i64 as stub with mut = 0;
+        let is i64 as brace with mut = 0;
+        let is i64 as close with mut = 0;
+        let is i64 as ret_at with mut = 0;
+        let is i64 as ret_end with mut = 0;
+        if (e - i > 3 && rt[i] == 102 && rt[i + 1] == 110 && rt[i + 2] == 32) {
+            let is i64 as q with mut = i + 3;
+            let is i64 as depth with mut = 0;
+            while (q < e && (depth > 0 || rt[q] != 123)) {
+                if (rt[q] == 40) { depth = depth + 1; }
+                if (rt[q] == 41) { depth = depth - 1; close = q; }
+                q = q + 1;
+            }
+            if (q < e && close != 0) {
+                brace = q;
+                // What it returns, without anything that follows that.
+                if (rt[close + 1] == 32 && rt[close + 2] == 97 && rt[close + 3] == 115 && rt[close + 4] == 32) {
+                    ret_at = close + 5;
+                    ret_end = ret_at;
+                    while (ret_end < brace && rt[ret_end] != 32) { ret_end = ret_end + 1; }
+                }
+                let is [256]u8 as nm;
+                let is i64 as nl with mut = 0;
+                let is i64 as np with mut = i + 3;
+                while (rt[np] != 40 && nl < 255) { nm[nl] = rt[np]; nl = nl + 1; np = np + 1; }
+                nm[nl] = 0;
+                if (ret_at != 0 && cast(i64, image.resolve(im, cast(*u8, &nm))) != 0) { stub = 1; }
+                if (stub == 1) {
+                    // To the brace that closes it, past strings and comments.
+                    let is i64 as l with mut = brace;
+                    let is i64 as open with mut = 0;
+                    while (l < rn) {
+                        let is u8 as ch = rt[l];
+                        if (ch == 34 || ch == 39) {
+                            l = l + 1;
+                            while (l < rn && rt[l] != ch) { if (rt[l] == 92) { l = l + 1; } l = l + 1; }
+                        } else if (ch == 47 && rt[l + 1] == 47) {
+                            while (l < rn && rt[l] != 10) { l = l + 1; }
+                            continue;
+                        } else if (ch == 123) {
+                            open = open + 1;
+                        } else if (ch == 125) {
+                            open = open - 1;
+                            if (open == 0) { break; }
+                        }
+                        l = l + 1;
+                    }
+                    end = l + 1;
+                    while (end < rn && rt[end] != 10) { end = end + 1; }
+                }
+            }
+        }
+        if (stub == 1) {
+            let is i64 as k with mut = i;
+            while (k < ret_end) { out[w] = rt[k]; w = w + 1; k = k + 1; }
+            let is i64 as is_void = cast(i64, ret_end - ret_at == 4 && rt[ret_at] == 118 && rt[ret_at + 1] == 111);
+            if (is_void == 1) {
+                out[w] = 32; out[w + 1] = 123; out[w + 2] = 32; out[w + 3] = 125; w = w + 4;
+            } else {
+                w = _cat(out, w, " { return cast(");
+                k = ret_at;
+                while (k < ret_end) { out[w] = rt[k]; w = w + 1; k = k + 1; }
+                w = _cat(out, w, ", 0); }");
+            }
+        } else {
+            let is i64 as k with mut = i;
+            while (k < end) { out[w] = rt[k]; w = w + 1; k = k + 1; }
+        }
+        out[w] = 10;
+        w = w + 1;
+        i = end + 1;
+    }
+    _rtd_p = out;
+    _rtd_n = w;
+}
 // The script size from which its functions are compiled when first called.
-let is i64 as LAZY_SCRIPT with imut = 262144;
+let is i64 as LAZY_SCRIPT with imut = 16384;
 fn _eval_work(info as *i64) as i64 {
     let is *u8 as source with mut = cast(*u8, info[0]);
     let is i64 as n with mut = info[1];
@@ -1431,24 +1528,28 @@ fn _eval_work(info as *i64) as i64 {
         // A very big script is rarely hot all over, and the wait for it is the first thing seen.
         // Most scripts are small, and small ones are worth every optimization there is.
         let is *u8 as eval_opt with mut = "-O2";
-        if (n > 65536) { eval_opt = "-O1"; }
-        if (n > 262144 || piece == 1) { eval_opt = "-O0"; }
+        if (n > LAZY_SCRIPT || piece == 1) { eval_opt = "-O0"; }
         let is *u8 as unit_opt = env.getenv("CAUSTIC_JS_UNIT_OPT");
         if (unit_opt != null && unit_opt[0] != 0 && eval_opt[2] != 48) { eval_opt = unit_opt; }
         let is [700]u8 as tmp;
         let is i64 as ta with mut = _cat(cast(*u8, &tmp), 0, cast(*u8, &obj));
         ta = _cat(cast(*u8, &tmp), ta, ".building-");
         ta = _itoa(cast(*u8, &tmp), ta, syscall(39));
-        let is *u8 as text = cast(*u8, syscall(9, 0, rn + gn + 1, 3, 34, -1, 0));
+        // Without optimizing nothing is read of a body the image has.
+        let is *u8 as use_rt with mut = rt;
+        let is i64 as use_n with mut = rn;
+        if (eval_opt[2] == 48 || pieces_to_go > 0) { _rt_decls(rt, rn, &lp.im); }
+        if (eval_opt[2] == 48) { use_rt = _rtd_p; use_n = _rtd_n; }
+        let is *u8 as text = cast(*u8, syscall(9, 0, use_n + gn + 1, 3, 34, -1, 0));
         i = 0;
-        while (i < rn) { text[i] = rt[i]; i = i + 1; }
+        while (i < use_n) { text[i] = use_rt[i]; i = i + 1; }
         i = 0;
-        while (i < gn) { text[rn + i] = gtext[i]; i = i + 1; }
+        while (i < gn) { text[use_n + i] = gtext[i]; i = i + 1; }
         jsc.release();
         let is i64 as t_c = _now_us();
-        if (pieces_to_go > 0) { _pieces_ahead(bundle, rt, rn, cast(*u8, &cache), h, pieces_to_go, piece_runs, cast(*u8, &lp.path)); }
-        let is i32 as rc = _compile(bundle, text, rn + gn, eval_opt, cast(*u8, &tmp), cast(*u8, &lp.path));
-        syscall(11, text, rn + gn + 1);
+        if (pieces_to_go > 0) { _pieces_ahead(bundle, _rtd_p, _rtd_n, cast(*u8, &cache), h, pieces_to_go, piece_runs, cast(*u8, &lp.path)); }
+        let is i32 as rc = _compile(bundle, text, use_n + gn, eval_opt, cast(*u8, &tmp), cast(*u8, &lp.path));
+        syscall(11, text, use_n + gn + 1);
         if (piece == 1) { syscall(87, &claim); }
         if (rc != 0) { io.write_str(2, "js: eval: the compiler refused the text\n"); return 0; }
         if (env.getenv("CAUSTIC_JS_TIMES") != null) {

@@ -1,2 +1,2 @@
 if(typeof __injectText==="function"){var __it=__injectText();if(__it!==undefined)(0,eval)(__it)}
-(function(){if(typeof __runScriptSlot!=="function")return;for(var i=0;;i++){var r;try{r=__runScriptSlot(i)}catch(e){__reportUncaught(e);continue}if(r===false)break}__curSet(-1)})();
+(function(){if(typeof __runScriptSlot!=="function")return;var i=0,h=0,T=setTimeout,N=Date.now;function go(){var t=N();for(;;){var r;try{r=__runScriptSlot(i++)}catch(e){__reportUncaught(e);r=0}if(r===false)break;if(N()-t>=30){__curSet(-1);if(!h){h=1;__holdReady(true)}T(go,0);return}}__curSet(-1);if(h)__holdReady(false)}go()})();

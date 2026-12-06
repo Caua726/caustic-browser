@@ -133,6 +133,7 @@ struct Page {
     js_vh         as f64;
     js_done       as i64;
     scripts_ran   as i64;
+    scripts_wait  as i64;       // all here, and they run after the page has been shown
     ua_sheet      as *sh.Sheet;
     in_scripts    as i64;
     win_fired     as i64;
@@ -857,6 +858,7 @@ fn _start_document(p as *Page) as void {
     p.js_vh = 0.0;
     p.js_done = 0;
     p.scripts_ran = 0;
+    p.scripts_wait = 0;
     p.in_scripts = 0;
     p.win_fired = 0;
     p.win_since = 0;
@@ -1278,25 +1280,21 @@ fn _run_scripts(p as *Page) as void {
     if (p.js_dispatch != 0) { p.js_next = jshost.last_next; p.js_tick = jshost.last_tick; p.js_msg = jshost.last_msg; p.js_script = jshost.last_script; p.js_done = jshost.last_done; }
 }
 
+// What has come is shown as soon as its sheets are in, and scripts run after that: a page does not
+// stay blank because its scripts are big or are still on their way.
 fn _all_in(p as *Page) as void {
-    if (p.sheets_out != 0 || p.scripts_out != 0 || p.loaded == 1) { return; }
-    if (p.scripts_ran == 0) {
-        p.scripts_ran = 1;
-        p.win_since = time.now_ms();
-        p.in_scripts = 1;
-        _run_scripts(p);
-        p.in_scripts = 0;
-        _js_sheets(p);
-        // A script measured something, so the page was styled for it while they ran.
-        if (p.loaded == 1) {
-            if (jshost.dirty == 1) { _style_again(p, p.engine.vw, p.engine.vh); }
-            if (jshost.dirty != 0) { p.dirty = 1; _load_images(p); }
-            _img_fire(p);
-            return;
-        }
-        if (p.sheets_out != 0) { return; }
-    }
-    _sheets_in(p);
+    if (p.sheets_out != 0) { return; }
+    if (p.scripts_first == null) { p.scripts_ran = 1; }
+    if (p.loaded == 0) { _sheets_in(p); }
+    if (p.scripts_ran == 0 && p.scripts_out == 0) { p.scripts_wait = 1; }
+}
+fn _scripts_go(p as *Page) as void {
+    p.scripts_wait = 0;
+    p.scripts_ran = 1;
+    p.win_since = time.now_ms();
+    p.in_scripts = 1;
+    _run_scripts(p);
+    p.in_scripts = 0;
 }
 
 // A script asks where something is before the page has been styled: style it now.
@@ -1898,6 +1896,8 @@ fn js_on(p as *Page) as i64 { return cast(i64, p.js_dispatch != 0); }
 // How long until the page's next timer, in ms, or -1.
 // When something is next due here or in a frame, in ms, or -1.
 fn js_wait(p as *Page) as i64 {
+    // One beat, so that what is about to be shown gets to the screen first.
+    if (p.scripts_wait == 1) { return 1; }
     let is i64 as w with mut = jshost.next_timer(p.js_next);
     if (_msg_ready(p) == 1) { return 0; }
     if (_win_ready(p) == 1) { return 0; }
@@ -1920,6 +1920,7 @@ fn js_step(p as *Page) as i64 {
     let is i64 as r with mut = 0;
     _js_own(p);
     jshost.dirty = 0;
+    if (p.scripts_wait == 1) { _scripts_go(p); _js_own(p); }
     _window_load(p);
     if (p.js_dispatch != 0 && p.vw > 0.0 && (p.vw != p.js_vw || p.vh != p.js_vh)) {
         let is i64 as told = cast(i64, p.js_vw > 0.0);
@@ -1974,7 +1975,7 @@ fn settled(p as *Page) as i64 {
         fr = fr.next;
     }
     if (p.loaded == 0 || p.sheets_out != 0 || p.scripts_out != 0 || p.images_out != 0 || p.fetches_out != 0) { return 0; }
-    if (p.js_dispatch != 0 && p.win_fired == 0) { return 0; }
+    if (p.scripts_ran == 0 || (p.js_dispatch != 0 && p.win_fired == 0)) { return 0; }
     return 1;
 }
 
@@ -2482,7 +2483,7 @@ fn frame_of(p as *Page, n as *dom.Node) as *Frame {
 }
 fn _frame_loaded(fr as *Frame) as i64 {
     let is *Page as c = fr.pg;
-    if (c.js_dispatch != 0 && c.win_fired == 0) { return 0; }
+    if (c.scripts_ran == 0 || (c.js_dispatch != 0 && c.win_fired == 0)) { return 0; }
     if (fr.synth == 1 || c.loaded == 0 || c.sheets_out != 0 || c.scripts_out != 0 || c.images_out != 0) { return 0; }
     return 1;
 }
