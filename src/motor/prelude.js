@@ -249,7 +249,7 @@ var H={get:function(t,k,r){if(typeof k==="string"&&k.length&&k.charCodeAt(0)>=48
 __def(globalThis,"__ClassList",function(el){var t=Object.create(P);__def(t,"__el",el);return new Proxy(t,H)})})();
 globalThis.Image=function(w,h){var e=document.createElement("img");if(w!==undefined)e.width=w;if(h!==undefined)e.height=h;return e};
 globalThis.reportError=function(e){console.error("Uncaught",e)};
-var __eval0=eval;Object.defineProperty(globalThis,"__evalIn",{value:function(c,t){if(globalThis.eval!==__eval0)return globalThis.eval(c);if(typeof c!=="string")return c;var s=Object.create(null);for(var i=0;i<t.length;i+=3)Object.defineProperty(s,t[i],{get:t[i+1],set:t[i+2],configurable:true});return __evalWith(c,s)},writable:true,configurable:true,enumerable:false});
+var __eval0=eval;Object.defineProperty(globalThis,"__evalIn",{value:function(c,t,u){if(globalThis.eval!==__eval0)return globalThis.eval(c);if(typeof c!=="string")return c;var s=Object.create(u===undefined?null:u);for(var i=0;i<t.length;i+=3)Object.defineProperty(s,t[i],{get:t[i+1],set:t[i+2],configurable:true});return __evalWith(c,s)},writable:true,configurable:true,enumerable:false});
 Object.defineProperty(Proxy,"revocable",{writable:true,configurable:true,value:function revocable(t,h){var H=h;var p=new Proxy(t,new Proxy({},{get:function(_,k){if(!H)throw new TypeError("Cannot perform '"+String(k)+"' on a proxy that has been revoked");var f=H[k];return typeof f==="function"?function(){return f.apply(H,arguments)}:f}}));return{proxy:p,revoke:function(){H=null}}}});
 globalThis.CSS={supports:function(){return false},escape:function(s){return String(s)}};
 var __fetches={};
