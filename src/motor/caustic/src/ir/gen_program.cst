@@ -9,6 +9,7 @@ use "gen.cst" as g;
 use "gen_expr.cst" as ge;
 use "gen_stmt.cst" as gs;
 use "opt.cst" as opt;
+use "../codegen/dynsyms.cst" as dyns;
 
 // === eval_const_expr ===
 
@@ -447,6 +448,18 @@ fn reach_from_entry(prog as *d.IRProgram, prefix as *u8, plen as i32) as void {
     _reach_roots(prog);
 }
 
+// For a unit linked against a loaded image: nothing is reachable until reach_root says so, and
+// only what those reach is compiled at all.
+fn reach_begin(prog as *d.IRProgram) as void {
+    let is *d.IRFunction as f with mut = prog.functions;
+    while (cast(i64, f) != 0) { f.is_reachable = 0; f = f.next; }
+    let is *d.IRGlobal as gv with mut = prog.globals;
+    while (cast(i64, gv) != 0) { gv.is_reachable = 0; gv = gv.next; }
+    _reach_build_index(prog);
+}
+fn reach_root(prog as *d.IRProgram, f as *d.IRFunction) as void { mark_reachable(prog, f); }
+fn reach_end(prog as *d.IRProgram) as void { _reach_roots(prog); }
+
 fn get_string_head() as *u8 { return cast(*u8, g.string_head); }
 
 // When 1, gen_ir's per-function Phase-1 skips optimize_func and only computes the
@@ -749,6 +762,16 @@ fn gen_stream_fn(node_p as *u8) as void {
     }
 }
 
+// For a unit linked against a loaded image: what the image exports has its code there and is
+// never copied in, so no instructions are made for it. Only its text had to be read.
+let is i32 as skip_exported with mut = 0;
+fn _in_image(node as *ast.Node) as i32 {
+    if (skip_exported == 0) { return 0; }
+    if (node.asm_name_len > 0 && d.motor_hot(node.asm_name_ptr, node.asm_name_len) == 1) { return 0; }
+    if (node.asm_name_len == 0 && d.motor_hot(node.name_ptr, node.name_len) == 1) { return 0; }
+    if (node.asm_name_len > 0) { return cast(i32, dyns.dynsyms_lookup(node.asm_name_ptr, cast(i64, node.asm_name_len)) >= 0); }
+    return cast(i32, dyns.dynsyms_lookup(node.name_ptr, cast(i64, node.name_len)) >= 0);
+}
 fn gen_ir(root as *u8, no_main as i32) as *d.IRProgram {
     d.ir_alloc_init();
     g.ir_depth = g.ir_depth + 1;
@@ -820,6 +843,7 @@ fn gen_ir(root as *u8, no_main as i32) as *d.IRProgram {
             if (node.generic_param_count > 0) { node = node.next; }
             // Skip extern / no body
             else if (cast(i64, node.body) == 0) { node = node.next; }
+            else if (_in_image(node) == 1) { node = node.next; }
             else {
                 let is *d.IRFunction as func with mut = cast(*d.IRFunction, ast.nx_ir_func(node));
                 if (cast(i64, func) == 0) { func = _gen_fn(node); }

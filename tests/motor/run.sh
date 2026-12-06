@@ -208,4 +208,14 @@ sleep 0.3
 env -u WAYLAND_DISPLAY DISPLAY=:88 timeout 40 build/browser --run http://127.0.0.1:5185/ 2>/dev/null | head -n $(wc -l < tests/motor/cases/numtypes.expected) > $O/numtypes.txt
 kill $SP $XP 2>/dev/null
 if diff -q $O/numtypes.txt tests/motor/cases/numtypes.expected >/dev/null; then echo "numtypes: same as QuickJS"; else echo "numtypes: differs"; fails=$((fails+1)); fi
+# What the fast paths assume, at every place where assuming it would be wrong. What it should say came
+# from QuickJS and Node, which agree.
+mkdir -p $O/fast; sleep 1
+{ echo '<!doctype html><title>n</title><script>'; cat tests/motor/cases/fast.js; echo '</script>'; } > $O/fast/index.html
+Xvfb :88 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 & XP=$!
+build/motor/srv $O/fast 5184 & SP=$!
+sleep 0.3
+env -u WAYLAND_DISPLAY DISPLAY=:88 timeout 40 build/browser --run http://127.0.0.1:5184/ 2>/dev/null | head -n $(wc -l < tests/motor/cases/fast.expected) > $O/fast.txt
+kill $SP $XP 2>/dev/null
+if diff -q $O/fast.txt tests/motor/cases/fast.expected >/dev/null; then echo "fast: same as QuickJS"; else echo "fast: DIFFERS"; diff $O/fast.txt tests/motor/cases/fast.expected | head -10 | cut -c1-160; fails=$((fails+1)); fi
 exit $fails

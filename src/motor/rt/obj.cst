@@ -344,6 +344,17 @@ fn obj_with(proto as i64, sh as *Shape) as i64 {
     return cast(i64, o);
 }
 fn obj_new() as i64 { return obj_with(P_OBJECT, root_object); }
+// An object written out in a script: room for what it says it has. More goes where more always goes.
+fn rt_obj_n(n as i64) as i64 {
+    let is i64 as room with mut = n;
+    if (room < 2) { room = 2; }
+    if (room > INLINE_SLOTS) { return obj_with(P_OBJECT, root_object); }
+    let is *Obj as o = cast(*Obj, alloc(sizeof(Obj) + room * 8));
+    o.kind = K_OBJ; o.shape = root_object; o.proto = P_OBJECT; o.cap = room;
+    o.slots = cast(*i64, cast(i64, o) + sizeof(Obj));
+    o.kid_root = cast(*Shape, 0); o.code = cast(*u8, 0); o.env = cast(*i64, 0); o.frozen = 0;
+    return cast(i64, o);
+}
 fn fn_new(code as *u8, env as *i64) as i64 {
     let is *Obj as o = cast(*Obj, alloc(sizeof(Obj)));
     o.kind = K_FN; o.shape = root_for(P_FN); o.proto = P_FN; o.cap = 0;
@@ -512,6 +523,9 @@ fn get_slow(ov as i64, key as i64, ic as *i64) as i64 {
             if (depth == 1 && cast(i64, ic) != 0 && is_obj(ov) == 1) {
                 ic[0] = cast(i64, cast(*Obj, ov).shape); ic[1] = hi; ic[2] = pv; ic[3] = cast(i64, h.shape);
             }
+            if (depth == 2 && cast(i64, ic) != 0 && is_obj(ov) == 1 && is_ptr(start) == 1) {
+                pc_mid = start; pc_holder = pv; pc_slot = hi; pc_of = ov; pc_key = key;
+            }
             return val;
         }
         pv = h.proto;
@@ -519,6 +533,68 @@ fn get_slow(ov as i64, key as i64, ic as *i64) as i64 {
     }
     if (ov == G_global) { return named_on_window(key); }
     return UNDEF;
+}
+// What a place in the code holds is the first shape it saw. The others it meets are found here, in
+// one table for the whole runtime, kept by shape and name: shape, name, slot, the object holding it
+// and that object's shape, and the one between when it is two steps up.
+let is i64 as PC_N with imut = 4096;
+let is [28672]i64 as pc_get with mut;
+let is [16384]i64 as pc_set with mut;
+let is i64 as pc_mid with mut = 0;
+let is i64 as pc_holder with mut = 0;
+let is i64 as pc_slot with mut = 0;
+let is i64 as pc_of with mut = 0;
+let is i64 as pc_key with mut = 0;
+fn get_poly(ov as i64, key as i64, ic as *i64) as i64 {
+    if ((ov & PTR_MASK) != 0) { return get_slow(ov, key, ic); }
+    let is *Obj as o = cast(*Obj, ov);
+    let is i64 as sh = cast(i64, o.shape);
+    let is i64 as e = (((sh >> 4) ^ (key >> 4)) & (PC_N - 1)) * 7;
+    if (pc_get[e] == sh && pc_get[e + 1] == key) {
+        let is i64 as h = pc_get[e + 3];
+        // A place keeps what it saw last, if that is as near as a place can hold: code mostly stays
+        // on one shape for a while.
+        if (pc_get[e + 5] == 0 && cast(i64, ic) != 0) { ic[0] = sh; ic[1] = pc_get[e + 2]; ic[2] = h; ic[3] = pc_get[e + 4]; }
+        if (h == 0) { return o.slots[pc_get[e + 2]]; }
+        let is *Obj as ho = cast(*Obj, h);
+        if (cast(i64, ho.shape) == pc_get[e + 4]) {
+            let is i64 as m = pc_get[e + 5];
+            if (m == 0 || cast(i64, cast(*Obj, m).shape) == pc_get[e + 6]) { return ho.slots[pc_get[e + 2]]; }
+        }
+    }
+    let is [4]i64 as t with mut;
+    t[0] = 0; t[1] = 0; t[2] = 0; t[3] = 0;
+    pc_holder = 0;
+    let is i64 as r = get_slow(ov, key, cast(*i64, &t));
+    if (t[0] != 0) {
+        pc_get[e] = t[0]; pc_get[e + 1] = key; pc_get[e + 2] = t[1]; pc_get[e + 3] = t[2]; pc_get[e + 4] = t[3]; pc_get[e + 5] = 0; pc_get[e + 6] = 0;
+        if (cast(i64, ic) != 0) { ic[0] = t[0]; ic[1] = t[1]; ic[2] = t[2]; ic[3] = t[3]; }
+    } else if (pc_holder != 0 && pc_of == ov && pc_key == key && cast(i64, o.shape) == sh) {
+        // Only if it was this lookup: a getter on the way may have made others.
+        pc_get[e] = sh; pc_get[e + 1] = key; pc_get[e + 2] = pc_slot; pc_get[e + 3] = pc_holder;
+        pc_get[e + 4] = cast(i64, cast(*Obj, pc_holder).shape);
+        pc_get[e + 5] = pc_mid; pc_get[e + 6] = cast(i64, cast(*Obj, pc_mid).shape);
+    }
+    return r;
+}
+fn set_poly(ov as i64, key as i64, v as i64, ic as *i64) as void {
+    if ((ov & PTR_MASK) != 0) { set_slow(ov, key, v, ic); return; }
+    let is *Obj as o = cast(*Obj, ov);
+    let is i64 as sh = cast(i64, o.shape);
+    let is i64 as e = (((sh >> 4) ^ (key >> 4)) & (PC_N - 1)) * 4;
+    if (pc_set[e] == sh && pc_set[e + 1] == key) {
+        let is i64 as nx = pc_set[e + 3];
+        if (cast(i64, ic) != 0) { ic[0] = sh; ic[1] = pc_set[e + 2]; ic[2] = nx; }
+        if (nx == 0) { o.slots[pc_set[e + 2]] = v; return; }
+        if (pc_set[e + 2] < o.cap) { o.slots[pc_set[e + 2]] = v; o.shape = cast(*Shape, nx); return; }
+    }
+    let is [4]i64 as t with mut;
+    t[0] = 0; t[1] = 0; t[2] = 0; t[3] = 0;
+    set_slow(ov, key, v, cast(*i64, &t));
+    if (t[0] != 0) {
+        pc_set[e] = t[0]; pc_set[e + 1] = key; pc_set[e + 2] = t[1]; pc_set[e + 3] = t[2];
+        if (cast(i64, ic) != 0) { ic[0] = t[0]; ic[1] = t[1]; ic[2] = t[2]; ic[3] = t[3]; }
+    }
 }
 fn rt_get(ov as i64, key as i64, ic as *i64) as i64 {
     if ((ov & PTR_MASK) == 0) {
@@ -530,7 +606,7 @@ fn rt_get(ov as i64, key as i64, ic as *i64) as i64 {
             if (cast(i64, ho.shape) == ic[3]) { return ho.slots[ic[1]]; }
         }
     }
-    return get_slow(ov, key, ic);
+    return get_poly(ov, key, ic);
 }
 fn rt_length(ov as i64, key as i64, ic as *i64) as i64 {
     if ((ov & PTR_MASK) == 0) {
@@ -606,7 +682,7 @@ fn rt_set(ov as i64, key as i64, v as i64, ic as *i64) as void {
             if (ic[1] < o.cap) { o.slots[ic[1]] = v; o.shape = cast(*Shape, t); return; }
         }
     }
-    set_slow(ov, key, v, ic);
+    set_poly(ov, key, v, ic);
 }
 fn key_of(k as i64) as i64 {
     if (is_ptr(k) == 1) {
@@ -907,8 +983,10 @@ fn rt_def_accessor(o as i64, kv as i64, g as i64, s as i64, enumerable as i64) a
     let is i64 as key = key_of(kv);
     let is *Obj as ob = cast(*Obj, o);
     let is i64 as i = shape_find(ob.shape, key);
-    let is i64 as fl with mut = P_NONENUM;
-    if (enumerable == 1) { fl = 0; }
+    // Its own mark in the shape: where a plain value has the same name and shape, a cache would
+    // hand this out as a value.
+    let is i64 as fl with mut = P_NONENUM + P_ACC;
+    if (enumerable == 1) { fl = P_ACC; }
     if (i >= 0) {
         let is *Acc as old = acc_of(ob.slots[i]);
         if (cast(i64, old) != 0) {
@@ -974,6 +1052,17 @@ fn rt_call(f as i64, this_v as i64, a0 as i64, a1 as i64, a2 as i64, a3 as i64) 
     }
     return not_fn();
 }
+// A call from a script: the function asks about the stack itself when it starts.
+fn rt_jcall(f as i64, this_v as i64, a0 as i64, a1 as i64, a2 as i64, a3 as i64) as i64 {
+    if ((f & PTR_MASK) == 0) {
+        let is *Obj as o = cast(*Obj, f);
+        if (o.kind == K_FN) {
+            rt_callee = f;
+            return call(o.code, o.env, this_v, a0, a1, a2, a3);
+        }
+    }
+    return rt_call(f, this_v, a0, a1, a2, a3);
+}
 fn rt_fcall(f as i64, t as i64, n as i64, a0 as i64, a1 as i64, a2 as i64, a3 as i64) as i64 {
     rt_argc = n;
     return rt_call(f, t, a0, a1, a2, a3);
@@ -999,7 +1088,11 @@ fn rt_new(f as i64, a0 as i64, a1 as i64, a2 as i64, a3 as i64) as i64 {
     if (is_ptr(f) == 1 && kind_of(f) == K_PROXY) { return proxy_new(f, a0, a1, a2, a3); }
     if (is_ptr(f) == 0 || kind_of(f) != K_FN || (cast(*Obj, f).frozen & 2) != 0) { return rt_error("TypeError", "not a constructor"); }
     let is i64 as n = rt_argc;
-    let is i64 as pr = get_slow(f, S_prototype, NOIC());
+    // Its own, plain: nothing else can answer. A getter or a Proxy is another way round.
+    let is i64 as pi = shape_find(cast(*Obj, f).shape, S_prototype);
+    let is i64 as pr with mut = 0;
+    if (pi >= 0) { pr = cast(*Obj, f).slots[pi]; }
+    if (pi < 0 || cast(i64, acc_of(pr)) != 0) { pr = get_slow(f, S_prototype, NOIC()); }
     let is i64 as t = obj_with(pr, root_for(pr));
     let is i64 as was_nt = rt_nt;
     let is i64 as was_this = rt_nt_this;
@@ -1290,6 +1383,16 @@ fn parse_num(s as *Str, strict as i64) as f64 {
     while (ex0 < 0) { dv = dv * 10.0; ex0 = ex0 + 1; }
     return sign * (v / dv);
 }
+// One side of an operation whose other side is a number: a number, or it throws.
+fn rt_d_of(v as i64) as f64 {
+    if ((v & NUM_TAG) != 0) { return num_f(v); }
+    return d_slow(v);
+}
+fn d_slow(v as i64) as f64 {
+    let is i64 as p = to_prim(v, 0);
+    if (is_big(p) == 1) { rt_error("TypeError", "Cannot mix BigInt and other types, use explicit conversions"); }
+    return to_num_f(p);
+}
 fn to_num_f(v as i64) as f64 {
     if (is_int(v) == 1) { return cast(f64, int_of(v)); }
     if (is_num(v) == 1) { return unbox_d(v); }
@@ -1343,8 +1446,9 @@ fn rt_add(a as i64, b as i64) as i64 {
     if (((a & b) >> 49) == -1) {
         let is i64 as r = int_of(a) + int_of(b);
         if (r == cast(i64, cast(i32, r))) { return box_i(r); }
-        return box_d(cast(f64, r));
+        return add_slow(a, b);
     }
+    if ((a & b & NUM_TAG) != 0) { return box_d(num_f(a) + num_f(b)); }
     return add_slow(a, b);
 }
 // Both to primitives, and whether that made a BigInt of either.
@@ -1359,8 +1463,9 @@ fn rt_sub(a as i64, b as i64) as i64 {
     if (((a & b) >> 49) == -1) {
         let is i64 as r = int_of(a) - int_of(b);
         if (r == cast(i64, cast(i32, r))) { return box_i(r); }
-        return box_d(cast(f64, r));
+        return sub_slow(a, b);
     }
+    if ((a & b & NUM_TAG) != 0) { return box_d(num_f(a) - num_f(b)); }
     return sub_slow(a, b);
 }
 fn mul_slow(a as i64, b as i64) as i64 {
@@ -1375,13 +1480,18 @@ fn rt_mul(a as i64, b as i64) as i64 {
         let is i64 as x = int_of(a);
         let is i64 as y = int_of(b);
         let is i64 as r = x * y;
-        if (r == cast(i64, cast(i32, r)) && (r != 0 || (x >= 0 && y >= 0))) { return box_i(r); }
-        if (r != cast(i64, cast(i32, r))) { return box_d(cast(f64, x) * cast(f64, y)); }
+        // Zero may be -0, and past 32 bits is a double: both the long way.
+        if (r != 0 && r == cast(i64, cast(i32, r))) { return box_i(r); }
+        return mul_slow(a, b);
     }
+    if ((a & b & NUM_TAG) != 0) { return box_d(num_f(a) * num_f(b)); }
     return mul_slow(a, b);
 }
 fn rt_div(a as i64, b as i64) as i64 {
-    if ((a & b & NUM_TAG) != 0) { return box_num(to_num_f(a) / to_num_f(b)); }
+    if ((a & b & NUM_TAG) != 0) { return box_num(num_f(a) / num_f(b)); }
+    return div_slow(a, b);
+}
+fn div_slow(a as i64, b as i64) as i64 {
     let is i64 as x = to_prim(a, 0);
     let is i64 as y = to_prim(b, 0);
     if (is_big(x) == 1 || is_big(y) == 1) { return bn_bin(3, x, y); }
@@ -1489,8 +1599,11 @@ fn rt_ushr(a as i64, b as i64) as i64 {
 }
 fn rt_seq(a as i64, b as i64) as i32 {
     if (((a & b) >> 49) == -1) { if (a == b) { return 1; } return 0; }
-    if ((a & NUM_TAG) != 0 && (b & NUM_TAG) != 0) { if (to_num_f(a) == to_num_f(b)) { return 1; } return 0; }
+    if ((a & NUM_TAG) != 0 && (b & NUM_TAG) != 0) { if (num_f(a) == num_f(b)) { return 1; } return 0; }
     if (a == b) { return 1; }
+    return seq_slow(a, b);
+}
+fn seq_slow(a as i64, b as i64) as i32 {
     if (is_ptr(a) == 1 && is_ptr(b) == 1 && kind_of(a) == K_STR && kind_of(b) == K_STR) {
         return bytes_eq(cast(*Str, a), cast(*Str, b));
     }
@@ -1544,10 +1657,12 @@ fn le_slow(a0 as i64, b0 as i64) as i32 {
 }
 fn rt_lt(a as i64, b as i64) as i32 {
     if (((a & b) >> 49) == -1) { if (int_of(a) < int_of(b)) { return 1; } return 0; }
+    if ((a & b & NUM_TAG) != 0) { if (num_f(a) < num_f(b)) { return 1; } return 0; }
     return lt_slow(a, b);
 }
 fn rt_le(a as i64, b as i64) as i32 {
     if (((a & b) >> 49) == -1) { if (int_of(a) <= int_of(b)) { return 1; } return 0; }
+    if ((a & b & NUM_TAG) != 0) { if (num_f(a) <= num_f(b)) { return 1; } return 0; }
     return le_slow(a, b);
 }
 fn rt_gt(a as i64, b as i64) as i32 { return rt_lt(b, a); }
@@ -1817,6 +1932,18 @@ fn rt_global_set_c(key as i64, v as i64, ic as *i64) as void {
         if (cast(i64, o.shape) == ic[0] && o.slots[ic[1]] != TDZV) { o.slots[ic[1]] = v; return; }
     }
     rt_global_set_miss(key, v, ic);
+}
+// A global a loop may hold in a local while it runs: a plain number there, written to freely, with
+// nothing hiding it. 0 when it is anything else.
+fn rt_gl_num(key as i64, want_int as i64) as i64 {
+    if (G_lex != 0 && shape_find(cast(*Obj, G_lex).shape, key) >= 0) { return 0; }
+    let is *Obj as g = cast(*Obj, G_global);
+    let is i64 as gi = shape_find(g.shape, key);
+    if (gi < 0 || key == S_proto || (g.frozen & 1) != 0 || (shape_flags(g.shape, key) & P_RO) != 0) { return 0; }
+    let is i64 as v = g.slots[gi];
+    if ((v & NUM_TAG) == 0) { return 0; }
+    if (want_int == 1 && (v >> 49) != -1) { return 0; }
+    return v;
 }
 fn rt_global_decl(key as i64) as void {
     let is *Obj as g = cast(*Obj, G_global);

@@ -2365,6 +2365,15 @@ fn tx(n as *N) as *u8 {
         }
         return sp(fmt("cast(i64, cast(i32, % ^ -1))", tx_w(n.a), "", "", ""));
     }
+    // A number and a box: the box as a double, here, instead of boxing the number for the runtime.
+    if (t == T_D && k == E_BIN && (ty(n.a) == T_BOX || ty(n.b) == T_BOX) && (seq(n.op, "-") == 1 || seq(n.op, "*") == 1 || seq(n.op, "/") == 1 || seq(n.op, "%") == 1)) {
+        let is *u8 as da with mut = "";
+        let is *u8 as db with mut = "";
+        if (ty(n.a) == T_BOX) { da = spd(fmt("rt_d_of(%)", gx(n.a), "", "", "")); } else { da = tx_d(n.a); }
+        if (ty(n.b) == T_BOX) { db = spd(fmt("rt_d_of(%)", gx(n.b), "", "", "")); } else { db = tx_d(n.b); }
+        if (seq(n.op, "%") == 1) { return spd(fmt("rt_modd(%, %)", da, db, "", "")); }
+        return spd(fmt("% % %", da, n.op, db, ""));
+    }
     if (ty(n.a) == T_BOX || ty(n.b) == T_BOX) {
         let is *u8 as boxed = gx_plain(n);
         if (t == T_D) { return spd(fmt("to_num_f(%)", boxed, "", "", "")); }
@@ -2872,7 +2881,7 @@ fn gen_call(n as *N) as *u8 {
     let is *u8 as args = call_args(n.list);
     // For finding out what a page wanted: which name it was calling, when that is not a function.
     if (trace_calls == 1 && (c.k == E_MEM || c.k == E_ID)) { e1("rt_call_name = \"%\";\n", c.s); e1("rt_call_key = UNDEF;\n", ""); }
-    return sp(fmt("rt_call(%, %%)", f, th, args, ""));
+    return sp(fmt("rt_jcall(%, %%)", f, th, args, ""));
 }
 fn gx(n as *N) as *u8 {
     let is i64 as ok = n.k;
@@ -3124,7 +3133,10 @@ fn gx_plain(n as *N) as *u8 {
             open_env(n.scope);
             in_static = 0;
         }
-        e1("let is i64 as % = obj_new();\n", r);
+        let is i64 as nprops with mut = 0;
+        let is *N as pc with mut = n.list;
+        while (is_null(pc) == 0) { nprops = nprops + 1; pc = pc.next; }
+        e2("let is i64 as % = rt_obj_n(%);\n", r, itos(nprops));
         if (n.home == 1) { e2("% = rt_home(%);\n", var_ref(lookup_here(n.scope, "%parent")), r); }
         let is *N as x with mut = n.list;
         while (is_null(x) == 0) {
@@ -3324,6 +3336,204 @@ fn gen_try(n as *N) as void {
     }
 }
 // In the script of a very big one, the compiler is spared a hundred thousand names in one scope.
+// ── A loop at the top of a script over nothing but numbers ──
+// Its variables are properties of the global object, and nothing can see them while it runs: it
+// calls nothing, reads no property, and numbers stay numbers. So when each one holds a plain number
+// on the way in, the loop runs on locals of the kind it writes, and they are put back on the way
+// out. When one does not, the same loop runs as it always did.
+struct LG { v as *Var; next as *LG; tk as i64; wr as i64; saved as *u8; ts as i64; old_tk as i64; g as *u8; }
+let is *LG as lg_vars with mut = cast(*LG, 0);
+let is i64 as lg_active with mut = 0;
+let is i64 as lg_count with mut = 0;
+fn lg_var(name as *u8, write as i64) as *Var {
+    let is *Var as v = lookup(g_scope, name);
+    if (cast(i64, v) != 0 || cast(i64, last_prop) == 0 || last_prop.lex == 1 || last_prop.konst == 1) { return cast(*Var, 0); }
+    let is *Var as p = last_prop;
+    let is *LG as l with mut = lg_vars;
+    while (cast(i64, l) != 0) {
+        if (l.v == p) { if (write == 1) { l.wr = 1; } return p; }
+        l = l.next;
+    }
+    if (lg_count >= 32) { return cast(*Var, 0); }
+    l = cast(*LG, ja(sizeof(LG)));
+    l.v = p; l.next = lg_vars; l.tk = 1; l.wr = write;
+    lg_vars = l;
+    lg_count = lg_count + 1;
+    return p;
+}
+fn lg_write(v as *Var, e as *N) as void {
+    let is *TW as w = cast(*TW, ja(sizeof(TW)));
+    w.v = v; w.e = e; w.next = t_writes; t_writes = w;
+}
+fn lg_x(n as *N) as i64 {
+    let is i64 as k = n.k;
+    if (k == E_NUM) { return 1; }
+    if (k == E_ID) {
+        let is *Var as v = lg_var(n.s, 0);
+        if (cast(i64, v) == 0) { return 0; }
+        n.tv = v;
+        return 1;
+    }
+    if (k == E_UN) {
+        let is *u8 as o = n.op;
+        if (seq(o, "-") == 0 && seq(o, "+") == 0 && seq(o, "~") == 0 && seq(o, "!") == 0) { return 0; }
+        return lg_x(n.a);
+    }
+    if (k == E_BIN) {
+        let is *u8 as o = n.op;
+        if (is_cmp(o) == 0 && seq(o, "+") == 0 && seq(o, "-") == 0 && seq(o, "*") == 0 && seq(o, "/") == 0 && seq(o, "%") == 0
+            && seq(o, "&") == 0 && seq(o, "|") == 0 && seq(o, "^") == 0 && seq(o, "<<") == 0 && seq(o, ">>") == 0 && seq(o, ">>>") == 0) { return 0; }
+        if (lg_x(n.a) == 0) { return 0; }
+        return lg_x(n.b);
+    }
+    if (k == E_ASSIGN) {
+        let is *N as t = n.a;
+        if (t.k != E_ID) { return 0; }
+        if (lg_x(n.b) == 0) { return 0; }
+        let is *Var as v = lg_var(t.s, 1);
+        if (cast(i64, v) == 0) { return 0; }
+        t.tv = v;
+        if (seq(n.op, "=") == 1) { lg_write(v, n.b); return 1; }
+        let is *u8 as bop = dupn(n.op, slen(n.op) - 1);
+        if (seq(bop, "+") == 0 && seq(bop, "-") == 0 && seq(bop, "*") == 0 && seq(bop, "/") == 0 && seq(bop, "%") == 0
+            && seq(bop, "&") == 0 && seq(bop, "|") == 0 && seq(bop, "^") == 0 && seq(bop, "<<") == 0 && seq(bop, ">>") == 0 && seq(bop, ">>>") == 0) { return 0; }
+        let is *N as syn = nn(E_BIN);
+        syn.op = bop; syn.a = t; syn.b = n.b;
+        n.tsyn = syn;
+        lg_write(v, syn);
+        return 1;
+    }
+    if (k == E_UPD) {
+        let is *N as t = n.a;
+        if (t.k != E_ID) { return 0; }
+        let is *Var as v = lg_var(t.s, 1);
+        if (cast(i64, v) == 0) { return 0; }
+        t.tv = v;
+        let is *N as one = nn(E_NUM);
+        one.num = 1.0;
+        let is *N as syn = nn(E_BIN);
+        syn.op = "+";
+        if (seq(n.op, "--") == 1) { syn.op = "-"; }
+        syn.a = t; syn.b = one;
+        n.tsyn = syn;
+        lg_write(v, syn);
+        return 1;
+    }
+    return 0;
+}
+fn lg_s(n as *N) as i64 {
+    let is i64 as k = n.k;
+    if (k == S_EXPR) { return lg_x(n.a); }
+    if (k == S_BLOCK) {
+        let is *N as x with mut = n.list;
+        while (is_null(x) == 0) { if (lg_s(x) == 0) { return 0; } x = x.next; }
+        return 1;
+    }
+    if (k == S_VAR) {
+        if (n.flag != 0) { return 0; }
+        let is *N as d with mut = n.list;
+        while (is_null(d) == 0) {
+            if (d.b.k != E_ID) { return 0; }
+            if (is_null(d.a) == 0) {
+                if (lg_x(d.a) == 0) { return 0; }
+                let is *Var as v = lg_var(d.b.s, 1);
+                if (cast(i64, v) == 0) { return 0; }
+                d.b.tv = v;
+                lg_write(v, d.a);
+            }
+            d = d.next;
+        }
+        return 1;
+    }
+    if (k == S_IF) {
+        if (lg_x(n.a) == 0 || lg_s(n.b) == 0) { return 0; }
+        if (is_null(n.c) == 0) { return lg_s(n.c); }
+        return 1;
+    }
+    if (k == S_WHILE) { if (lg_x(n.a) == 0) { return 0; } return lg_s(n.b); }
+    if (k == S_FOR) {
+        if (is_null(n.a) == 0) {
+            if (n.a.k == S_VAR) { if (lg_s(n.a) == 0) { return 0; } }
+            else if (lg_x(n.a) == 0) { return 0; }
+        }
+        if (is_null(n.b) == 0 && lg_x(n.b) == 0) { return 0; }
+        if (is_null(n.c) == 0 && lg_x(n.c) == 0) { return 0; }
+        return lg_s(n.d);
+    }
+    return 0;
+}
+// 1 when this loop has been written, both ways.
+fn lg_try(n as *N) as i64 {
+    if (lg_active == 1 || cast(i64, g_func.parent) != 0 || with_count > 0 || with_n > 0 || eval_scoped == 1 || cast(i64, pending_label) != 0) { return 0; }
+    if (n.k != S_FOR && n.k != S_WHILE) { return 0; }
+    lg_vars = cast(*LG, 0); lg_count = 0; t_writes = cast(*TW, 0);
+    let is *Scope as old = g_scope;
+    g_scope = n.scope;
+    let is i64 as ok = lg_s(n);
+    g_scope = old;
+    if (ok == 0 || cast(i64, lg_vars) == 0) { return 0; }
+    // What each must be, the same way as a function's own variables.
+    let is *LG as l with mut = lg_vars;
+    while (cast(i64, l) != 0) { l.ts = l.v.ts; l.old_tk = l.v.tk; l.v.ts = 1; l.v.tk = 1; l = l.next; }
+    let is i64 as was_final = t_final;
+    t_final = 0;
+    t_settle();
+    t_final = was_final;
+    let is i64 as boxed with mut = 0;
+    l = lg_vars;
+    while (cast(i64, l) != 0) {
+        l.tk = l.v.tk;
+        if (l.tk == T_BOX) { boxed = 1; }
+        l.v.ts = l.ts; l.v.tk = l.old_tk;
+        l = l.next;
+    }
+    if (boxed == 1) { return 0; }
+    lg_active = 1;
+    // The first value of a for is written the ordinary way, before anything is asked of it.
+    let is *N as first = n.a;
+    let is i64 as is_for = cast(i64, n.k == S_FOR);
+    if (is_for == 1 && is_null(first) == 0) {
+        g_scope = n.scope;
+        if (first.k == S_VAR) { gs(first); } else { gx(first); }
+        g_scope = old;
+        n.a = cast(*N, 0);
+    }
+    let is *u8 as cond with mut = "1 == 1";
+    l = lg_vars;
+    while (cast(i64, l) != 0) {
+        let is i64 as want_int = cast(i64, l.tk != T_D);
+        l.g = sp(fmt("rt_gl_num(%, %)", strv(l.v.name), itos(want_int), "", ""));
+        cond = fmt("% && % != 0", cond, l.g, "", "");
+        l = l.next;
+    }
+    e1("if (%) {\n", cond);
+    l = lg_vars;
+    while (cast(i64, l) != 0) {
+        l.saved = l.v.cname;
+        l.ts = l.v.ts; l.old_tk = l.v.tk;
+        ntmp = ntmp + 1;
+        let is *u8 as nm = fmt("lg%", itos(ntmp), "", "", "");
+        if (l.tk == T_D) { e2("let is f64 as % with mut = num_f(%);\n", nm, l.g); }
+        else { e2("let is i64 as % with mut = int_of(%);\n", nm, l.g); }
+        l.v.cname = nm; l.v.prop = 0; l.v.ts = 1; l.v.tk = l.tk;
+        l = l.next;
+    }
+    t_final = 0;
+    gs(n);
+    t_final = was_final;
+    l = lg_vars;
+    while (cast(i64, l) != 0) {
+        if (l.wr == 1) { e3("rt_global_set_c(%, %, %);\n", strv(l.v.name), box_e(l.tk, l.v.cname), ic()); }
+        l.v.cname = l.saved; l.v.prop = 1; l.v.ts = l.ts; l.v.tk = l.old_tk;
+        l = l.next;
+    }
+    e0("} else {\n");
+    gs(n);
+    e0("}\n");
+    if (is_for == 1) { n.a = first; }
+    lg_active = 0;
+    return 1;
+}
 fn gs(n as *N) as void {
     if (lazy_on == 1 && cur_unit == 0) {
         e0("{\n");
@@ -3412,6 +3622,7 @@ fn gs_plain(n as *N) as void {
         after_loop(nloop);
         return;
     }
+    if ((k == S_WHILE || k == S_FOR) && lg_try(n) == 1) { return; }
     if (k == S_WHILE || k == S_FOR || k == S_DO) {
         let is *Scope as old = g_scope;
         g_scope = n.scope;
@@ -3559,6 +3770,8 @@ fn compile_func(n as *N) as *u8 {
     } else {
         e1("fn %(env as *i64, this_v as i64, p0 as i64, p1 as i64, p2 as i64, p3 as i64) as i64 {\n", fname);
     }
+    // Every call of a script comes through here, so here is where the stack is asked about.
+    e0("let is i64 as stk_here = 0;\nif (cast(i64, &stk_here) < stack_limit) { return too_deep(); }\n");
     if (f.needs_argc == 1) { e0("let is i64 as argc = rt_argc;\n"); }
     if (f.uses_nt == 1 && f.arrow == 0) { e0("let is i64 as nt_self = rt_callee;\n"); }
     if (cast(i64, f.self_var) != 0) { e0("let is i64 as self_v = rt_callee;\n"); }

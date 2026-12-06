@@ -1203,6 +1203,42 @@ fn _piece_ahead(bundle as *u8, rt as *u8, rn as i64, cache as *u8, script as i64
     }
     syscall(11, text, rn + n + 1);
 }
+// A piece that has turned out to be hot, compiled properly in a process of its own. The page goes on
+// with what it has and looks again later.
+fn _promote_ahead(bundle as *u8, rt as *u8, rn as i64, source as *u8, n as i64, obj as *u8, link_to as *u8) as void {
+    let is [720]u8 as cl;
+    _claim_path(cast(*u8, &cl), obj);
+    if (_claim_try(cast(*u8, &cl)) != 1) { return; }
+    let is i64 as slot with mut = 0 - 1;
+    let is i64 as i with mut = 0;
+    while (i < 64) {
+        if (_ahead_pids[i] != 0 && syscall(61, _ahead_pids[i], 0, 1, 0) != 0) { _ahead_pids[i] = 0; }
+        if (_ahead_pids[i] == 0 && slot < 0) { slot = i; }
+        i = i + 1;
+    }
+    if (slot < 0) { syscall(87, &cl); return; }
+    let is i64 as pid = syscall(57);
+    if (pid < 0) { syscall(87, &cl); return; }
+    if (pid > 0) { _ahead_pids[slot] = pid; return; }
+    // Here on, a process of its own, which never goes back to the page.
+    syscall(157, 1, 9);
+    syscall(141, 0, 0, 10);
+    let is *u8 as text = cast(*u8, syscall(9, 0, rn + n + 1, 3, 34, -1, 0));
+    i = 0;
+    while (i < rn) { text[i] = rt[i]; i = i + 1; }
+    i = 0;
+    while (i < n) { text[rn + i] = source[i]; i = i + 1; }
+    let is [720]u8 as tmp;
+    let is i64 as ta with mut = _cat(cast(*u8, &tmp), 0, obj);
+    ta = _cat(cast(*u8, &tmp), ta, ".building-");
+    ta = _itoa(cast(*u8, &tmp), ta, syscall(39));
+    if (_compile(bundle, text, rn + n, "-O1", cast(*u8, &tmp), link_to) == 0) {
+        _cat(cast(*u8, &tmp), ta, ".cse");
+        syscall(82, &tmp, obj);
+    }
+    syscall(87, &cl);
+    syscall(231, 0);
+}
 // How many compile beside the page: some of the machine, never all of it.
 fn _ahead_workers() as i64 {
     let is [128]i64 as mask;
@@ -1269,7 +1305,9 @@ fn _eval_work(info as *i64) as i64 {
     let is i64 as n with mut = info[1];
     let is *LoadedPage as lp = _page_of(info[2]);
     if (cast(i64, lp) == 0) { return 0; }
-    let is i64 as piece = info[8];
+    // 3: a piece again, better compiled, which is not waited for.
+    let is i64 as promote = cast(i64, info[8] == 3);
+    let is i64 as piece = info[8] - 2 * promote;
     if (piece == 1) {
         let is [512]u8 as pc;
         if (_cache_dir(cast(*u8, &pc)) == 0) { return 0; }
@@ -1293,6 +1331,7 @@ fn _eval_work(info as *i64) as i64 {
     let is *u8 as rt = pack.find(bundle, "rt.cst", &rn);
     // The same text with a function's names is another program than without them.
     let is i64 as h with mut = _text_hash(source, n) ^ (cast(i64, info[8] == 2) * 7046029254386353131);
+    if (promote == 1) { h = h ^ 4865540595714422341; }
     // What was compiled by another build of this program is not this program's.
     let is [18]i64 as self_st with mut;
     if (syscall(4, "/proc/self/exe", &self_st) == 0) { h = (h ^ self_st[11]) * 1099511628211; h = (h ^ self_st[12]) * 1099511628211; }
@@ -1324,6 +1363,10 @@ fn _eval_work(info as *i64) as i64 {
     let is [720]u8 as claim;
     _claim_path(cast(*u8, &claim), cast(*u8, &obj));
     let is i64 as must with mut = cast(i64, syscall(21, &obj, 4) != 0);
+    if (promote == 1 && must == 1) {
+        _promote_ahead(bundle, rt, rn, source, n, cast(*u8, &obj), cast(*u8, &lp.path));
+        return 0;
+    }
     if (must == 1 && piece == 1) { must = _claim(cast(*u8, &claim), cast(*u8, &obj)); }
     let is i64 as pieces_to_go with mut = 0;
     let is *u8 as piece_runs with mut = cast(*u8, 0);

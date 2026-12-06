@@ -51,6 +51,8 @@ struct CslLib {
     export_count as i64;
     arch as i64;
     ok as i64;             // 1 = loaded and validated
+    index as *i32;         // export numbers plus one, by a hash of the name; 0 is empty
+    imask as i64;
 }
 
 fn _u32(p as *u8, off as i64) as i64 {
@@ -115,6 +117,8 @@ fn csl_read(path as *u8, arch as i64, out as *CslLib) as i32 {
     out.export_count = ecount;
     out.arch = img_arch;
     out.ok = 1;
+    out.index = cast(*i32, 0);
+    out.imask = 0;
     return 0;
 }
 
@@ -142,17 +146,46 @@ fn _name_eq(a as *u8, b as *u8, b_len as i64) as i32 {
     return 1;
 }
 
-// csl_find — the vaddr this library exports `name` at, or -1. Linear: an export
-// table is a few hundred entries and this runs once per undefined symbol.
-fn csl_find(lib as *CslLib, name as *u8, name_len as i64) as i64 {
-    if (lib.ok != 1) { return 0 - 1; }
+fn _hash(name as *u8, n as i64) as i64 {
+    let is i64 as h with mut = 2166136261;
+    let is i64 as i with mut = 0;
+    while (i < n) { h = ((h ^ cast(i64, name[i])) * 16777619) & 4294967295; i = i + 1; }
+    return h;
+}
+
+fn _index(lib as *CslLib) as i32 {
+    let is i64 as slots with mut = 16;
+    while (slots < lib.export_count * 2) { slots = slots * 2; }
+    let is *u8 as m = core.mmap_anon(slots * 4);
+    if (cast(i64, m) <= 0) { return 0; }
+    lib.index = cast(*i32, m);
+    lib.imask = slots - 1;
     let is i64 as i with mut = 0;
     while (i < lib.export_count) {
         let is *u8 as nm = csl_export_name(lib, i);
         if (cast(i64, nm) != 0) {
-            if (_name_eq(nm, name, name_len) == 1) { return csl_export_vaddr(lib, i); }
+            let is i64 as n with mut = 0;
+            while (nm[n] != 0) { n = n + 1; }
+            let is i64 as at with mut = _hash(nm, n) & lib.imask;
+            while (lib.index[at] != 0) { at = (at + 1) & lib.imask; }
+            lib.index[at] = cast(i32, i + 1);
         }
         i = i + 1;
+    }
+    return 1;
+}
+
+// csl_find — the vaddr this library exports `name` at, or -1. By a table made the
+// first time: a runtime exports thousands, and every function compiled asks.
+fn csl_find(lib as *CslLib, name as *u8, name_len as i64) as i64 {
+    if (lib.ok != 1) { return 0 - 1; }
+    if (cast(i64, lib.index) == 0 && _index(lib) == 0) { return 0 - 1; }
+    let is i64 as at with mut = _hash(name, name_len) & lib.imask;
+    while (lib.index[at] != 0) {
+        let is i64 as i = cast(i64, lib.index[at]) - 1;
+        let is *u8 as nm = csl_export_name(lib, i);
+        if (cast(i64, nm) != 0 && _name_eq(nm, name, name_len) == 1) { return csl_export_vaddr(lib, i); }
+        at = (at + 1) & lib.imask;
     }
     return 0 - 1;
 }
