@@ -127,9 +127,10 @@ fn n_min(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     while (i < n) {
         let is f64 as x = to_num_f(arg_get(i, n, a, b, c, d));
         if (x != x) { return box_d(x); }
-        if (x < r) { r = x; }
+        if (x < r || (x == 0.0 && r == 0.0 && *cast(*i64, &x) != 0)) { r = x; }
         i = i + 1;
     }
+    if (r == 0.0) { return box_d(r); }
     return box_num(r);
 }
 fn n_max(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
@@ -140,9 +141,10 @@ fn n_max(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     while (i < n) {
         let is f64 as x = to_num_f(arg_get(i, n, a, b, c, d));
         if (x != x) { return box_d(x); }
-        if (x > r) { r = x; }
+        if (x > r || (x == 0.0 && r == 0.0 && *cast(*i64, &x) == 0)) { r = x; }
         i = i + 1;
     }
+    if (r == 0.0) { return box_d(r); }
     return box_num(r);
 }
 fn n_imul(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { return box_i(cast(i64, cast(i32, to_i32(a) * to_i32(b)))); }
@@ -796,10 +798,12 @@ fn n_concat(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 
     let is i64 as n = rt_argc;
     let is i64 as args = rt_rest(0, n, a, b, c, d);
     let is i64 as o = arr_new(8);
-    let is *Arr as r = arr_this(t);
     let is i64 as i with mut = 0;
-    while (i < r.len) { arr_push(o, r.data[i]); i = i + 1; }
-    if (r.code == ARR_HOLES) { cast(*Arr, o).code = ARR_HOLES; }
+    if (is_ptr(t) == 1 && kind_of(t) == K_ARR) {
+        let is *Arr as r = cast(*Arr, t);
+        while (i < r.len) { arr_push(o, r.data[i]); i = i + 1; }
+        if (r.code == ARR_HOLES) { cast(*Arr, o).code = ARR_HOLES; }
+    } else { arr_push(o, rt_this_of(t)); }
     i = 0;
     while (i < n) {
         let is i64 as x = cast(*Arr, args).data[i];
@@ -1264,6 +1268,90 @@ fn n_wm_del(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 
     shape_rebuild(o, b, 0, 0, 0);
     return TRUEV;
 }
+// Objects that take no more names, and sealed ones whose names cannot go: each gets a shape of its own, so that
+// no place remembering how to add to another object adds to these.
+fn obj_no_more(a as i64) as void {
+    let is *Obj as o = cast(*Obj, a);
+    if ((o.frozen & 32) == 0) { shape_rebuild(o, 0, 0, 0, 1); o.frozen = o.frozen | 32; }
+}
+fn n_prevent_ext(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    if (is_obj(a) == 1) { obj_no_more(a); }
+    return a;
+}
+fn n_is_ext(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    if (is_obj(a) == 0) { return FALSEV; }
+    return box_b(cast(i32, (cast(*Obj, a).frozen & 33) == 0));
+}
+fn n_seal(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    if (is_obj(a) == 0) { return a; }
+    obj_no_more(a);
+    let is *Obj as o = cast(*Obj, a);
+    let is *Arr as ks = cast(*Arr, own_keys(a, 0, 0));
+    let is i64 as i with mut = 0;
+    while (i < ks.len) {
+        let is i64 as k = ks.data[i];
+        if (shape_find(o.shape, k) >= 0) { shape_rebuild(o, 0, k, shape_flags(o.shape, k) | P_NOCONF, 0); }
+        i = i + 1;
+    }
+    let is *Arr as ys = cast(*Arr, own_keys(a, 0, 1));
+    i = 0;
+    while (i < ys.len) {
+        let is i64 as k = ys.data[i];
+        if (shape_find(o.shape, k) >= 0) { shape_rebuild(o, 0, k, shape_flags(o.shape, k) | P_NOCONF, 0); }
+        i = i + 1;
+    }
+    o.frozen = o.frozen | 64;
+    return a;
+}
+fn n_is_sealed(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    if (is_obj(a) == 0) { return TRUEV; }
+    let is *Obj as o = cast(*Obj, a);
+    if ((o.frozen & 1) != 0) { return TRUEV; }
+    if ((o.frozen & 32) == 0) { return FALSEV; }
+    let is *Arr as ks = cast(*Arr, own_keys(a, 0, 0));
+    let is i64 as i with mut = 0;
+    while (i < ks.len) {
+        if (shape_find(o.shape, ks.data[i]) >= 0 && (shape_flags(o.shape, ks.data[i]) & P_NOCONF) == 0) { return FALSEV; }
+        i = i + 1;
+    }
+    return TRUEV;
+}
+// The time zone of this machine, as the bytes of its file, for the script that reads them.
+fn n_tz_bytes(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    let is [8192]u8 as ev with mut;
+    let is [640]u8 as pth with mut;
+    let is i64 as fd0 = syscall(2, "/proc/self/environ", 0, 0);
+    let is i64 as en with mut = 0;
+    if (fd0 >= 0) { en = syscall(0, fd0, &ev, 8191); syscall(3, fd0); }
+    let is i64 as at with mut = -1;
+    let is i64 as i with mut = 0;
+    while (i + 3 < en) {
+        if ((i == 0 || ev[i - 1] == 0) && ev[i] == 84 && ev[i + 1] == 90 && ev[i + 2] == 61) { at = i + 3; break; }
+        i = i + 1;
+    }
+    let is *u8 as path with mut = "/etc/localtime";
+    if (at >= 0) {
+        if (ev[at] == 58) { at = at + 1; }
+        let is *u8 as pre = "/usr/share/zoneinfo/";
+        let is i64 as w with mut = 0;
+        while (pre[w] != 0) { pth[w] = pre[w]; w = w + 1; }
+        while (at < en && ev[at] != 0 && w < 600) { pth[w] = ev[at]; w = w + 1; at = at + 1; }
+        pth[w] = 0;
+        path = cast(*u8, &pth);
+    }
+    let is i64 as fd = syscall(2, path, 0, 0);
+    if (fd < 0) { return NULLV; }
+    let is i64 as cap = 262144;
+    let is *u8 as buf = cast(*u8, os_map(cap));
+    let is i64 as n = syscall(0, fd, buf, cap);
+    syscall(3, fd);
+    if (n <= 0) { syscall(11, buf, cap); return NULLV; }
+    let is i64 as r = arr_new(n);
+    i = 0;
+    while (i < n) { arr_push(r, box_i(cast(i64, buf[i]))); i = i + 1; }
+    syscall(11, buf, cap);
+    return r;
+}
 fn n_hide_internals(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     gl_internal_n = cast(*Obj, G_global).shape.count;
     return UNDEF;
@@ -1612,7 +1700,10 @@ fn n_fn_bind(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64
     env[0] = t;
     env[1] = a;
     env[2] = rt_rest(1, n, a, b, c, d);
-    return fn_new(fn_ptr(n_bound), env);
+    let is i64 as bf = fn_new(fn_ptr(n_bound), env);
+    // It has no prototype of its own to give out: new goes to what it holds.
+    cast(*Obj, bf).frozen = cast(*Obj, bf).frozen | 4;
+    return bf;
 }
 // Names and lengths of functions, in a table the generated code fills the first time anyone asks.
 let is i64 as nm_tab with mut = 0;

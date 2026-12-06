@@ -6,6 +6,8 @@ cd "$(dirname "$0")/../.."; O=build/motor/test; mkdir -p $O
 export CAUSTIC_PROFILE="$PWD/$O/profile"; rm -rf "$CAUSTIC_PROFILE"
 caustic -q -O1 tests/motor/srv.cst -o build/motor/srv 2>/dev/null || exit 1
 fails=0
+# What it is compared with was written in UTC.
+export TZ=UTC
 Xvfb :88 -screen 0 1280x800x24 >/dev/null 2>&1 & XP=$!
 build/motor/srv tests/motor/dom 5196 & SP=$!
 sleep 0.5

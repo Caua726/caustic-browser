@@ -901,7 +901,7 @@ fn rt_regex_new(src as i64, flags as i64) as i64 {
     let is *Obj as ob = cast(*Obj, o);
     ob.kind = K_REGEX;
     ob.env = cast(*i64, r);
-    obj_add(ob, S_lastIndex, box_i(0));
+    obj_add_flags(ob, S_lastIndex, box_i(0), P_NONENUM | P_NOCONF);
     return o;
 }
 fn word_at(s as *u8, n as i64, i as i64) as i64 {
@@ -1217,7 +1217,37 @@ fn n_re_tostring(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as
     let is *Rx as r = rx_of(t);
     return str_concat(str_concat(str_concat(lit("/"), r.src), lit("/")), r.flags);
 }
-fn n_re_source(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { return rx_of(t).src; }
+fn n_re_source(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    // As it could be written between slashes.
+    let is *Str as src = cast(*Str, rx_of(t).src);
+    if (src.len == 0) { return lit("(?:)"); }
+    let is i64 as i with mut = 0;
+    let is i64 as cls with mut = 0;
+    let is i64 as need with mut = 0;
+    while (i < src.len) {
+        let is i64 as ch = cast(i64, src.bytes[i]);
+        if (ch == 92) { i = i + 2; continue; }
+        if (ch == 91) { cls = 1; } else if (ch == 93) { cls = 0; }
+        if ((ch == 47 && cls == 0) || ch == 10 || ch == 13) { need = 1; break; }
+        i = i + 1;
+    }
+    if (need == 0) { return rx_of(t).src; }
+    let is *u8 as out = cast(*u8, alloc(src.len * 2 + 1));
+    let is i64 as w with mut = 0;
+    i = 0;
+    cls = 0;
+    while (i < src.len) {
+        let is i64 as ch = cast(i64, src.bytes[i]);
+        if (ch == 92 && i + 1 < src.len) { out[w] = src.bytes[i]; out[w + 1] = src.bytes[i + 1]; w = w + 2; i = i + 2; continue; }
+        if (ch == 91) { cls = 1; } else if (ch == 93) { cls = 0; }
+        if (ch == 47 && cls == 0) { out[w] = cast(u8, 92); out[w + 1] = cast(u8, 47); w = w + 2; }
+        else if (ch == 10) { out[w] = cast(u8, 92); out[w + 1] = cast(u8, 110); w = w + 2; }
+        else if (ch == 13) { out[w] = cast(u8, 92); out[w + 1] = cast(u8, 114); w = w + 2; }
+        else { out[w] = src.bytes[i]; w = w + 1; }
+        i = i + 1;
+    }
+    return str_new(cast(i64, out), w);
+}
 fn re_flag(t as i64, name as *u8, out as i64, ch as *u8) as i64 {
     if (rt_truthy(get_slow(t, lit(name), NOIC())) == 1) { return str_concat(out, lit(ch)); }
     return out;
@@ -1533,7 +1563,7 @@ fn rt_init() as void {
     def_n(G_Object, "getPrototypeOf", fn_ptr(n_get_proto)); def_n(G_Object, "setPrototypeOf", fn_ptr(n_set_proto));
     def_n(G_Object, "defineProperty", fn_ptr(n_define_property)); def_n(G_Object, "defineProperties", fn_ptr(n_define_properties));
     def_n(G_Object, "getOwnPropertyDescriptor", fn_ptr(n_get_own_desc)); def_n(G_Object, "freeze", fn_ptr(n_freeze));
-    def_n(G_Object, "isFrozen", fn_ptr(n_is_frozen)); def_n(G_Object, "seal", fn_ptr(n_value_first)); def_n(G_Object, "preventExtensions", fn_ptr(n_value_first));
+    def_n(G_Object, "isFrozen", fn_ptr(n_is_frozen)); def_n(G_Object, "seal", fn_ptr(n_seal)); def_n(G_Object, "preventExtensions", fn_ptr(n_prevent_ext)); def_n(G_Object, "isExtensible", fn_ptr(n_is_ext)); def_n(G_Object, "isSealed", fn_ptr(n_is_sealed)); def_n(G_global, "__tzBytes", fn_ptr(n_tz_bytes));
     def_n(G_Object, "is", fn_ptr(n_is)); def_n(G_Object, "hasOwn", fn_ptr(n_object_has_own));
     def_n(P_OBJECT, "hasOwnProperty", fn_ptr(n_has_own)); def_n(P_OBJECT, "propertyIsEnumerable", fn_ptr(n_prop_is_enum));
     def_n(P_OBJECT, "isPrototypeOf", fn_ptr(n_is_proto_of)); def_n(P_OBJECT, "toString", fn_ptr(n_obj_tostring));

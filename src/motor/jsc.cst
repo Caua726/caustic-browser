@@ -1555,13 +1555,27 @@ fn walk_kids(n as *N, fp as *u8, sc as *Scope, f as *Func, lp as i64) as void {
     let is *N as x with mut = n.list;
     while (is_null(x) == 0) { call(fp, x, sc, f, lp); x = x.next; }
 }
+// A function declared in a block, outside strict code, is also a var of the function around it, which
+// takes its value when the block begins.
+let is i64 as hv_depth with mut = 0;
 fn hoist_vars(n as *N, sc as *Scope, f as *Func, lp as i64) as void {
     if (n.k == E_FN || n.k == E_CLASS) { return; }
     if (n.k == S_VAR && n.flag == 0) {
         let is *N as d with mut = n.list;
         while (is_null(d) == 0) { pat_names(d.b, sc, 0); d = d.next; }
     }
+    if (n.k == S_FN && hv_depth > 1 && f.strict == 0 && is_null(n.c) == 1) {
+        declare(sc, n.s, 0);
+        let is *N as tg = nn(E_ID);
+        tg.s = n.s;
+        tg.pos = n.pos;
+        n.c = tg;
+        return;
+    }
+    if (n.k == S_FN) { return; }
+    hv_depth = hv_depth + 1;
     walk_kids(n, fn_ptr(hoist_vars), sc, f, lp);
+    hv_depth = hv_depth - 1;
 }
 fn block_decls(first as *N, sc as *Scope, lp as i64) as void {
     let is *N as st with mut = first;
@@ -3626,8 +3640,14 @@ fn hoist_fns(first as *N) as void {
     let is *N as st with mut = first;
     while (is_null(st) == 0) {
         if (st.k == S_FN) {
-            let is *u8 as x = make_fn(st.a);
+            let is *u8 as x = sp(make_fn(st.a));
             name_set(st.s, x);
+            if (is_null(st.c) == 0 && cast(i64, g_scope.parent) != 0) {
+                let is *Scope as bs = g_scope;
+                g_scope = bs.parent;
+                name_set(st.s, x);
+                g_scope = bs;
+            }
         }
         st = st.next;
     }

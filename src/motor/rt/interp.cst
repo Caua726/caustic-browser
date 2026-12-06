@@ -452,9 +452,53 @@ fn in_array(first as *JN, fr as *Fr) as i64 {
 }
 fn ev_arr(n as *JN, fr as *Fr) as i64 { return in_array(n.list, fr); }
 // What is called and on what is known; the arguments, in order, and the call.
+let is i64 as in_a0 with mut = 10;
+let is i64 as in_a1 with mut = 10;
+let is *u8 as in_ring with mut = cast(*u8, 0);
+let is i64 as in_ring_p with mut = 0;
+let is i64 as in_dumped with mut = 0;
+let is i64 as IN_RING with imut = 4194304;
+fn in_rp(b as *u8, n as i64) as void {
+    if (cast(i64, in_ring) == 0) { in_ring = cast(*u8, os_map(IN_RING)); }
+    let is i64 as i with mut = 0;
+    while (i < n) { in_ring[in_ring_p & (IN_RING - 1)] = b[i]; in_ring_p = in_ring_p + 1; i = i + 1; }
+}
+fn in_rv(v as i64) as void {
+    if (v == UNDEF) { in_rp("undef", 5); return; }
+    if (v == NULLV) { in_rp("null", 4); return; }
+    if (is_ptr(v) == 0) { let is *Str as t0 = cast(*Str, to_str(v)); in_rp(t0.bytes, t0.len); return; }
+    let is i64 as k = kind_of(v);
+    if (k == K_STR) { let is *Str as t1 = cast(*Str, v); let is i64 as l with mut = t1.len; if (l > 80) { l = 80; } in_rp("'", 1); in_rp(t1.bytes, l); in_rp("'", 1); return; }
+    if (k == K_FN) { let is *Str as nm = cast(*Str, n_fn_name(cast(*i64, 0), v, UNDEF, UNDEF, UNDEF, UNDEF)); in_rp("fn:", 3); in_rp(nm.bytes, nm.len); return; }
+    if (k == K_ARR) { let is *Str as t3 = cast(*Str, int_str(cast(*Arr, v).len)); in_rp("arr", 3); in_rp(t3.bytes, t3.len); return; }
+    let is *Str as t2 = cast(*Str, int_str(k));
+    in_rp("k", 1); in_rp(t2.bytes, t2.len);
+}
+fn in_note_native(f as i64, th as i64, a0 as i64, a1 as i64, r as i64) as void {
+    in_rv(f); in_rp(" this=", 6); in_rv(th); in_rp(" (", 2); in_rv(a0); in_rp(", ", 2); in_rv(a1); in_rp(") -> ", 5); in_rv(r); in_rp("\n", 1);
+}
+fn in_ring_dump() as void {
+    if (in_dumped == 1 || cast(i64, in_ring) == 0) { return; }
+    in_dumped = 1;
+    let is i64 as fd = syscall(2, "build/motor/perf/ring.txt", 577, 420);
+    let is i64 as n with mut = in_ring_p;
+    if (n > IN_RING) { n = IN_RING; }
+    syscall(1, fd, in_ring, n);
+    syscall(3, fd);
+}
 fn in_call_with(n as *JN, fr as *Fr, f as i64, th as i64) as i64 {
+    if (in_errs == 1) {
+        in_last_call = n; in_last_fu = fr.fu;
+        let is i64 as r = in_call_with2(n, fr, f, th);
+        if (is_ptr(f) == 1 && kind_of(f) == K_FN && cast(i64, cast(*Obj, f).code) != cast(i64, fn_ptr(in_entry))) {
+            in_note_native(f, th, in_a0, in_a1, r);
+        }
+        return r;
+    }
+    return in_call_with2(n, fr, f, th);
+}
+fn in_call_with2(n as *JN, fr as *Fr, f as i64, th as i64) as i64 {
     let is i64 as c = n.rj;
-    if (in_errs == 1) { in_last_call = n; in_last_fu = fr.fu; }
     let is *JN as x with mut = n.list;
     if (c == 0) { rt_argc = 0; return rt_jcall(f, th, UNDEF, UNDEF, UNDEF, UNDEF); }
     if (c < 0 || c > 4) {
@@ -463,9 +507,10 @@ fn in_call_with(n as *JN, fr as *Fr, f as i64, th as i64) as i64 {
         return rt_apply(f, th, av);
     }
     let is i64 as a0 = call(x.ev, x, fr);
-    if (c == 1) { rt_argc = 1; return rt_jcall(f, th, a0, UNDEF, UNDEF, UNDEF); }
+    if (c == 1) { rt_argc = 1; if (in_errs == 1) { in_a0 = a0; in_a1 = UNDEF; } return rt_jcall(f, th, a0, UNDEF, UNDEF, UNDEF); }
     x = x.next;
     let is i64 as a1 = call(x.ev, x, fr);
+    if (in_errs == 1) { in_a0 = a0; in_a1 = a1; }
     if (c == 2) { rt_argc = 2; return rt_jcall(f, th, a0, a1, UNDEF, UNDEF); }
     x = x.next;
     let is i64 as a2 = call(x.ev, x, fr);
@@ -629,7 +674,19 @@ fn in_store_name(st as *JN, x as i64, fr as *Fr) as void {
 fn in_hoist(first as *JN, fr as *Fr) as void {
     let is *JN as st with mut = first;
     while (cast(i64, st) != 0) {
-        if (st.k == JS_FN) { in_store_name(st, in_make_fn(st.a, fr), fr); }
+        if (st.k == JS_FN) {
+            let is i64 as fv = in_make_fn(st.a, fr);
+            in_store_name(st, fv, fr);
+            if (cast(i64, st.c) != 0 && cast(i64, fr.sc.parent) != 0) {
+                let is *JScope as bs = fr.sc;
+                let is *i64 as be = fr.env;
+                fr.sc = bs.parent;
+                if (bs.has_env == 1) { fr.env = cast(*i64, be[0]); }
+                in_store_name(st.c, fv, fr);
+                fr.sc = bs;
+                fr.env = be;
+            }
+        }
         st = st.next;
     }
 }
@@ -1324,6 +1381,14 @@ fn st_throw(n as *JN, fr as *Fr) as i64 {
         let is i64 as tm with mut = 0;
         if (is_obj(tv) == 1) { tm = get_slow(tv, lit("message"), NOIC()); } else if (is_ptr(tv) == 1 && kind_of(tv) == K_STR) { tm = tv; }
         in_err_note("throw ", tm);
+        if (is_ptr(tv) == 1 && kind_of(tv) == K_ARR) {
+            let is *Arr as ta = cast(*Arr, tv);
+            in_ring_dump();
+            let is i64 as ti with mut = 0;
+            syscall(1, 2, "  array:", 8);
+            while (ti < ta.len && ti < 6) { in_dbg_val(" ", ta.data[ti]); ti = ti + 1; }
+            syscall(1, 2, "\n", 1);
+        }
     }
     ex.throw(tv);
     return 0;
