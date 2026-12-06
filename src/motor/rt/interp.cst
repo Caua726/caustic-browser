@@ -224,6 +224,7 @@ fn in_write(t as *JN, x as i64, fr as *Fr) as void {
         let is i64 as so = in_scope_of(fr);
         if (rt_with_has(so, t.ck) == 1) { rt_seti(so, t.ck, x); return; }
     }
+    if (t.ri == -3 && fr.fu.strict == 1) { rt_strict_name(t.ck); }
     // Apart from what remembers how it was read: the two do not mean the same by it.
     if (t.ri == -3) { rt_global_set_c(t.ck, x, cast(*i64, cast(i64, t.ic) + 32)); return; }
     *in_ptr(t, fr) = x;
@@ -453,6 +454,7 @@ fn ev_arr(n as *JN, fr as *Fr) as i64 { return in_array(n.list, fr); }
 // What is called and on what is known; the arguments, in order, and the call.
 fn in_call_with(n as *JN, fr as *Fr, f as i64, th as i64) as i64 {
     let is i64 as c = n.rj;
+    if (in_errs == 1) { in_last_call = n; in_last_fu = fr.fu; }
     let is *JN as x with mut = n.list;
     if (c == 0) { rt_argc = 0; return rt_jcall(f, th, UNDEF, UNDEF, UNDEF, UNDEF); }
     if (c < 0 || c > 4) {
@@ -639,7 +641,34 @@ fn in_has_fn(first as *JN) as i64 {
 let is *JN as in_dbg_n with mut = cast(*JN, 0);
 // For finding out what a page runs into: every error the runtime makes and every throw, on stderr.
 let is i64 as in_errs with mut = 0;
+let is [8]i64 as in_miss with mut;
+let is i64 as in_miss_n with mut = 0;
+let is *JN as in_last_call with mut = cast(*JN, 0);
+let is *JFunc as in_last_fu with mut = cast(*JFunc, 0);
 fn n_js_errs(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { in_errs = cast(i64, rt_truthy(a) == 1); return UNDEF; }
+fn in_dbg_val(m as *u8, v as i64) as void {
+    syscall(1, 2, m, in_clen(m));
+    if (v == UNDEF) { syscall(1, 2, "undefined", 9); return; }
+    if (v == NULLV) { syscall(1, 2, "null", 4); return; }
+    if (is_ptr(v) == 0) { let is *Str as t0 = cast(*Str, to_str(v)); syscall(1, 2, t0.bytes, t0.len); return; }
+    let is i64 as k = kind_of(v);
+    if (k == K_STR) { let is *Str as t1 = cast(*Str, v); syscall(1, 2, "'", 1); let is i64 as l with mut = t1.len; if (l > 60) { l = 60; } syscall(1, 2, t1.bytes, l); syscall(1, 2, "'", 1); return; }
+    let is *Str as t2 = cast(*Str, int_str(k));
+    syscall(1, 2, "kind", 4); syscall(1, 2, t2.bytes, t2.len);
+    if (is_obj(v) == 1) {
+        let is *Arr as ks = cast(*Arr, own_keys(v, 0, 0));
+        let is i64 as i with mut = 0;
+        syscall(1, 2, "{", 1);
+        while (i < ks.len && i < 12) { let is *Str as t3 = cast(*Str, ks.data[i]); syscall(1, 2, t3.bytes, t3.len); syscall(1, 2, ",", 1); i = i + 1; }
+        syscall(1, 2, "}", 1);
+    }
+}
+fn in_dbg_notfn(f as i64, th as i64, a0 as i64) as void {
+    in_dbg_val("js notfn: f=", f);
+    in_dbg_val(" this=", th);
+    in_dbg_val(" a0=", a0);
+    syscall(1, 2, "\n", 1);
+}
 fn in_err_note(msg as *u8, key as i64) as void {
     syscall(1, 2, "js err: ", 8);
     syscall(1, 2, msg, in_clen(msg));
@@ -650,6 +679,25 @@ fn in_err_note(msg as *u8, key as i64) as void {
         if (l > 90) { l = 90; }
         syscall(1, 2, cast(i64, in_top(in_dbg_n.fnc).src) + in_dbg_n.srcs, l);
     }
+    if (cast(i64, in_last_call) != 0) {
+        syscall(1, 2, " CALL ", 6);
+        let is i64 as from with mut = in_last_call.pos - 50;
+        if (from < 0) { from = 0; }
+        syscall(1, 2, cast(i64, in_top(in_last_fu).src) + from, 90);
+    }
+    syscall(1, 2, " MISS", 5);
+    let is i64 as mi with mut = 1;
+    while (mi <= 8 && mi <= in_miss_n) {
+        let is i64 as mk = in_miss[(in_miss_n - mi) & 7];
+        syscall(1, 2, " ", 1);
+        if (is_ptr(mk) == 1 && kind_of(mk) == K_STR) { syscall(1, 2, cast(*Str, mk).bytes, cast(*Str, mk).len); } else { syscall(1, 2, "?", 1); }
+        mi = mi + 1;
+    }
+    syscall(1, 2, " T=", 3);
+    let is [2]i64 as tm with mut;
+    syscall(228, 1, &tm);
+    let is *Str as tt = cast(*Str, int_str(tm[0] % 100000));
+    syscall(1, 2, tt.bytes, tt.len);
     syscall(1, 2, "\n", 1);
 }
 fn in_dbg_bad(v as i64, k as i64) as void {
@@ -721,7 +769,7 @@ fn in_body_run(n as *JN, real as *i64, this_in as i64, p0 as i64, p1 as i64, p2 
         while (xi < argc) { fm.x[xi] = rt_x[xi - 4]; xi = xi + 1; }
     }
     fm.this_v = this_in;
-    if (f.strict == 0 && f.arrow == 0 && f.uses_this == 1 && (this_in == UNDEF || this_in == NULLV)) { fm.this_v = G_global; }
+    if (f.strict == 0 && f.arrow == 0 && f.uses_this == 1 && this_in != 0 && ((this_in & PTR_MASK) != 0 || kind_of(this_in) == K_STR)) { fm.this_v = rt_this_of(this_in); }
     fm.sc = n.scope;
     fm.env = real;
     if (n.scope.has_env == 1) { fm.env = rt_env(real, n.scope.nslots); }

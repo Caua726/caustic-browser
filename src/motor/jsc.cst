@@ -254,33 +254,38 @@ fn next() as void {
             if (at(pos) == 110) { big_literal(); }
             return;
         }
+        let is i64 as dst = pos;
+        let is i64 as ex with mut = 0;
+        let is i64 as ndig with mut = 0;
         while (is_dig(at(pos)) == 1 || (at(pos) == 95 && is_dig(at(pos + 1)) == 1)) {
             if (at(pos) == 95) { pos = pos + 1; }
-            v = v * 10.0 + cast(f64, at(pos) - 48);
             pos = pos + 1;
         }
-        let is i64 as ex with mut = 0;
         if (at(pos) == 46) {
             pos = pos + 1;
             while (is_dig(at(pos)) == 1 || (at(pos) == 95 && is_dig(at(pos + 1)) == 1)) {
                 if (at(pos) == 95) { pos = pos + 1; }
-                v = v * 10.0 + cast(f64, at(pos) - 48);
                 ex = ex - 1;
                 pos = pos + 1;
             }
+        }
+        // The digits together, without what only helps a person read them.
+        let is *u8 as dbuf = ja(pos - dst + 1);
+        let is i64 as dw with mut = dst;
+        while (dw < pos) {
+            let is i64 as dc = at(dw);
+            if (dc >= 48 && dc <= 57) { dbuf[ndig] = cast(u8, dc); ndig = ndig + 1; }
+            dw = dw + 1;
         }
         if ((at(pos) | 32) == 101) {
             pos = pos + 1;
             let is i64 as sg with mut = 1;
             if (at(pos) == 45) { sg = -1; pos = pos + 1; } else if (at(pos) == 43) { pos = pos + 1; }
             let is i64 as e2 with mut = 0;
-            while (is_dig(at(pos)) == 1) { e2 = e2 * 10 + at(pos) - 48; pos = pos + 1; }
+            while (is_dig(at(pos)) == 1) { if (e2 < 100000) { e2 = e2 * 10 + at(pos) - 48; } pos = pos + 1; }
             ex = ex + sg * e2;
         }
-        while (ex > 0) { v = v * 10.0; ex = ex - 1; }
-        let is f64 as dv with mut = 1.0;
-        while (ex < 0) { dv = dv * 10.0; ex = ex + 1; }
-        tk_num = v / dv;
+        tk_num = dec_double(dbuf, ndig, ex);
         if (at(pos) == 110) { big_literal(); }
         return;
     }
@@ -399,6 +404,163 @@ fn push(parent as *N, tail as *N, x as *N) as *N {
 fn is_null(n as *N) as i32 { if (cast(i64, n) == 0) { return 1; } return 0; }
 fn NONE() as *u8 { return cast(*u8, 0); }
 
+// Decimal digits times a power of ten, to the nearest double, exactly. nd digits at d, value d * 10^e.
+fn dec_mul(a as *i64, n as i64, f as i64) as i64 {
+    let is i64 as carry with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < n) { let is i64 as x = a[i] * f + carry; a[i] = x & 4294967295; carry = (x >> 32) & 4294967295; i = i + 1; }
+    let is i64 as m with mut = n;
+    if (carry != 0) { a[m] = carry; m = m + 1; }
+    return m;
+}
+fn dec_bits(a as *i64, n as i64) as i64 {
+    if (n == 0) { return 0; }
+    let is i64 as t with mut = a[n - 1];
+    let is i64 as b with mut = 0;
+    while (t != 0) { t = t >> 1; b = b + 1; }
+    return (n - 1) * 32 + b;
+}
+fn dec_shl(a as *i64, n as i64, s as i64) as i64 {
+    let is i64 as w = s / 32;
+    let is i64 as b = s % 32;
+    let is i64 as i with mut = n - 1;
+    a[n + w] = 0;
+    while (i >= 0) {
+        let is i64 as x = a[i] << b;
+        a[i + w + 1] = a[i + w + 1] | ((x >> 32) & 4294967295);
+        a[i + w] = x & 4294967295;
+        i = i - 1;
+    }
+    i = 0;
+    while (i < w) { a[i] = 0; i = i + 1; }
+    let is i64 as m with mut = n + w + 1;
+    while (m > 0 && a[m - 1] == 0) { m = m - 1; }
+    return m;
+}
+fn dec_cmp(a as *i64, an as i64, b as *i64, bn as i64) as i64 {
+    if (an != bn) { if (an > bn) { return 1; } return -1; }
+    let is i64 as i with mut = an - 1;
+    while (i >= 0) { if (a[i] != b[i]) { if (a[i] > b[i]) { return 1; } return -1; } i = i - 1; }
+    return 0;
+}
+fn dec_sub(a as *i64, an as i64, b as *i64, bn as i64) as i64 {
+    let is i64 as bor with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < an) {
+        let is i64 as y with mut = bor;
+        if (i < bn) { y = y + b[i]; }
+        let is i64 as x = a[i] - y;
+        if (x < 0) { a[i] = x + 4294967296; bor = 1; } else { a[i] = x; bor = 0; }
+        i = i + 1;
+    }
+    let is i64 as m with mut = an;
+    while (m > 0 && a[m - 1] == 0) { m = m - 1; }
+    return m;
+}
+fn dec_double(d0 as *u8, nd0 as i64, e0 as i64) as f64 {
+    let is *u8 as d with mut = d0;
+    let is i64 as nd with mut = nd0;
+    let is i64 as e with mut = e0;
+    while (nd > 0 && cast(i64, d[0]) == 48) { d = cast(*u8, cast(i64, d) + 1); nd = nd - 1; }
+    while (nd > 0 && cast(i64, d[nd - 1]) == 48) { nd = nd - 1; e = e + 1; }
+    if (nd == 0) { return 0.0; }
+    if (nd <= 15 && e >= -22 && e <= 22) {
+        let is f64 as v with mut = 0.0;
+        let is i64 as i with mut = 0;
+        while (i < nd) { v = v * 10.0 + cast(f64, cast(i64, d[i]) - 48); i = i + 1; }
+        let is f64 as p with mut = 1.0;
+        let is i64 as k with mut = e;
+        if (k < 0) { k = 0 - k; }
+        i = 0;
+        while (i < k) { p = p * 10.0; i = i + 1; }
+        if (e < 0) { return v / p; }
+        return v * p;
+    }
+    let is i64 as bits_inf = 9218868437227405312;
+    if (nd + e > 310) { return *cast(*f64, &bits_inf); }
+    if (nd + e < -330) { return 0.0; }
+    let is [260]i64 as num with mut;
+    let is [260]i64 as den with mut;
+    let is i64 as z with mut = 0;
+    while (z < 260) { num[z] = 0; den[z] = 0; z = z + 1; }
+    let is *i64 as a = cast(*i64, &num);
+    let is *i64 as b = cast(*i64, &den);
+    let is i64 as an with mut = 0;
+    let is i64 as bn with mut = 1;
+    den[0] = 1;
+    let is i64 as lim with mut = nd;
+    let is i64 as sticky with mut = 0;
+    if (lim > 768) { lim = 768; sticky = 1; e = e + (nd - 768); }
+    let is i64 as i with mut = 0;
+    while (i < lim) {
+        an = dec_mul(a, an, 10);
+        let is i64 as dg = cast(i64, d[i]) - 48;
+        if (an == 0 && dg != 0) { num[0] = dg; an = 1; }
+        else if (dg != 0) {
+            let is i64 as cy with mut = dg;
+            let is i64 as q with mut = 0;
+            while (cy != 0) {
+                if (q == an) { an = an + 1; num[q] = 0; }
+                let is i64 as t = num[q] + cy;
+                num[q] = t & 4294967295;
+                cy = t >> 32;
+                q = q + 1;
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < e) { an = dec_mul(a, an, 10); i = i + 1; }
+    i = 0;
+    while (i < 0 - e) { bn = dec_mul(b, bn, 10); i = i + 1; }
+    // A quotient of 63 or 64 bits, and whether anything is left over.
+    let is i64 as sh with mut = 63 - (dec_bits(a, an) - dec_bits(b, bn));
+    if (sh > 0) { an = dec_shl(a, an, sh); }
+    if (sh < 0) { bn = dec_shl(b, bn, 0 - sh); }
+    let is i64 as round with mut = 64;
+    let is i64 as q with mut = 0;
+    bn = dec_shl(b, bn, 63);
+    while (round > 0) {
+        q = q << 1;
+        if (dec_cmp(a, an, b, bn) >= 0) { an = dec_sub(a, an, b, bn); q = q | 1; }
+        // the denominator one bit down
+        let is i64 as w with mut = 0;
+        while (w < bn) {
+            let is i64 as hi with mut = 0;
+            if (w + 1 < bn) { hi = den[w + 1] & 1; }
+            den[w] = (den[w] >> 1) | (hi << 31);
+            w = w + 1;
+        }
+        while (bn > 0 && den[bn - 1] == 0) { bn = bn - 1; }
+        round = round - 1;
+    }
+    if (an != 0) { sticky = 1; }
+    let is i64 as qb with mut = 0;
+    let is u64 as uq = cast(u64, q);
+    let is u64 as tq with mut = uq;
+    while (tq != cast(u64, 0)) { tq = tq >> cast(u64, 1); qb = qb + 1; }
+    if (qb == 0) { return 0.0; }
+    let is i64 as e2 with mut = qb - 1 - sh;
+    let is i64 as prec with mut = 53;
+    if (e2 < -1022) { prec = 53 - (-1022 - e2); }
+    if (prec < 0) { return 0.0; }
+    let is i64 as drop = qb - prec;
+    let is u64 as m with mut = cast(u64, 0);
+    if (drop < 64) { m = uq >> cast(u64, drop); }
+    let is u64 as rest with mut = uq;
+    if (drop < 64) { rest = uq & ((cast(u64, 1) << cast(u64, drop)) - cast(u64, 1)); }
+    let is u64 as half = cast(u64, 1) << cast(u64, drop - 1);
+    if (rest > half || (rest == half && (sticky == 1 || (m & cast(u64, 1)) == cast(u64, 1)))) { m = m + cast(u64, 1); }
+    let is i64 as mi with mut = cast(i64, m);
+    let is i64 as out with mut = 0;
+    if (e2 < -1022) { out = mi; }
+    else {
+        if (mi == 9007199254740992) { mi = 4503599627370496; e2 = e2 + 1; }
+        if (e2 > 1023) { return *cast(*f64, &bits_inf); }
+        out = ((e2 + 1023) << 52) | (mi & 4503599627370495);
+    }
+    return *cast(*f64, &out);
+}
 // ── Parser ──
 let is i64 as no_in with mut = 0;
 let is i64 as in_gen with mut = 0;
@@ -2705,6 +2867,7 @@ fn name_set(name as *u8, x as *u8) as void {
             e1("% = -1;\n", tg_seen[ts]);
             e3("rt_global_set_miss(%, %, %);\n}\n", strv(name), xv, wic);
         } else {
+            if (g_func.strict == 1) { e1("rt_strict_name(%);\n", strv(name)); }
             e3("rt_global_set_c(%, %, %);\n", strv(name), x, ic());
         }
     }
@@ -5189,7 +5352,7 @@ fn compile_func(n as *N) as *u8 {
     if (f.derived == 1) {
         e1("fn %(env as *i64, this_in as i64, p0 as i64, p1 as i64, p2 as i64, p3 as i64) as i64 {\nlet is i64 as this_v with mut = this_in;\n", fname);
     } else if (f.uses_this == 1 && f.strict == 0 && f.arrow == 0) {
-        e1("fn %(env as *i64, this_in as i64, p0 as i64, p1 as i64, p2 as i64, p3 as i64) as i64 {\nlet is i64 as this_v with mut = this_in;\nif (this_v == UNDEF || this_v == NULLV) { this_v = G_global; }\n", fname);
+        e1("fn %(env as *i64, this_in as i64, p0 as i64, p1 as i64, p2 as i64, p3 as i64) as i64 {\nlet is i64 as this_v with mut = this_in;\nif (this_v != 0 && ((this_v & PTR_MASK) != 0 || kind_of(this_v) == K_STR)) { this_v = rt_this_of(this_v); }\n", fname);
     } else {
         e1("fn %(env as *i64, this_v as i64, p0 as i64, p1 as i64, p2 as i64, p3 as i64) as i64 {\n", fname);
     }

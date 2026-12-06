@@ -99,7 +99,9 @@ fn shortest(x as f64) as i64 {
         if (low == 0 && high == 0) { sd[sd_n] = cast(u8, 48 + dg); sd_n = sd_n + 1; continue; }
         if (low == 1 && high == 1) {
             big_shl(&r, 1);
-            if (big_cmp(&r, &s) >= 0) { dg = dg + 1; }
+            // Right in the middle goes to the even digit.
+            let is i64 as c3 = big_cmp(&r, &s);
+            if (c3 > 0 || (c3 == 0 && (dg & 1) == 1)) { dg = dg + 1; }
         } else if (high == 1) { dg = dg + 1; }
         sd[sd_n] = cast(u8, 48 + dg);
         sd_n = sd_n + 1;
@@ -497,6 +499,33 @@ fn str_index_of_key(key as i64) as i64 {
     }
     return r;
 }
+// A function outside strict code sees an object for this, whatever it was called on.
+fn rt_this_of(t as i64) as i64 {
+    if (t == UNDEF || t == NULLV) { return G_global; }
+    if (is_ptr(t) == 0 || kind_of(t) == K_STR || kind_of(t) == K_SYM || kind_of(t) == K_BIG) { return rt_box_prim(t); }
+    return t;
+}
+fn rt_box_prim(t as i64) as i64 {
+    let is i64 as ctor with mut = 0;
+    if (is_num(t) == 1) { ctor = lit("Number"); }
+    else if (t == TRUEV || t == FALSEV) { ctor = lit("Boolean"); }
+    else if (is_ptr(t) == 1 && kind_of(t) == K_STR) { ctor = lit("String"); }
+    else if (is_ptr(t) == 1 && kind_of(t) == K_SYM) { ctor = lit("Symbol"); }
+    else { ctor = lit("BigInt"); }
+    let is i64 as f = rt_global_or_undef(ctor);
+    if (is_ptr(t) == 1 && (kind_of(t) == K_SYM || kind_of(t) == K_BIG)) { return t; }
+    rt_argc = 1;
+    return rt_new(f, t, UNDEF, UNDEF, UNDEF);
+}
+// In strict code a name that exists nowhere cannot be written.
+fn rt_strict_name(key as i64) as void {
+    if (G_lex != 0 && shape_find(cast(*Obj, G_lex).shape, key) >= 0) { return; }
+    if (shape_find(cast(*Obj, G_global).shape, key) >= 0 || global_inherits(key) == 1) { return; }
+    let is i64 as text = str_concat(key, lit(" is not defined"));
+    let is i64 as ctor = rt_global_or_undef(lit("ReferenceError"));
+    rt_argc = 1;
+    ex.throw(rt_new(ctor, text, UNDEF, UNDEF, UNDEF));
+}
 fn to_str_key(k as i64) as i64 {
     if (is_ptr(k) == 1 && kind_of(k) == K_SYM) { return lit("Symbol()"); }
     return to_str(k);
@@ -584,6 +613,7 @@ fn get_slow(ov as i64, key as i64, ic as *i64) as i64 {
         pv = h.proto;
         depth = depth + 1;
     }
+    if (in_errs == 1) { in_miss[in_miss_n & 7] = key; in_miss_n = in_miss_n + 1; }
     if (ov == G_global) { return named_on_window(key); }
     return UNDEF;
 }
@@ -1528,6 +1558,7 @@ fn rt_call(f as i64, this_v as i64, a0 as i64, a1 as i64, a2 as i64, a3 as i64) 
         }
         if (o.kind == K_PROXY) { return proxy_call(f, this_v, a0, a1, a2, a3); }
     }
+    if (in_errs == 1) { in_dbg_notfn(f, this_v, a0); }
     return not_fn();
 }
 // A call from a script: the function asks about the stack itself when it starts.
@@ -1670,6 +1701,8 @@ fn rt_arguments(argc as i64, p0 as i64, p1 as i64, p2 as i64, p3 as i64) as i64 
     let is *Arr as l = cast(*Arr, r);
     l.proto = P_ARGS;
     l.shape = root_for(P_ARGS);
+    // Who was called: arguments.callee finds it here.
+    l.env = cast(*i64, rt_callee);
     l.code = ARR_LIST;
     return r;
 }
@@ -1883,29 +1916,36 @@ fn parse_num(s as *Str, strict as i64) as f64 {
     }
     let is i64 as inf_at = i;
     if (n - i >= 8 && cast(i64, s.bytes[i]) == 73) { return sign * math.inf(); }
-    let is f64 as v with mut = 0.0;
+    let is i64 as ds = i;
     let is i64 as seen with mut = 0;
     let is i64 as ex0 with mut = 0;
-    while (i < n && cast(i64, s.bytes[i]) >= 48 && cast(i64, s.bytes[i]) <= 57) { v = v * 10.0 + cast(f64, cast(i64, s.bytes[i]) - 48); i = i + 1; seen = 1; }
+    while (i < n && cast(i64, s.bytes[i]) >= 48 && cast(i64, s.bytes[i]) <= 57) { seen = 1; i = i + 1; }
+    let is i64 as de = i;
     if (i < n && cast(i64, s.bytes[i]) == 46) {
         i = i + 1;
-        while (i < n && cast(i64, s.bytes[i]) >= 48 && cast(i64, s.bytes[i]) <= 57) { v = v * 10.0 + cast(f64, cast(i64, s.bytes[i]) - 48); ex0 = ex0 - 1; i = i + 1; seen = 1; }
+        while (i < n && cast(i64, s.bytes[i]) >= 48 && cast(i64, s.bytes[i]) <= 57) { seen = 1; ex0 = ex0 - 1; i = i + 1; }
     }
     if (seen == 0) { return math.nan(); }
+    let is i64 as de2 = i;
     if (i < n && (cast(i64, s.bytes[i]) | 32) == 101) {
         let is i64 as j with mut = i + 1;
         let is i64 as sg with mut = 1;
         if (j < n && cast(i64, s.bytes[j]) == 45) { sg = -1; j = j + 1; } else if (j < n && cast(i64, s.bytes[j]) == 43) { j = j + 1; }
         let is i64 as e2 with mut = 0;
         let is i64 as eseen with mut = 0;
-        while (j < n && cast(i64, s.bytes[j]) >= 48 && cast(i64, s.bytes[j]) <= 57) { e2 = e2 * 10 + cast(i64, s.bytes[j]) - 48; j = j + 1; eseen = 1; }
+        while (j < n && cast(i64, s.bytes[j]) >= 48 && cast(i64, s.bytes[j]) <= 57) { if (e2 < 100000) { e2 = e2 * 10 + cast(i64, s.bytes[j]) - 48; } eseen = 1; j = j + 1; }
         if (eseen == 1) { ex0 = ex0 + sg * e2; i = j; }
     }
     if (strict == 1 && i != n) { return math.nan(); }
-    while (ex0 > 0) { v = v * 10.0; ex0 = ex0 - 1; }
-    let is f64 as dv with mut = 1.0;
-    while (ex0 < 0) { dv = dv * 10.0; ex0 = ex0 + 1; }
-    return sign * (v / dv);
+    let is *u8 as dg = cast(*u8, alloc(de2 - ds + 1));
+    let is i64 as dn with mut = 0;
+    let is i64 as dq with mut = ds;
+    while (dq < de2) {
+        let is i64 as ch = cast(i64, s.bytes[dq]);
+        if (ch >= 48 && ch <= 57) { dg[dn] = cast(u8, ch); dn = dn + 1; }
+        dq = dq + 1;
+    }
+    return sign * dec_double(dg, dn, ex0);
 }
 // One side of an operation whose other side is a number: a number, or it throws.
 fn rt_d_of(v as i64) as f64 {
@@ -2052,7 +2092,11 @@ fn rt_pow(a as i64, b as i64) as i64 {
     if (is_big(x) == 1 || is_big(y) == 1) { return bn_bin(5, x, y); }
     return box_num(pow_f(to_num_f(x), to_num_f(y)));
 }
-fn pow_f(x as f64, y as f64) as f64 { return math.pow(x, y); }
+fn pow_f(x as f64, y as f64) as f64 {
+    if (y != y) { return y; }
+    if ((x == 1.0 || x == -1.0) && finite_f(y) == 0) { return math.nan(); }
+    return math.pow(x, y);
+}
 fn rt_neg(a as i64) as i64 {
     if ((a >> 49) == -1 && int_of(a) != 0) { return box_num(0.0 - cast(f64, int_of(a))); }
     let is i64 as p = to_prim(a, 0);
