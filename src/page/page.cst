@@ -134,6 +134,7 @@ struct Page {
     js_done       as i64;
     scripts_ran   as i64;
     style_gen     as i64;
+    st_small      as i64;
     laid_gen      as i64;
     scripts_wait  as i64;       // all here, and they run after the page has been shown
     ua_sheet      as *sh.Sheet;
@@ -463,7 +464,7 @@ fn _redo_sheets(p as *Page) as void {
     if (p.loaded == 1) {
         _apply_slots(p, p.sheets_first);
         p.engine.scope_now = 0;
-        jshost.dirty = 1;
+        p.doc.style_full = 1; jshost.dirty = 1;
     }
 }
 
@@ -598,7 +599,7 @@ fn _svg_file_arrived(p as *Page, j as *fetcher.Job) as void {
     dom.init(d);
     if (tree.parse(d, j.r.data, j.r.len) != 0) { return; }
     paint_svg.ext_loaded(j.data, d.node);
-    jshost.dirty = 1;
+    p.doc.style_full = 1; jshost.dirty = 1;
 }
 fn _load_images(p as *Page) as void {
     let is *dom.Node as root = p.doc.node;
@@ -862,6 +863,8 @@ fn _start_document(p as *Page) as void {
     p.scripts_ran = 0;
     p.scripts_wait = 0;
     p.style_gen = 1;
+    p.st_small = 0;
+    p.doc.style_full = 1;
     p.laid_gen = 0;
     p.in_scripts = 0;
     p.win_fired = 0;
@@ -956,6 +959,7 @@ fn _sheets_in(p as *Page) as void {
     p.c.frames = cast(*u8, fn_ptr(_frame_paint));
     p.c.user = cast(*u8, p);
     p.c.base = cast(*u8, &p.base);
+    p.doc.style_full = 0;
     p.loaded = 1;
     _load_images(p);
     _img_fire(p);
@@ -1148,7 +1152,7 @@ fn _sheet_arrived(p as *Page, j as *fetcher.Job) as void {
     if (j.ok == 1 && j.r.status >= 200 && j.r.status < 300) {
         _fill_slot(p, cast(*SheetSlot, j.data), j.r.data, j.r.len, cast(*u8, &j.r.final));
         // One a script added after the first style: the rules join, and the page looks again.
-        if (p.loaded == 1) { _apply_slots(p, cast(*SheetSlot, j.data)); jshost.dirty = 1; }
+        if (p.loaded == 1) { _apply_slots(p, cast(*SheetSlot, j.data)); p.doc.style_full = 1; jshost.dirty = 1; }
     }
     _all_in(p);
 }
@@ -1650,7 +1654,7 @@ fn _js_script_found(p as *Page, x as *dom.Node) as void {
         x.flags = x.flags | FLAG_SHEET_SEEN;
         let is i64 as was_m = jshost.dirty;
         jshost.script(&p.doc, p.js_script, "__modEl(document.currentScript);", 32, x, 2);
-        if (was_m != 0) { jshost.dirty = 1; }
+        if (was_m != 0) { p.doc.style_full = 1; jshost.dirty = 1; }
         return;
     }
     if (ty != null && ty.value_len != 0 && decl.eq(ty.value, ty.value_len, "text/javascript") == 0
@@ -1671,7 +1675,7 @@ fn _js_script_found(p as *Page, x as *dom.Node) as void {
     let is *u8 as text = _element_text(&p.docs_a, x, &n);
     let is i64 as was = jshost.dirty;
     jshost.script(&p.doc, p.js_script, text, n, x, 2);
-    if (was != 0) { jshost.dirty = 1; }
+    if (was != 0) { p.doc.style_full = 1; jshost.dirty = 1; }
 }
 fn _js_script_arrived(p as *Page, j as *fetcher.Job) as void {
     p.fetches_out = p.fetches_out - 1;
@@ -1715,7 +1719,7 @@ fn _root_sheets(p as *Page, n as *dom.Node, scope as i64, bring as i64, depth as
                 let is *u8 as text = _element_text(&p.docs_a, x, &tn);
                 let is *SheetSlot as sl = _new_slot(p, cast(*SheetSlot, 0), scope, 0);
                 _fill_slot(p, sl, text, tn, cast(*u8, &p.base));
-                if (p.loaded == 1) { _apply_slots(p, sl); jshost.dirty = 1; }
+                if (p.loaded == 1) { _apply_slots(p, sl); p.doc.style_full = 1; jshost.dirty = 1; }
             }
             if (bring == 1 && x.tag == tg.LINK) {
                 let is *dom.Attr as rel = dom.find_attr(x, "rel", 3);
@@ -1736,11 +1740,11 @@ fn _bring_root(p as *Page, r as *dom.Node) as void {
     if (bring == 1 && r.text_len > 0) {
         let is *SheetSlot as sl = _new_slot(p, cast(*SheetSlot, 0), r.scope, 0);
         _fill_slot(p, sl, r.text, r.text_len, cast(*u8, &p.base));
-        if (p.loaded == 1) { _apply_slots(p, sl); jshost.dirty = 1; }
+        if (p.loaded == 1) { _apply_slots(p, sl); p.doc.style_full = 1; jshost.dirty = 1; }
     }
     _root_sheets(p, r, r.scope, bring, 0);
     // Elements that moved to another scope match other rules now, whichever brought them.
-    jshost.dirty = 1;
+    p.doc.style_full = 1; jshost.dirty = 1;
 }
 fn _js_sheets_once(p as *Page) as void {
     if (jshost.sheets_redo == 1) { _redo_sheets(p); }
@@ -1773,7 +1777,7 @@ fn _js_sheets_once(p as *Page) as void {
                 sl.owner = x;
                 x.flags = x.flags & (~jshost.STYLE_STALE);
                 _fill_slot(p, sl, text, n, cast(*u8, &p.base));
-                if (p.loaded == 1) { _apply_slots(p, sl); jshost.dirty = 1; }
+                if (p.loaded == 1) { _apply_slots(p, sl); p.doc.style_full = 1; jshost.dirty = 1; }
             }
             if (x.tag == tg.LINK) {
                 let is *dom.Attr as rel = dom.find_attr(x, "rel", 3);
@@ -2190,6 +2194,7 @@ fn _let_go_of_styles(p as *Page) as void {
 
 // New styles for everything, with the old ones kept until what changed has been seen.
 let is i64 as st_times with mut = -1;
+let is i64 as st_no_small with mut = 0;
 let is i64 as st_n with mut = 0;
 let is i64 as st_us with mut = 0;
 let is i64 as lay_n with mut = 0;
@@ -2223,10 +2228,23 @@ fn _st_num(b as *u8, a0 as i64, v as i64) as i64 {
     return a;
 }
 fn _style_again(p as *Page, vw as f64, vh as f64) as void {
-    let is arena.Arena as old with mut = p.style_a;
-    arena.init(&p.style_a);
     p.style_gen = p.style_gen + 1;
     let is i64 as t0 = _us_now();
+    // Only what has changed, for as long as nothing has changed that everything depends on. What it makes goes
+    // beside what is there, which the boxes may hold, and is let go of with all the rest now and then.
+    if (p.doc.style_full == 0 && vw == p.engine.vw && vh == p.engine.vh && p.engine.containers == 0 && sh.saw_has == 0 && p.st_small < 512 && st_no_small == 0) {
+        p.st_small = p.st_small + 1;
+        style.style_touched(&p.engine, &p.doc);
+        st_us = st_us + _us_now() - t0;
+        st_n = st_n + 1;
+        _st_report();
+        anim.after_restyle(&p.motion, &p.doc, time.now_ms());
+        return;
+    }
+    p.doc.style_full = 0;
+    p.st_small = 0;
+    let is arena.Arena as old with mut = p.style_a;
+    arena.init(&p.style_a);
     style.style_document(&p.engine, &p.doc, vw, vh);
     st_us = st_us + _us_now() - t0;
     st_n = st_n + 1;
@@ -2373,7 +2391,7 @@ fn _flag_chain(p as *Page, n0 as *dom.Node, flag as i64, on as i64, spare as *do
         if (has != on) {
             if (on == 1) { n.flags = n.flags | flag; }
             else { n.flags = n.flags & (0 - 1 - flag); }
-            if (style.state_matters(&p.engine, n) == 1) { p.dirty = 1; }
+            if (style.state_matters(&p.engine, n) == 1) { p.doc.style_full = 1; p.dirty = 1; }
         }
         n = n.parent;
     }
@@ -2399,20 +2417,20 @@ fn set_focus(p as *Page, n as *dom.Node, ring as i64) as void {
     if (p.focus == n) {
         if (n != null && ring == 1 && (n.flags & dom.FLAG_FOCUS_RING) == 0) {
             n.flags = n.flags | dom.FLAG_FOCUS_RING;
-            if (style.state_matters(&p.engine, n) == 1) { p.dirty = 1; }
+            if (style.state_matters(&p.engine, n) == 1) { p.doc.style_full = 1; p.dirty = 1; }
         }
         return;
     }
     let is *dom.Node as old = p.focus;
     if (old != null) {
         old.flags = old.flags & (0 - 1 - dom.FLAG_FOCUS - dom.FLAG_FOCUS_RING);
-        if (style.state_matters(&p.engine, old) == 1) { p.dirty = 1; }
+        if (style.state_matters(&p.engine, old) == 1) { p.doc.style_full = 1; p.dirty = 1; }
         _flag_chain(p, old, dom.FLAG_FOCUS_WITHIN, 0, n);
     }
     if (n != null) {
         n.flags = n.flags | dom.FLAG_FOCUS;
         if (ring == 1) { n.flags = n.flags | dom.FLAG_FOCUS_RING; }
-        if (style.state_matters(&p.engine, n) == 1) { p.dirty = 1; }
+        if (style.state_matters(&p.engine, n) == 1) { p.doc.style_full = 1; p.dirty = 1; }
         _flag_chain(p, n, dom.FLAG_FOCUS_WITHIN, 1, cast(*dom.Node, 0));
     }
     p.focus = n;
@@ -2468,10 +2486,10 @@ fn anchor_y(p as *Page, frag as *u8, n as i64) as f64 {
                 if (p.target != x) {
                     if (p.target != null) {
                         p.target.flags = p.target.flags & (0 - 1 - dom.FLAG_TARGET);
-                        if (style.state_matters(&p.engine, p.target) == 1) { p.dirty = 1; }
+                        if (style.state_matters(&p.engine, p.target) == 1) { p.doc.style_full = 1; p.dirty = 1; }
                     }
                     x.flags = x.flags | dom.FLAG_TARGET;
-                    if (style.state_matters(&p.engine, x) == 1) { p.dirty = 1; }
+                    if (style.state_matters(&p.engine, x) == 1) { p.doc.style_full = 1; p.dirty = 1; }
                     p.target = x;
                 }
                 // What a page keeps clear at the top, a fixed header's height as a rule.

@@ -88,6 +88,7 @@ struct Engine {
     vw       as f64;
     vh       as f64;
     root_em  as f64;
+    has_has  as i64;
     base     as *u8;
     keyframes as *sh.Keyframes;
     scope_now as i64;          // what the sheets being added are for
@@ -131,6 +132,7 @@ fn init(e as *Engine, a as *arena.Arena, ia as *arena.Arena, base as *u8) as voi
     e.vw = 0.0;
     e.vh = 0.0;
     e.root_em = 16.0;
+    e.has_has = 0;
     e.base = base;
     if (_initial_ready == 0) {
         mem.memzero(cast(*u8, &_initial), sizeof(pr.Values));
@@ -1494,6 +1496,72 @@ fn _clear(first as *dom.Node, depth as i64) as void {
             if (c.shadow != null) { _clear(c.shadow.first, depth + 1); }
         }
         c = c.next;
+    }
+}
+
+// After a script has touched a few things: those, and what depends on them. Above an element nothing can
+// tell it has changed, unless a rule looks down with :has, and then all of it is styled. An element's later
+// siblings can ask about it, so those go too. Whatever is in a shadow tree goes with its host, as what shows
+// in a slot is not under the slot in the document.
+fn style_touched(e as *Engine, d as *dom.Document) as void {
+    shadow.slots_refresh(d);
+    _age(d.node.first, 0);
+    let is *dom.Node as c with mut = d.node.first;
+    while (c != null) {
+        if (c.kind == dom.ELEMENT && c.sd != 0) { _walk_touched(e, c, cast(*Style, 0), 0); }
+        c = c.next;
+    }
+    d.node.sd = 0;
+}
+fn _age(first as *dom.Node, depth as i64) as void {
+    if (depth > MAX_DEPTH) { return; }
+    let is *dom.Node as c with mut = first;
+    while (c != null) {
+        if (c.kind == dom.ELEMENT) {
+            c.old_style = c.style;
+            _age(c.first, depth + 1);
+            if (c.shadow != null) { _age(c.shadow.first, depth + 1); }
+        }
+        c = c.next;
+    }
+}
+fn _settled(first as *dom.Node, depth as i64) as void {
+    if (depth > MAX_DEPTH) { return; }
+    let is *dom.Node as c with mut = first;
+    while (c != null) {
+        c.sd = 0;
+        if (c.kind == dom.ELEMENT) {
+            if (c.sd != 0 || c.first != null) { _settled(c.first, depth + 1); }
+            if (c.shadow != null) { c.shadow.sd = 0; _settled(c.shadow.first, depth + 1); }
+        }
+        c = c.next;
+    }
+}
+fn _walk_touched(e as *Engine, n as *dom.Node, ps as *Style, depth as i64) as void {
+    if (depth > MAX_DEPTH) { return; }
+    if ((n.sd & 1) != 0 || n.shadow != null) {
+        _clear(n.first, depth + 1);
+        if (n.shadow != null) { _clear(n.shadow.first, depth + 1); }
+        n.style = cast(*u8, 0);
+        _walk(e, n, ps, depth);
+        n.sd = 0;
+        _settled(n.first, depth + 1);
+        if (n.shadow != null) { n.shadow.sd = 0; _settled(n.shadow.first, depth + 1); }
+        return;
+    }
+    n.sd = 0;
+    let is *Style as st = cast(*Style, n.style);
+    if (st == null || st.v.i[pr.P_DISPLAY] == pr.K_NONE) { _settled(n.first, depth + 1); return; }
+    let is i64 as later with mut = 0;
+    let is *dom.Node as c with mut = dom.flat_first(n);
+    while (c != null) {
+        if (c.kind == dom.ELEMENT) {
+            let is i64 as was = c.sd;
+            if (later == 1) { c.sd = c.sd | 1; }
+            if (c.sd != 0) { _walk_touched(e, c, st, depth + 1); }
+            if ((was & 1) != 0) { later = 1; }
+        }
+        c = dom.flat_next(c);
     }
 }
 
