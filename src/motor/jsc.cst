@@ -2602,6 +2602,48 @@ fn is_const(v as *Var) as i64 {
 }
 let is i64 as pat_assign with mut = 0;
 fn const_error() as void { e0("rt_error(\"TypeError\", \"Assignment to constant variable.\");\n"); }
+// A loop at the top of a script: a global keeps its value in a local for as long as nothing else has run.
+// Whatever could write one from elsewhere moves rt_ran; what this code writes itself it also puts here.
+let is i64 as tg_on with mut = 0;
+let is *Func as tg_func with mut = cast(*Func, 0);
+let is [64]*u8 as tg_names with mut;
+let is [64]*u8 as tg_gv with mut;
+let is [64]*u8 as tg_seen with mut;
+let is i64 as tg_n with mut = 0;
+let is Buf as tg_decls with mut;
+fn tg_new_var(init as *u8) as *u8 {
+    ntmp = ntmp + 1;
+    let is *u8 as nm = fmt("r%", itos(ntmp), "", "", "");
+    let is *Buf as held = cur;
+    cur = &tg_decls;
+    e2("let is i64 as % with mut = %;\n", nm, init);
+    cur = held;
+    return nm;
+}
+fn tg_slot(name as *u8, make as i64) as i64 {
+    if (tg_on == 0 || g_func != tg_func) { return -1; }
+    let is i64 as i with mut = 0;
+    while (i < tg_n) { if (seq(tg_names[i], name) == 1) { return i; } i = i + 1; }
+    if (make == 0 || nloop == 0 || tg_n >= 64) { return -1; }
+    tg_names[tg_n] = name;
+    tg_gv[tg_n] = tg_new_var("0");
+    tg_seen[tg_n] = tg_new_var("-1");
+    tg_n = tg_n + 1;
+    return tg_n - 1;
+}
+// A global's value as an expression, by the short way if there is one here.
+fn global_read(name as *u8) as *u8 {
+    let is i64 as s = tg_slot(name, 1);
+    if (s < 0) { return sp(fmt("rt_global_c(%, %)", strv(name), ic(), "", "")); }
+    let is *u8 as gv = tg_gv[s];
+    let is *u8 as seen = tg_seen[s];
+    e2("if (% != rt_ran) {\n% = ", seen, gv);
+    e2("rt_gl_pure(%, %);\n", strv(name), ic());
+    e1("if (% == 0) {\n", gv);
+    e3("% = rt_global_c(%, %);\n", gv, strv(name), ic());
+    e1("} else {\n% = rt_ran;\n}\n}\n", seen);
+    return sp(gv);
+}
 fn name_set(name as *u8, x as *u8) as void {
     let is *Var as v = lookup(g_scope, name);
     if (sp_fn == 1 && cast(i64, v) == 0) { e0("rt_ran = rt_ran + 1;\n"); }
@@ -2624,7 +2666,21 @@ fn name_set(name as *u8, x as *u8) as void {
         return;
     }
     if (cast(i64, v) != 0) { e2("% = %;\n", var_ref(v), x); }
-    else { if (seq(name, "Math") == 1) { e0("rt_ran = rt_ran + 1;\n"); } e3("rt_global_set_c(%, %, %);\n", strv(name), x, ic()); }
+    else {
+        if (seq(name, "Math") == 1) { e0("rt_ran = rt_ran + 1;\n"); }
+        let is i64 as ts = tg_slot(name, 1);
+        if (ts >= 0) {
+            let is *u8 as wic = ic();
+            let is *u8 as xv = sp(x);
+            e2("if (rt_gl_set_m(%, %) == 1) {\n", xv, wic);
+            e2("% = %;\n", tg_gv[ts], xv);
+            e1("% = rt_ran;\n} else {\n", tg_seen[ts]);
+            e1("% = -1;\n", tg_seen[ts]);
+            e3("rt_global_set_miss(%, %, %);\n}\n", strv(name), xv, wic);
+        } else {
+            e3("rt_global_set_c(%, %, %);\n", strv(name), x, ic());
+        }
+    }
 }
 // A declaration gives its variable its first value: at a script's top level that lives among the
 // global names, where even a const has to take it once.
@@ -3041,7 +3097,7 @@ fn gx_plain(n as *N) as *u8 {
             e2("} else {\n% = rt_ran;\n}\n}\n", seen, "");
             return sp(gv);
         }
-        return sp(fmt("rt_global_c(%, %)", strv(n.s), ic(), "", ""));
+        return global_read(n.s);
     }
     if (k == E_THIS) { return this_expr(); }
     if (k == E_REGEX) { return sp(fmt("rt_regex_new(%, %)", strv_n(n.s, n.flag), strv(n.op), "", "")); }
@@ -3138,7 +3194,7 @@ fn gx_plain(n as *N) as *u8 {
             }
             let is *u8 as cv with mut = "";
             if (with_n > 0) { cv = with_value(t.s, "", 0); }
-            else if (cast(i64, v) != 0) { cv = sp(var_ref(v)); tdz_guard(v, cv, t.pos); } else { cv = fmt("rt_global_c(%, %)", strv(t.s), ic(), "", ""); }
+            else if (cast(i64, v) != 0) { cv = sp(var_ref(v)); tdz_guard(v, cv, t.pos); } else { cv = global_read(t.s); }
             let is *u8 as old = sp(fmt("rt_numeric(%)", cv, "", "", ""));
             let is *u8 as nv = sp(fmt("rt_inc(%, %)", old, one, "", ""));
             name_set(t.s, nv);
@@ -3205,7 +3261,7 @@ fn gx_plain(n as *N) as *u8 {
             }
             let is *u8 as cv with mut = "";
             if (with_n > 0) { cv = with_value(t.s, "", 0); }
-            else if (cast(i64, v) != 0) { cv = sp(var_ref(v)); tdz_guard(v, cv, t.pos); } else { cv = sp(fmt("rt_global_c(%, %)", strv(t.s), ic(), "", "")); }
+            else if (cast(i64, v) != 0) { cv = sp(var_ref(v)); tdz_guard(v, cv, t.pos); } else { cv = global_read(t.s); }
             if (lg == 1) {
                 let is *u8 as r = tmp();
                 e2("let is i64 as % with mut = %;\n", r, cv);
@@ -3495,7 +3551,7 @@ fn gen_try(n as *N) as void {
         ntry = ntry + 1;
         gs(n.a);
         ntry = ntry - 1;
-        e1("ex.leave(&%);\n} else {\n", fi);
+        e1("ex.leave(&%);\n} else {\nrt_ran = rt_ran + 1;\n", fi);
         e1("rt_iters_close(%);\n", iti);
         let is *Scope as saved = g_scope;
         g_scope = n.scope;
@@ -3511,7 +3567,7 @@ fn gen_try(n as *N) as void {
         ntry = ntry - 1;
         e1("ex.leave(&%);\n", fo);
         gs(n.d);
-        e1("} else {\nrt_iters_close(%);\n", ito);
+        e1("} else {\nrt_ran = rt_ran + 1;\nrt_iters_close(%);\n", ito);
         gs(n.d);
         e1("ex.throw(%);\n}\n", co);
     }
@@ -4822,7 +4878,7 @@ fn lg_try(n as *N) as i64 {
         let is *u8 as bx = box_e(l.tk, back);
         l.v.cname = l.saved; l.v.prop = l.isprop; l.v.ts = l.ts; l.v.tk = l.old_tk;
         if (l.wr == 1) {
-            if (l.isprop == 1) { e3("rt_global_set_c(%, %, %);\n", strv(l.v.name), bx, ic()); }
+            if (l.isprop == 1) { e3("rt_global_set_c(%, %, %);\nrt_ran = rt_ran + 1;\n", strv(l.v.name), bx, ic()); }
             else { e2("% = %;\n", var_ref(l.v), bx); }
         }
         l = l.next;
@@ -5800,6 +5856,10 @@ fn translate_plain(source as *u8, n as i64, out_n as *i64) as *u8 {
     body.p = cast(*u8, 0); body.n = 0; body.cap = 0;
     cur = &body; g_func = top; g_scope = sc;
     e0("fn js_top() as void {\nlet is *i64 as env = cast(*i64, 0);\nlet is i64 as this_v = G_global;\n");
+    let is i64 as tg_p0 = body.n;
+    tg_decls.p = cast(*u8, 0); tg_decls.n = 0; tg_decls.cap = 0;
+    tg_n = 0; tg_func = top;
+    tg_on = cast(i64, lazy_on == 0 && eval_scoped == 0 && eval_mode == 0 && with_count == 0 && trace_calls == 0);
     if (lazy_on == 1) { e0("js_lz_init();\n"); }
     tv = sc.vars;
     while (cast(i64, tv) != 0) {
@@ -5821,7 +5881,7 @@ fn translate_plain(source as *u8, n as i64, out_n as *i64) as *u8 {
     let is *u8 as open_c with mut = cast(*u8, 0);
     while (is_null(st) == 0) {
         if (st.k == S_EXPR && st.a.k == E_ID && seq(st.a.s, "__script__") == 1) {
-            if (cast(i64, open_f) != 0) { e2("ex.leave(&%);\n} else {\nreport_uncaught(%);\n}\n", open_f, open_c); }
+            if (cast(i64, open_f) != 0) { e2("ex.leave(&%);\n} else {\nrt_ran = rt_ran + 1;\nreport_uncaught(%);\n}\n", open_f, open_c); }
             open_f = tmp();
             open_c = tmp();
             e4("let is ex.Frame as %;\nlet is i64 as % = ex.begin(&%);\nif (% == 0) {\n", open_f, open_c, open_f, open_c);
@@ -5832,10 +5892,19 @@ fn translate_plain(source as *u8, n as i64, out_n as *i64) as *u8 {
         } else { gs(st); }
         st = st.next;
     }
-    if (cast(i64, open_f) != 0) { e2("ex.leave(&%);\n} else {\nreport_uncaught(%);\n}\n", open_f, open_c); }
+    if (cast(i64, open_f) != 0) { e2("ex.leave(&%);\n} else {\nrt_ran = rt_ran + 1;\nreport_uncaught(%);\n}\n", open_f, open_c); }
     with_n = 0;
     e0("}\n");
     if (failed == 1) { return cast(*u8, 0); }
+    tg_on = 0;
+    if (tg_decls.n > 0) {
+        let is Buf as whole with mut;
+        whole.p = cast(*u8, 0); whole.n = 0; whole.cap = 0;
+        buf_put(&whole, body.p, tg_p0);
+        buf_put(&whole, tg_decls.p, tg_decls.n);
+        buf_put(&whole, cast(*u8, cast(i64, body.p) + tg_p0), body.n - tg_p0);
+        body = whole;
+    }
     cur = &result;
     let is i64 as ni with mut = nic * 4;
     if (ni == 0) { ni = 4; }

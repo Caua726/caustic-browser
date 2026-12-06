@@ -2,7 +2,7 @@
 use "std/math.cst" as math;
 use "std/exceptions.cst" as ex;
 
-struct Shape { parent as *Shape; key as i64; idx as i64; count as i64; kids as *Shape; sib as *Shape; flags as i64; nkids as i64; ix as *i64; ixmask as i64; jump as *Shape; }
+struct Shape { parent as *Shape; key as i64; idx as i64; count as i64; kids as *Shape; sib as *Shape; flags as i64; nkids as i64; ix as *i64; ixmask as i64; jump as *Shape; hint as i64; }
 struct Obj { kind as i64; shape as *Shape; slots as *i64; proto as i64; cap as i64; kid_root as *Shape; code as *u8; env as *i64; frozen as i64; }
 struct Str { kind as i64; shape as i64; len as i64; bytes as *u8; canon as i64; hash as i64; ulen1 as i64; cu as i64; cb as i64; }
 struct Arr { kind as i64; shape as *Shape; slots as *i64; proto as i64; cap as i64; kid_root as *Shape; code as *u8; env as *i64; frozen as i64; len as i64; acap as i64; data as *i64; }
@@ -172,6 +172,8 @@ fn s_ulen(s as *Str) as i64 {
         let is i64 as n with mut = 0;
         let is i64 as i with mut = 0;
         while (i < s.len) {
+            // Eight at a time while none of them starts or continues anything longer.
+            if (i + 8 <= s.len && (*cast(*i64, cast(i64, s.bytes) + i) & -9187201950435737472) == 0) { n = n + 8; i = i + 8; continue; }
             let is i64 as c = cast(i64, s.bytes[i]);
             if (c < 128) { n = n + 1; i = i + 1; }
             else {
@@ -266,12 +268,12 @@ fn str_concat(av as i64, bv as i64) as i64 {
     let is i64 as n = a.len + b.len;
     let is i64 as ab = cast(i64, a.bytes);
     // Already side by side in the arena: nothing to copy.
-    if (ab + a.len == cast(i64, b.bytes)) { return str_raw(ab, n); }
+    if (ab + a.len == cast(i64, b.bytes)) { return concat_len(str_raw(ab, n), a, b); }
     // The prefix is immutable, so a string at the top of the arena can grow in place.
     if (ab + a.len == byte_p && byte_p + b.len <= byte_end && byte_p != 0) {
         copy_bytes(byte_p, cast(i64, b.bytes), b.len);
         byte_p = byte_p + b.len;
-        return str_raw(ab, n);
+        return concat_len(str_raw(ab, n), a, b);
     }
     // A string being built up piece by piece: room is left behind it, so that the next piece, and only
     // a next piece of this same string, goes where it can without copying all of it again.
@@ -297,7 +299,7 @@ fn str_concat(av as i64, bv as i64) as i64 {
     let is i64 as d = byte_alloc(n);
     copy_bytes(d, ab, a.len);
     copy_bytes(d + a.len, cast(i64, b.bytes), b.len);
-    return str_raw(d, n);
+    return concat_len(str_raw(d, n), a, b);
 }
 // How long it is in the language's units, when that is known of both: asked of a long string again after
 // every piece, it would be counted again from the start.
@@ -313,7 +315,16 @@ fn int_str(x as i64) as i64 {
     if (v < 0) { v = 0 - v; }
     let is i64 as p with mut = 63;
     if (v == 0) { nbuf[p] = cast(u8, 48); p = p - 1; }
-    while (v > 0) { nbuf[p] = cast(u8, 48 + v % 10); v = v / 10; p = p - 1; }
+    while (v > 0) {
+        // Under 2^31, a tenth by multiplying: dividing is ten times as long.
+        let is i64 as q with mut = 0;
+        if (v < 2147483648) { q = (v * 3435973837) >> 35; } else { q = v / 10; }
+        nbuf[p] = cast(u8, 48 + v - q * 10);
+        v = q;
+        p = p - 1;
+    }
     if (x < 0) { nbuf[p] = cast(u8, 45); p = p - 1; }
-    return str_new(cast(i64, &nbuf) + p + 1, 63 - p);
+    let is i64 as r = str_new(cast(i64, &nbuf) + p + 1, 63 - p);
+    cast(*Str, r).ulen1 = 64 - p;
+    return r;
 }

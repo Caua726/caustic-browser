@@ -351,6 +351,16 @@ fn obj_with(proto as i64, sh as *Shape) as i64 {
 }
 fn obj_new() as i64 { return obj_with(P_OBJECT, root_object); }
 // The same again with its shape already known: its slots are for the caller to fill, right away.
+// What was made from this root before says how much room the next one wants, up to what its cell holds.
+fn obj_sized(proto as i64, sh as *Shape) as i64 {
+    let is i64 as h = sh.hint;
+    if (h == 0 || h > 30) { return obj_with(proto, sh); }
+    let is i64 as bytes = (sizeof(Obj) + h * 8 + 15) & -16;
+    let is *Obj as o = cast(*Obj, alloc(bytes));
+    o.kind = K_OBJ; o.shape = sh; o.proto = proto; o.cap = (bytes - sizeof(Obj)) / 8;
+    o.slots = cast(*i64, cast(i64, o) + sizeof(Obj));
+    return cast(i64, o);
+}
 fn rt_obj_s(sh as i64, n as i64) as i64 {
     let is i64 as room with mut = n;
     if (room < 2) { room = 2; }
@@ -381,17 +391,23 @@ fn fn_new(code as *u8, env as *i64) as i64 {
 fn arr_new(cap0 as i64) as i64 {
     let is i64 as c with mut = cap0;
     if (c < 4) { c = 4; }
-    let is *Arr as a = cast(*Arr, alloc(sizeof(Arr)));
+    // A small one holds its elements in the same cell: one allocation instead of two. The collector goes
+    // over a whole cell and takes a pointer into one as a pointer to it, so that is all it takes.
+    let is i64 as inl = cast(i64, c <= 8);
+    let is *Arr as a = cast(*Arr, alloc(sizeof(Arr) + inl * c * 8));
     a.kind = K_ARR; a.shape = root_for(P_ARRAY); a.proto = P_ARRAY; a.cap = 0; a.slots = cast(*i64, 0);
     a.kid_root = cast(*Shape, 0); a.code = cast(*u8, 0); a.env = cast(*i64, 0); a.frozen = 0;
     a.len = 0; a.acap = c;
-    a.data = cast(*i64, alloc(c * 8));
+    if (inl == 1) { a.data = cast(*i64, cast(i64, a) + sizeof(Arr)); }
+    else { a.data = cast(*i64, alloc(c * 8)); }
     return cast(i64, a);
 }
 fn arr_push(av as i64, v as i64) as void {
     let is *Arr as a = cast(*Arr, av);
     if (a.len == a.acap) {
-        let is i64 as nc = a.acap * 2;
+        // Shifting can leave a list with no room at all.
+        let is i64 as nc with mut = a.acap * 2;
+        if (nc < 4) { nc = 4; }
         let is *i64 as nd = cast(*i64, alloc(nc * 8));
         let is i64 as i with mut = 0;
         while (i < a.len) { nd[i] = a.data[i]; i = i + 1; }
@@ -602,6 +618,15 @@ fn get_poly(ov as i64, key as i64, ic as *i64) as i64 {
 }
 fn set_poly(ov as i64, key as i64, v as i64, ic as *i64) as void {
     if ((ov & PTR_MASK) != 0) { set_slow(ov, key, v, ic); return; }
+    // The global object written as an object: whoever remembers a global's value has to hear of it, so
+    // this never becomes a place that writes without coming here.
+    if (ov == G_global) {
+        rt_ran = rt_ran + 1;
+        let is [4]i64 as gt with mut;
+        gt[0] = 0; gt[1] = 0; gt[2] = 0; gt[3] = 0;
+        set_slow(ov, key, v, cast(*i64, &gt));
+        return;
+    }
     let is *Obj as o = cast(*Obj, ov);
     let is i64 as sh = cast(i64, o.shape);
     let is i64 as e = (((sh >> 4) ^ (key >> 4)) & (PC_N - 1)) * 4;
@@ -1494,16 +1519,27 @@ fn rt_apply_sp(f as i64, t as i64, v as i64) as i64 {
     rt_arr_spread(r, v);
     return rt_apply(f, t, r);
 }
+let is [4]i64 as nw_seen with mut;
 fn rt_new(f as i64, a0 as i64, a1 as i64, a2 as i64, a3 as i64) as i64 {
     if (is_ptr(f) == 1 && kind_of(f) == K_PROXY) { return proxy_new(f, a0, a1, a2, a3); }
     if (is_ptr(f) == 0 || kind_of(f) != K_FN || (cast(*Obj, f).frozen & 2) != 0) { return rt_error("TypeError", "not a constructor"); }
     let is i64 as n = rt_argc;
     // Its own, plain: nothing else can answer. A getter or a Proxy is another way round.
-    let is i64 as pi = shape_find(cast(*Obj, f).shape, S_prototype);
+    // The same few constructors over and over: looked at here, the table may have gone cold.
+    let is i64 as fsh = cast(i64, cast(*Obj, f).shape);
+    let is i64 as pi with mut = -1;
+    if (nw_seen[0] == fsh) { pi = nw_seen[1]; }
+    else if (nw_seen[2] == fsh) { pi = nw_seen[3]; }
+    else {
+        pi = shape_find(cast(*Obj, f).shape, S_prototype);
+        nw_seen[2] = nw_seen[0]; nw_seen[3] = nw_seen[1];
+        nw_seen[0] = fsh; nw_seen[1] = pi;
+    }
     let is i64 as pr with mut = 0;
     if (pi >= 0) { pr = cast(*Obj, f).slots[pi]; }
     if (pi < 0 || cast(i64, acc_of(pr)) != 0) { pr = get_slow(f, S_prototype, NOIC()); }
-    let is i64 as t = obj_with(pr, root_for(pr));
+    let is *Shape as root = root_for(pr);
+    let is i64 as t = obj_sized(pr, root);
     let is i64 as was_nt = rt_nt;
     let is i64 as was_this = rt_nt_this;
     let is i64 as was_f = rt_nt_f;
@@ -1518,6 +1554,7 @@ fn rt_new(f as i64, a0 as i64, a1 as i64, a2 as i64, a3 as i64) as i64 {
     rt_nt = was_nt;
     rt_nt_this = was_this;
     rt_nt_f = was_f;
+    if (cast(*Obj, t).shape.count > root.hint) { root.hint = cast(*Obj, t).shape.count; }
     if (is_obj(r) == 1) { return r; }
     return t;
 }
@@ -1557,9 +1594,12 @@ fn arg_get(i as i64, argc as i64, p0 as i64, p1 as i64, p2 as i64, p3 as i64) as
     return rt_x[i - 4];
 }
 fn rt_rest(from as i64, argc as i64, p0 as i64, p1 as i64, p2 as i64, p3 as i64) as i64 {
-    let is i64 as r = arr_new(argc);
+    if (argc <= from) { return arr_new(0); }
+    let is i64 as r = arr_new(argc - from);
+    let is *Arr as a = cast(*Arr, r);
     let is i64 as i with mut = from;
-    while (i < argc) { arr_push(r, arg_get(i, argc, p0, p1, p2, p3)); i = i + 1; }
+    while (i < argc) { a.data[i - from] = arg_get(i, argc, p0, p1, p2, p3); i = i + 1; }
+    a.len = argc - from;
     return r;
 }
 // arguments is a list, not an Array: no array methods, and isArray says no. Its prototype is one
@@ -1677,6 +1717,11 @@ fn rt_super_static(parent as i64) as i64 {
 fn rt_super_base(parent as i64) as i64 {
     if (parent == UNDEF || parent == NULLV) { return P_OBJECT; }
     let is *Obj as ho = cast(*Obj, parent);
+    // A class: its prototype is right there, nothing looks after it.
+    if (ho.kind == K_FN) {
+        let is i64 as pi = shape_find(ho.shape, S_prototype);
+        if (pi >= 0 && cast(i64, acc_of(ho.slots[pi])) == 0) { return ho.slots[pi]; }
+    }
     if (S_home == 0) { S_home = lit("%home"); }
     let is i64 as hi = shape_find(ho.shape, S_home);
     if (hi >= 0) { return cast(*Obj, ho.slots[hi]).proto; }
@@ -1852,6 +1897,12 @@ fn rt_truthy(v as i64) as i32 {
 }
 fn add_slow(a as i64, b as i64) as i64 {
     if ((a & NUM_TAG) != 0 && (b & NUM_TAG) != 0) { return box_d(to_num_f(a) + to_num_f(b)); }
+    if (is_ptr(a) == 1 && kind_of(a) == K_STR) {
+        if (is_ptr(b) == 1 && kind_of(b) == K_STR) { return str_concat(a, b); }
+        if (is_int(b) == 1) { return str_concat(a, int_str(int_of(b))); }
+    } else if (is_int(a) == 1 && is_ptr(b) == 1 && kind_of(b) == K_STR) {
+        return str_concat(int_str(int_of(a)), b);
+    }
     let is i64 as x = to_prim(a, 2);
     let is i64 as y = to_prim(b, 2);
     if (is_big(x) == 1 && is_big(y) == 1) { return bn_add(cast(*BigV, x), cast(*BigV, y)); }
@@ -2354,6 +2405,14 @@ fn rt_global_set_miss(key as i64, v as i64, ic as *i64) as void {
     }
     rt_global_set(key, v);
 }
+// A write that took the short way, so that what was written is what the global now holds.
+fn rt_gl_set_m(v as i64, ic as *i64) as i64 {
+    if (ic[3] == 1) {
+        let is *Obj as g = cast(*Obj, G_global);
+        if (cast(i64, g.shape) == ic[0] && gl_lex_shape() == ic[2]) { g.slots[ic[1]] = v; return 1; }
+    }
+    return 0;
+}
 fn rt_global_set_c(key as i64, v as i64, ic as *i64) as void {
     let is i64 as m = ic[3];
     if (m == 1) {
@@ -2674,6 +2733,7 @@ fn co_entry() as void {
 let is i64 as co_raw with mut = 0;
 let is i64 as co_raw_done with mut = 0;
 fn co_resume(c as *Co, v as i64, mode as i64) as i64 {
+    rt_ran = rt_ran + 1;
     // Asked for by a for-of that will only take it apart again: no object is made for it.
     let is i64 as raw = co_raw;
     co_raw = 0;
