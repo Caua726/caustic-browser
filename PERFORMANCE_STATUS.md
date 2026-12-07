@@ -1,0 +1,227 @@
+# PERFORMANCE STATUS — persistent tracker
+
+Branch `agent/night-browser`, worktree
+`/home/caua/Documentos/Projetos-Pessoais/caustic-browser--agent-night`.
+Base `aa99bec`; verified commits `6f93b96`, `4810ca4`, `74211c7` preserved.
+`main` untouched. This file is updated after every verified task.
+
+**Status values:** `VERIFIED_DONE`, `TODO`, `IN_PROGRESS`, `BLOCKED`, `NOT_APPLICABLE`.
+**Evidence basis:** `VERIFIED_PRESENT` (site re-read), `UNCHANGED_SINCE_AUDIT` (file
+byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs measurement).
+
+`git diff --stat aa99bec..HEAD` touches only `src/page/page.cst` (one line),
+`src/ui/browser.cst`, `src/ui/page_view.cst`, two test fixtures and the NIGHT documents.
+
+## Already verified before this plan
+
+| Item | Status | Evidence |
+|---|---|---|
+| F10.1 field change counter replaces per-loop hash | VERIFIED_DONE | `6f93b96`; `_field_changed` `src/ui/browser.cst:1414`; `_ed_changed` path `:1520`; `editor_reads()` `:1519`; `tests/check/field.html`; `_field_checks` `:2675`; `browser: all checks pass` exit 0 |
+| F11.1 identical hint not marked/reshaped | VERIFIED_DONE | `6f93b96`; `_same_hint` `src/ui/page_view.cst:658`; owned `hint_own`; counters `:700`; `_hint_checks` `src/ui/browser.cst:2629`; same-buffer link regression |
+| S21 duplicate `_sheets_now` in `_js_computed` | VERIFIED_DONE | `6f93b96`; `src/page/page.cst:1472` calls once; `tests/check/computed.html`; `_computed_checks` `:2712` |
+| Regression counters/fixtures infrastructure | VERIFIED_DONE | `hint_marks`, `hint_shapes`, `editor_reads`; `tests/check/field.html`, `tests/check/computed.html`; `4810ca4` documents |
+| Post-commit artifact verification | VERIFIED_DONE | `74211c7`; tokenizer 7032, paint pass, browser `--check` pass, exit 0 |
+
+## F1 — full restyle/layout/paint per change
+
+| ID | Subtask | Status | Evidence / next step |
+|---|---|---|---|
+| F1.1 | Paint-only fast path when no geometry property changed | TODO | Site VERIFIED_PRESENT: `refresh` `src/page/page.cst:2441`, `relayout` `:2086`, `paint.paint` `:2131`. Start by adding `geometry_dirty` tracking in `_apply`/`_compute`. |
+| F1.2 | Incremental layout by dirty subtree | TODO | VERIFIED_PRESENT: whole-DOM `build.build` `src/layout/build.cst:1075`, arena retire `src/page/page.cst:2163`. Requires differential box-tree tests. |
+| F1.3 | Reuse boxes/style slots across restyles | TODO | VERIFIED_PRESENT: `_retire_boxes` `:2163`, `_retire` `:2152`, `list_made` `:2175`. |
+
+## F2 — state changes force full-document restyle
+
+| ID | Subtask | Status | Evidence / next step |
+|---|---|---|---|
+| F2.1 | `style.invalidate_state` via `sd` walk | TODO | VERIFIED_PRESENT: `_flag_chain` `src/page/page.cst:2384`, `set_focus` `:2415`, gate `_style_again` `:2234`, `style_touched` `src/css/style.cst:1506`. |
+| F2.2 | Conservative fallback gating (`:has`, shadow, slots) | TODO | Depends on F2.1 and F3.1. |
+
+## F3 — `:has` global; container queries disable incremental style
+
+| ID | Subtask | Status | Evidence / next step |
+|---|---|---|---|
+| F3.1 | Per-document `saw_has` | TODO | VERIFIED_PRESENT: global `src/css/sheet.cst:93`, set `:414`, consumed `src/page/page.cst:2234`. |
+| F3.2 | Targeted `:has` invalidation/memoization | TODO | VERIFIED_PRESENT: `_has_one`/`_one_below` `src/css/style.cst:412-445`, `_match_simple` `:462`. |
+| F3.3 | Container-query cache and one stable round | TODO | VERIFIED_PRESENT: `Engine.containers` `src/css/style.cst:95,163`; 3-round loop `src/page/page.cst:2110`. |
+
+## F4 — whole-document list and hit list
+
+| ID | Subtask | Status | Evidence / next step |
+|---|---|---|---|
+| F4.1 | Tile display list with command ranges | TODO | VERIFIED_PRESENT: `paint.paint` walks all `src/paint/paint.cst:1477`; `_paint` iterates all `src/ui/page_view.cst:1793`. |
+| F4.2 | Spatial hit index | TODO | VERIFIED_PRESENT: `hit` scans backwards `src/paint/paint.cst:229`; `_hit_add` `:178`. |
+| F4.3 | Viewport-cull list construction | TODO | Depends on F4.1/F5. |
+
+## F5 — animation frame whole-document work
+
+| ID | Subtask | Status | Evidence / next step |
+|---|---|---|---|
+| F5.1 | Conditional snapshot (skip when area local) | TODO | VERIFIED_PRESENT: unconditional `dl.snap` `src/ui/browser.cst:1146`; `moved_area` called after. |
+| F5.2 | Patch `MOVED`/`RECT` commands in place | TODO | VERIFIED_PRESENT: `dl.snap` copies all `src/paint/display_list.cst:379`; `anim.tick` `src/page/page.cst:2259`. |
+| F5.3 | Reusable hit/transient buffers | TODO | VERIFIED_PRESENT: `_retire_paint` `:2168`; hits allocated from arena `src/paint/paint.cst:184`. |
+| F5.4 | Track moved images in a list | TODO | VERIFIED_PRESENT: `_images_moved` full scan ×2 `src/ui/browser.cst:1103`. |
+
+## F6 — load path
+
+| ID | Subtask | Status | Evidence / next step |
+|---|---|---|---|
+| F6.1 | Preload scanner | TODO | UNCHANGED_SINCE_AUDIT: fetcher `src/loader/fetcher.cst:575,648`; `_doc_arrived` `src/page/page.cst:1105`. |
+| F6.2 | Incremental/chunked parse | TODO | UNCHANGED_SINCE_AUDIT: `tree.parse` one-shot. |
+| F6.3 | Run scripts as they arrive | TODO | UNCHANGED_SINCE_AUDIT: `_all_in` `src/page/page.cst:1293`, `_scripts_go` `:1299`. |
+| F6.4 | HTTP cache + back/forward restore | TODO | UNCHANGED_SINCE_AUDIT; open question H3 whether `caustic-net` caches. |
+| F6.5 | Preconnect | TODO | UNCHANGED_SINCE_AUDIT. |
+
+## F7 — image decoding
+
+| ID | Subtask | Status | Evidence / next step |
+|---|---|---|---|
+| F7.1 | Decode on fetcher worker | TODO | UNCHANGED_SINCE_AUDIT: `_image_arrived` `src/page/page.cst:2008`; `image.decode` `src/loader/image.cst:82`. |
+| F7.2 | Downscale to layout size | TODO | UNCHANGED_SINCE_AUDIT: full `w*h*4` allocation. |
+| F7.3 | Free pixels after upload | TODO | UNCHANGED_SINCE_AUDIT: pixels kept page lifetime. |
+| F7.4 | No `data:` decode inside layout | TODO | UNCHANGED_SINCE_AUDIT: `_fetch_image` `:529`, `build._image_at` `src/layout/build.cst:701`. |
+
+## F8 — geometry reads
+
+| ID | Subtask | Status | Evidence / next step |
+|---|---|---|---|
+| F8.1 | Paint-less measurement layout | TODO | VERIFIED_PRESENT: `_js_rect` `src/page/page.cst:1338`; `relayout` always paints `:2131`; `p.dirty=1` `:1349`. |
+| F8.2 | Reuse measurement layout for visible list | TODO | VERIFIED_PRESENT: `_follow_view` `src/ui/browser.cst:1057-1061` restyles after read. |
+| F8.3 | Node→box map | TODO | VERIFIED_PRESENT: `box_of` recursive `src/layout/layout.cst:294`. |
+
+## F9 — DOM lookups
+
+| ID | Subtask | Status | Evidence / next step |
+|---|---|---|---|
+| F9.1 | Lazy id/class/tag indexes | TODO | UNCHANGED_SINCE_AUDIT: `h_by_id` DFS `src/motor/host.cst:132`; `h_query` `:89`. |
+| F9.2 | Growable qSA buffer, no truncation | TODO | UNCHANGED_SINCE_AUDIT: `n_query_all` 16384 cap `src/motor/rt/dom.cst:990`. |
+| F9.3 | Node→box map | TODO | Shared with F8.3. |
+
+## F10 — field typing
+
+| ID | Subtask | Status | Evidence / next step |
+|---|---|---|---|
+| F10.1 | Change counter instead of hashing | VERIFIED_DONE | `6f93b96`; see table above. |
+| F10.2 | Dirty only when value/DOM changed | TODO | VERIFIED_PRESENT: `_ed_pg.dirty = 1` on every real edit `src/ui/browser.cst:1531`. |
+| F10.3 | Paint-only field redraw | TODO | Depends on F1.1/F2. |
+
+## F11 — hint
+
+| ID | Subtask | Status | Evidence / next step |
+|---|---|---|---|
+| F11.1 | Byte compare, no redundant damage | VERIFIED_DONE | `6f93b96`; see table above. |
+| F11.2 | One-entry shaped hint cache | TODO | VERIFIED_PRESENT: `_draw_hint` calls `txt.lay_plain` each paint `src/ui/page_view.cst:1713`; `hint_shapes` counter exists `:701`. |
+| F11.3 | Tile repaint | TODO | Depends on F4.1/F4.2. |
+
+## F12 — per-element style fixed costs
+
+| ID | Subtask | Status | Evidence / next step |
+|---|---|---|---|
+| F12.1 | Pseudo-element gating/index | TODO | VERIFIED_PRESENT: `_walk` computes both pseudos `src/css/style.cst:1460`; bucket scans `_collect` `:702`. |
+| F12.2 | Transition/animation document flags | TODO | VERIFIED_PRESENT: `_element_trans` loops all properties `src/page/anim.cst:271`; `after_restyle` `:519`. |
+| F12.3 | Inline-style parse cache | TODO | VERIFIED_PRESENT: `parse_inline` per element `src/css/style.cst:1425`. |
+| F12.4 | `_age`/`after_restyle` limited to dirty subtrees | TODO | VERIFIED_PRESENT: full `_age` `:1516`; `_settled` `:1528`. |
+
+## F13 — selector matching
+
+| ID | Subtask | Status | Evidence / next step |
+|---|---|---|---|
+| F13.1 | Sibling position cache | TODO | UNCHANGED_SINCE_AUDIT: `_position` `src/css/style.cst:390`; `_match_simple` `:462`. |
+| F13.2 | `:has` memoization/bottom-up | TODO | UNCHANGED_SINCE_AUDIT: `_has_one` `:426`. |
+| F13.3 | Attribute/state buckets | TODO | UNCHANGED_SINCE_AUDIT: `_index` `:173`; `_collect` `:702`. |
+
+## F14 — text
+
+| ID | Subtask | Status | Evidence / next step |
+|---|---|---|---|
+| F14.1 | Reuse shaped runs measure→paint | TODO | VERIFIED_PRESENT: `measure.text_width` keeps width only `src/layout/measure.cst:97`; `_laid_run` `src/ui/page_view.cst:1315`. |
+| F14.2 | Text hash once in `Cmd` | TODO | VERIFIED_PRESENT: `_hash` `src/paint/display_list.cst:340`; snap `:379`; changes `:615`; `_laid_run` hashes `:1315`. |
+| F14.3 | Linear `_break_word` | TODO | VERIFIED_PRESENT: prefix measurement `src/layout/flow.cst:1358`. |
+| F14.4 | `_set_text` alias + `n*8+1` fix | TODO | VERIFIED_PRESENT: `src/layout/build.cst:43-48`. |
+
+## F15 — display-list layout
+
+| ID | Subtask | Status | Evidence / next step |
+|---|---|---|---|
+| F15.1 | Compact `Cmd`/`Snap` | TODO | VERIFIED_PRESENT: `Cmd` `src/paint/display_list.cst:85`; `snap` `:379`. |
+| F15.2 | Clamp tiles; modulo normalization | TODO | VERIFIED_PRESENT: `_tiles` `src/paint/paint.cst:265`; `while` loops `:298-305`. |
+| F15.3 | Never silently drop visible tiles | TODO | VERIFIED_PRESENT: `tiles < MAX_TILES` `:310-312`; S18. |
+
+## F16 — GC
+
+| ID | Subtask | Status | Evidence / next step |
+|---|---|---|---|
+| F16.1 | Nursery/young generation | TODO | UNCHANGED_SINCE_AUDIT: `alloc`/`gc_collect` `src/motor/rt/gc.cst:179,431`. |
+| F16.2 | Incremental marking + write barrier | TODO | UNCHANGED_SINCE_AUDIT. |
+| F16.3 | Word-aligned stack scan/stack maps | TODO | VERIFIED_PRESENT: `gc_stack_range` byte scan `src/motor/rt/gc.cst:287`. |
+| F16.4 | Sweep/segment policy (`madvise`) | TODO | VERIFIED_PRESENT: `gc_sweep_seg` zeroing `:108`; `seg_give` `:90`. |
+| F16.5 | Max pause/histogram instrumentation | TODO | VERIFIED_PRESENT: only cumulative `gc_ms_total` `:453`. |
+
+## F17 — regex budget
+
+| ID | Subtask | Status | Evidence / next step |
+|---|---|---|---|
+| F17.1 | Step budget with error/fallback | TODO | VERIFIED_PRESENT: `rx_run` `src/motor/rt/regex.cst:928`; only `RXS_MAX` `:911`, stack limit `:1496`; no step counter. |
+| F17.2 | Linear-time fallback engine | TODO | Optional; depends on F17.1. |
+
+## F18 — DOM mutation memory
+
+| ID | Subtask | Status | Evidence / next step |
+|---|---|---|---|
+| F18.1 | In-place attribute capacity | TODO | UNCHANGED_SINCE_AUDIT: `dom.alloc` `src/dom/dom.cst:163`; `set_attr` copies `:347`. |
+| F18.2 | Per-node buffers for id/class/style | TODO | UNCHANGED_SINCE_AUDIT. |
+| F18.3 | CSSOM parsed declaration list | TODO | UNCHANGED_SINCE_AUDIT: `style_write` `src/motor/rt/dom.cst:921`. |
+
+## F19 — JIT images/cache/parses
+
+| ID | Subtask | Status | Evidence / next step |
+|---|---|---|---|
+| F19.1 | Retire page images | TODO | UNCHANGED_SINCE_AUDIT: `_page_load` ring `src/motor/host.cst:967`. |
+| F19.2 | Hash cache groups | TODO | UNCHANGED_SINCE_AUDIT: `_for_each_cached` `:1024`; `_cache_trim` `:1073`. |
+| F19.3 | Remove `parses()` double translation | TODO | UNCHANGED_SINCE_AUDIT: `parses` `:1844`; `_run_scripts` `src/page/page.cst:1252`. |
+
+## Secondary findings
+
+| ID | Subtask | Status | Evidence / next step |
+|---|---|---|---|
+| S1 | Limit `_age` to dirty subtrees | TODO | `src/css/style.cst:1516`; `src/page/page.cst:2237`. |
+| S2 | Avoid periodic full restyle / arena reclaim | TODO | `src/page/page.cst:2235-2246`. |
+| S3 | Avoid double layout when scrollbar appears | TODO | `src/page/page.cst:2060-2085`. |
+| S4 | Track moved images instead of list scan | TODO | `src/ui/browser.cst:1103`. |
+| S5 | Reusable hit buffer | TODO | `src/paint/paint.cst:184`; `src/page/page.cst:2168`. |
+| S6 | Background tiles click/viewport clamp; modulo position | TODO | `src/paint/paint.cst:265-329`. |
+| S7 | SVG cache key includes subtree revision | TODO | `src/ui/page_view.cst:1529`. |
+| S8 | Schedule relayout after webfont arrives | TODO | `src/loader/webfont.cst:240-274`; `src/page/page.cst:1097`. |
+| S9 | Viewport-based lazy image deferral | TODO | `src/page/page.cst:604`. |
+| S10 | URL hash map for image lookup | TODO | `src/page/page.cst:516,559,604`. |
+| S11 | Node→watch map for `_img_watch` | TODO | `src/page/page.cst:626`. |
+| S12 | Cache parsed `sizes` | TODO | `src/loader/img_source.cst`. |
+| S13 | iframe counter / reuse frames list | TODO | `src/page/page.cst:1899,2658`. |
+| S14 | Cheaper event dispatch | TODO | `src/motor/rt/dom.cst:1449,1476,1526`. |
+| S15 | Inline-style parse cache | TODO | `src/css/style.cst:1424`; `src/css/sheet.cst:1507`. |
+| S16 | Hash-map `var()` expansion/cache | TODO | `src/css/style.cst:976-1067`. |
+| S17 | Non-quadratic match sort | TODO | `src/css/style.cst:721-731`. |
+| S18 | Do not silently drop visible tiles | TODO | `src/paint/paint.cst:265`; same as F15.3. |
+| S19 | Grow qSA buffer, remove 16384 cap | TODO | `src/motor/rt/dom.cst:990`; same as F9.2. |
+| S20 | Hoist `dl.count` in `_paint` | TODO | `src/ui/page_view.cst:1793`. |
+| S21 | Remove duplicate `_sheets_now` | VERIFIED_DONE | `6f93b96`; `src/page/page.cst:1472`. |
+| S22 | CSSOM parsed declaration list | TODO | `src/motor/rt/dom.cst:921`; same as F18.3. |
+| S23 | Cache `document.all`/`title`/`styleSheets` | TODO | `src/motor/prelude.js:433,449`; `src/motor/api_shadow.js:24,94`. |
+| S24 | Canvas present without full copy/upload | TODO | `src/paint/canvas2d.cst:183-231`; `src/ui/page_view.cst:1549`. |
+| S25 | WASM tier-up for hot functions | TODO | `src/motor/rt/wasm_exec.cst`, `wasm.cst`. |
+| S26 | Parallel/early compile; reuse stacks | TODO | `src/motor/host.cst:902-960,1669`; `src/page/page.cst:1287`. |
+| S27 | Per-call decoder state/pool | TODO | `src/loader/net.cst:530,628,754`. |
+| S28 | Hash-based cache trim | TODO | `src/motor/host.cst:1024-1104`; same as F19.2. |
+| S29 | Hash map for `_made_slot` | TODO | `src/ui/page_view.cst:1397`. |
+| S30 | Larger/2-way `_laid` cache | TODO | `src/ui/page_view.cst:1323`. |
+
+## Summary at plan creation
+
+- Main findings: **19**. Subtasks: **63**.
+- Secondary findings: **30**.
+- Architectural options: **7** (A1–A7); hypotheses: **8** (H1–H8).
+- VERIFIED_DONE: **3** subtasks (F10.1, F11.1, S21) plus the counter/fixture
+  infrastructure.
+- In progress: none.
+- Blocked: none at planning time. Build verification depends on the recorded local
+  dependency snapshot; see `PERFORMANCE_TEST_PLAN.md`.
