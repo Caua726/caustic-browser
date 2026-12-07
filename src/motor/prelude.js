@@ -326,7 +326,7 @@ Object.defineProperty(document,"currentScript",{get:function(){return __curScrip
 var __ep=Object.getPrototypeOf(document.createElement("div"));
 // A frame with nothing loaded in it has no script of its own, and only the builtins can be asked of it: the ones here are those.
 var __bw={};
-var __blankWin=function(id){var w=__bw[id];if(w)return w;var o=__win(id);w=Object.create(globalThis);__bw[id]=w;w.window=w;w.self=w;w.frames=w;w.length=0;w.closed=false;w.parent=globalThis;w.top=top;w.postMessage=o.postMessage;return w};
+var __blankWin=function(id){var w=__bw[id];if(w)return w;var o=__win(id);w=Object.create(globalThis);__bw[id]=w;if(typeof __bn==="object")for(var i=0;i<__bn.length;i++){var k=__bn[i],d=Object.getOwnPropertyDescriptor(globalThis,k);if(!d)continue;if("value" in d)Object.defineProperty(w,k,d);else Object.defineProperty(w,k,{get:d.get&&function(g){return function(){return g.call(globalThis)}}(d.get),set:d.set&&function(f){return function(v){return f.call(globalThis,v)}}(d.set),enumerable:d.enumerable,configurable:true})}w.window=w;w.self=w;w.frames=w;w.length=0;w.closed=false;w.parent=globalThis;w.top=top;w.postMessage=o.postMessage;return w};
 Object.defineProperty(__ep,"contentWindow",{get:function(){if(this.tagName!=="IFRAME")return undefined;var id=__frame(5,this);if(!id)return null;var s=this.getAttribute("src");if(!this.hasAttribute("srcdoc")&&(!s||s==="about:blank"))return __blankWin(id);return __win(id)},enumerable:true,configurable:true});
 Object.defineProperty(__ep,"contentDocument",{get:function(){return this.tagName==="IFRAME"?null:undefined},enumerable:true,configurable:true});
 }
