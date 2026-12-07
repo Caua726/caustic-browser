@@ -143,3 +143,11 @@ console.log([1, , 3].map(x => x * 2).length, 1 in [1, , 3].map(x => x), [1, 2, 3
 function selfG() { var o = {}; Object.defineProperty(o, "st", { get: function () { Object.defineProperty(this, "st", { value: "val", writable: true, configurable: true }); return "val"; }, configurable: true }); return o; }
 function readSt(o) { return o.st; } var sg1 = selfG(), sg2 = selfG(); console.log(readSt(sg1), readSt(sg1), typeof readSt(sg2), readSt(sg2));
 function PS() {} PS.prototype = "not an object"; var ps = new PS(); console.log(Object.getPrototypeOf(ps) === Object.prototype, typeof ps.toString);
+// What a script can tell about the engine from its errors and its prototypes.
+(function(){
+  var msg=function(c){try{return "ok "+eval(c)}catch(e){return e.name+": "+e.message}};
+  console.log(msg("x='"));console.log(msg("("));console.log(msg("}"));console.log(msg("a b"));console.log(msg("return"));console.log(msg("break"));console.log(msg("/"));
+  console.log(msg("(1).toString(99)"));console.log(msg("1 in 1"));console.log(msg("'x'.repeat(-1)"));
+  var ts=Object.prototype.toString;console.log(ts.call(String.prototype),ts.call(Number.prototype),ts.call(Boolean.prototype),ts.call(Array.prototype),Array.isArray(Array.prototype),String.prototype.length);
+  console.log(/'/.test("'"),(/"/).source);
+})();

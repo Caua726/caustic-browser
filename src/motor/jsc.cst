@@ -71,6 +71,17 @@ fn fail(a as *u8, b as *u8) as void {
     tk = T_EOF;
     tk_s = "";
 }
+let is [300]u8 as fail_buf with mut;
+// What V8 says, since pages read it: the token between quotes.
+fn fail_q(a as *u8, b as *u8) as void {
+    let is i64 as n with mut = 0;
+    let is i64 as i with mut = 0;
+    while (cast(i64, a[i]) != 0 && n < 100) { fail_buf[n] = a[i]; n = n + 1; i = i + 1; }
+    i = 0;
+    while (cast(i64, b[i]) != 0 && n < 280) { fail_buf[n] = b[i]; n = n + 1; i = i + 1; }
+    fail_buf[n] = cast(u8, 39); fail_buf[n + 1] = cast(u8, 0);
+    fail(cast(*u8, &fail_buf), cast(*u8, 0));
+}
 
 // ── Lexer ──
 let is i64 as T_EOF with imut = 0;
@@ -191,6 +202,7 @@ fn next() as void {
         } else { break; }
     }
     tk_start = pos;
+    tk_bad_at = -1;
     if (pos >= src_len) { tk = T_EOF; tk_s = ""; return; }
     let is i64 as c = at(pos);
     if (is_id0(c) == 1 || (c == 35 && is_id0(at(pos + 1)) == 1) || (c == 92 && at(pos + 1) == 117)) {
@@ -293,7 +305,20 @@ fn next() as void {
         let is i64 as q = c;
         pos = pos + 1;
         let is i64 as st = pos;
-        while (pos < src_len && at(pos) != q) { if (at(pos) == 92) { pos = pos + 1; } pos = pos + 1; }
+        while (pos < src_len && at(pos) != q) {
+            let is i64 as sc0 = at(pos);
+            if (sc0 == 10 || sc0 == 13) { break; }
+            if (sc0 == 92) { pos = pos + 1; if (at(pos) == 13 && at(pos + 1) == 10) { pos = pos + 1; } }
+            pos = pos + 1;
+        }
+        // Not a string after all. Said only if the parser takes it: a look ahead over a pattern like /'/ may pass by here.
+        if (pos >= src_len || at(pos) != q) {
+            pos = st;
+            tk = T_P;
+            tk_s = dupn(cast(*u8, cast(i64, src) + st - 1), 1);
+            tk_bad_at = tk_start;
+            return;
+        }
         let is *u8 as b = ja(pos - st + 8);
         let is i64 as n with mut = 0;
         pos = st;
@@ -318,17 +343,42 @@ fn next() as void {
     }
     tk = T_P;
     tk_s = dupn(cast(*u8, cast(i64, src) + pos), 1);
+    if (c == 64 || c == 35 || c == 92 || c >= 127 || c < 32) { tk_bad_at = tk_start; }
     pos = pos + 1;
 }
 fn is_p(s as *u8) as i32 { if (tk == T_P && seq(tk_s, s) == 1) { return 1; } return 0; }
 fn is_kw(s as *u8) as i32 { if (tk == T_ID && seq(tk_s, s) == 1) { return 1; } return 0; }
 fn eat(s as *u8) as i32 { if (is_p(s) == 1) { next(); return 1; } return 0; }
 fn eat_kw(s as *u8) as i32 { if (is_kw(s) == 1) { next(); return 1; } return 0; }
-fn expect(s as *u8) as void { if (eat(s) == 0) { fail("expected ", s); } }
+let is i64 as tk_bad_at with mut = -1;
+fn is_reserved_word(w as *u8) as i64 {
+    let is *u8 as all = " break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with ";
+    let is i64 as i with mut = 0;
+    while (cast(i64, all[i]) != 0) {
+        if (all[i] == 32) {
+            let is i64 as j with mut = 0;
+            while (cast(i64, w[j]) != 0 && all[i + 1 + j] == w[j]) { j = j + 1; }
+            if (j > 0 && cast(i64, w[j]) == 0 && all[i + 1 + j] == 32) { return 1; }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+// A token that cannot be here, in V8's words.
+fn unexpected() as void {
+    if (tk == T_EOF) { fail("Unexpected end of input", cast(*u8, 0)); return; }
+    if (tk_bad_at == tk_start) { fail("Invalid or unexpected token", cast(*u8, 0)); return; }
+    if (tk == T_STR) { fail("Unexpected string", cast(*u8, 0)); return; }
+    if (tk == T_NUM) { fail("Unexpected number", cast(*u8, 0)); return; }
+    if (tk == T_TPL) { fail("Unexpected template string", cast(*u8, 0)); return; }
+    if (tk == T_ID && is_reserved_word(tk_s) == 0) { fail_q("Unexpected identifier '", tk_s); return; }
+    fail_q("Unexpected token '", tk_s);
+}
+fn expect(s as *u8) as void { if (eat(s) == 0) { unexpected(); } }
 fn semi() as void {
     if (eat(";") == 1) { return; }
     if (is_p("}") == 1 || tk == T_EOF || tk_nl == 1) { return; }
-    fail("expected ; before ", tk_s);
+    unexpected();
 }
 
 // ── AST ──
@@ -649,7 +699,7 @@ fn parse_params(f as *N) as void {
 }
 fn binding() as *N {
     if (is_p("{") == 1 || is_p("[") == 1) { return primary(); }
-    if (tk != T_ID) { fail("binding name ", tk_s); return nn(E_NULL); }
+    if (tk != T_ID) { unexpected(); return nn(E_NULL); }
     let is *N as id = nn(E_ID);
     id.s = tk_s;
     next();
@@ -840,9 +890,10 @@ fn read_regex() as *N {
         if (c == 91) { cls = 1; }
         if (c == 93) { cls = 0; }
         if (c == 47 && cls == 0) { break; }
-        if (c == 10) { fail("newline in a regular expression", NONE()); return nn(E_NULL); }
+        if (c == 10 || c == 13) { break; }
         pos = pos + 1;
     }
+    if (pos >= src_len || at(pos) != 47) { fail("Invalid regular expression: missing /", cast(*u8, 0)); return nn(E_NULL); }
     let is *N as r = nn(E_REGEX);
     r.s = dupn(cast(*u8, cast(i64, src) + st), pos - st);
     r.flag = pos - st;
@@ -974,7 +1025,7 @@ fn primary() as *N {
         return id;
     }
     if (is_p("/") == 1 || is_p("/=") == 1) { return read_regex(); }
-    fail("unexpected token ", tk_s);
+    unexpected();
     return nn(E_NULL);
 }
 fn func_expr(is_async as i64) as *N {
@@ -1657,6 +1708,23 @@ let is i64 as with_count with mut = 0;
 // eval, called by that name, sees the names where it is. It gets them as they are declared by now,
 // each with a function to read it and one to write it: they are ordinary closures, so whatever
 // else the compiler does about what is captured holds for these too. See __evalIn.
+// return, break and continue with nothing around them to go to.
+fn illegal_jumps(n as *N, in_fn as i64, it as i64, br as i64) as void {
+    if (is_null(n) == 1 || failed == 1) { return; }
+    let is i64 as k = n.k;
+    let is i64 as f2 with mut = in_fn;
+    let is i64 as i2 with mut = it;
+    let is i64 as b2 with mut = br;
+    if (k == S_RET && in_fn == 0) { fail("Illegal return statement", cast(*u8, 0)); return; }
+    if (k == S_BREAK && br == 0 && cast(i64, n.s) == 0) { fail("Illegal break statement", cast(*u8, 0)); return; }
+    if (k == S_CONT && it == 0 && cast(i64, n.s) == 0) { fail("Illegal continue statement: no surrounding iteration statement", cast(*u8, 0)); return; }
+    if (k == E_FN || k == S_FN) { f2 = 1; i2 = 0; b2 = 0; }
+    if (k == S_FOR || k == S_OF || k == S_FORIN || k == S_WHILE || k == S_DO) { i2 = 1; b2 = 1; }
+    if (k == S_SWITCH) { b2 = 1; }
+    illegal_jumps(n.a, f2, i2, b2); illegal_jumps(n.b, f2, i2, b2); illegal_jumps(n.c, f2, i2, b2); illegal_jumps(n.d, f2, i2, b2);
+    let is *N as x with mut = n.list;
+    while (is_null(x) == 0) { illegal_jumps(x, f2, i2, b2); x = x.next; }
+}
 fn eval_names(n as *N, sc as *Scope) as void {
     let is *N as arr = nn(E_ARR);
     let is *N as tail with mut = cast(*N, 0);
@@ -6047,7 +6115,7 @@ fn translate_plain(source as *u8, n as i64, out_n as *i64) as *u8 {
     let is *Func as top = func_new(cast(*Func, 0), prog, 0);
     let is *Scope as sc = scope_new(cast(*Scope, 0), top);
     top.root = sc;
-    if (eval_mode == 1) { top.strict = has_directive(prog.list); }
+    if (eval_mode == 1) { top.strict = has_directive(prog.list); illegal_jumps(prog, 0, 0, 0); }
     hoist_vars(prog, sc, top, 0);
     // var and function at the top of a script are properties of the global object, which every
     // script and every eval sees. The prelude's own, named __, stay out of the page's sight.
