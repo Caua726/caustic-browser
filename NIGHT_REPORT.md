@@ -8,7 +8,12 @@ existed; `main` was never touched). Worktree:
 
 `6f93b96` on `agent/night-browser` — 5 files changed, 205 insertions(+), 21 deletions(-):
 `src/ui/page_view.cst`, `src/ui/browser.cst`, `src/page/page.cst`,
-`tests/check/field.html`, `tests/check/computed.html`. `main` stayed at `aa99bec`.
+`tests/check/field.html`, `tests/check/computed.html`. Documentation is in `4810ca4`.
+`main` stayed at `aa99bec`; the worktree was clean after the commits.
+
+Post-commit verification of the built artifacts (same source, binary built before the
+temporary dependency line was reverted): tokenizer 7032/7032, paint all pass, window
+`--check` all pass, exit 0.
 
 ## Verified patches
 

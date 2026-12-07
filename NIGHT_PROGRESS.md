@@ -64,5 +64,9 @@
 - Final independent review (round 3): clean, no new or remaining correctness findings.
   Confirmed one `_sheets_now` pass is complete, the computed fixture discriminates the
   path (`rgb(1, 2, 3)` without the sync), and the mmap/destroy lifetime is safe.
-- Committed on `agent/night-browser`: `6f93b96` — 5 files, 205 insertions, 21 deletions.
-  `main` remains at `aa99bec`; nothing was merged, rebased or pushed.
+- Committed on `agent/night-browser`: `6f93b96` — 5 files, 205 insertions, 21 deletions;
+  docs in `4810ca4`. `main` remains at `aa99bec`; nothing was merged, rebased or pushed.
+- Post-commit verification of the built artifacts:
+  `tokenizer: 7032 html5lib cases pass`, `paint: all checks pass`,
+  `browser: all checks pass` (exit 0). Worktree clean; `main` untouched.
+- Final cgroup: memory.current ~0.43 GiB / 2.5 GiB, no OOM/max/high events; 44 GB free.
