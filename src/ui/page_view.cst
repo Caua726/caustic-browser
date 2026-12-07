@@ -73,6 +73,11 @@ struct Hooks {
     menu     as PointerFn;  // asked for a context menu
 }
 
+// A hint is a link's address, which the browser keeps under MAX_URL (8192); room to spare.
+let is i64 as HINT_MAX with imut = 16384;
+
+// Exactly the toolkit's default 256-byte widget-data stride; a new field here needs the
+// tree's data_bytes raised first.
 struct Data {
     list  as *dl.List;
     hooks as *Hooks;
@@ -92,6 +97,9 @@ struct Data {
     shape as i64;        // the pointer's, from the last time it moved
     hint  as *u8;        // a line shown over the corner of the page
     hint_n as i64;
+    // Its bytes, copied: whoever calls set_hint reuses the buffer it passes, and comparing
+    // the new bytes against that same buffer would always say they are equal.
+    hint_own as *u8;
 
     // Text selected, from one run's byte to another's, in the list's order.
     sel_on   as i64;
@@ -125,12 +133,19 @@ let is i32 as _ready with mut = 0;
 let is txt.Run as _run with mut;
 let is txt.Run as _mrun with mut;
 
+fn _destroy(t as *tree.Tree, w as i64, data as *u8) as void {
+    let is *Data as d = cast(*Data, data);
+    if (cast(i64, d.hint_own) > 0) { mem.core.munmap(d.hint_own, HINT_MAX); }
+    d.hint_own = cast(*u8, 0);
+}
+
 fn _init(t as *tree.Tree) as void {
     measure.set_backend(fn_ptr(_measure_text), cast(*u8, t));
     canvas2d.set_text_backend(fn_ptr(_canvas_text), cast(*u8, t));
     webfont.attach(txt.of(t));
     if (_ready == 1) { return; }
     _kind = widget.kind("page_view", sizeof(Data));
+    _kind.destroy = fn_ptr(_destroy);
     _kind.measure = fn_ptr(_measure);
     _kind.paint = fn_ptr(_paint);
     _kind.caret = fn_ptr(_area_rect);
@@ -170,6 +185,9 @@ fn create(t as *tree.Tree, parent as i64, list as *dl.List, hooks as *Hooks) as 
     d.shape = cast(i64, tree.SHAPE_DEFAULT);
     d.hint = cast(*u8, 0);
     d.hint_n = 0;
+    d.hint_own = mem.core.mmap_anon(HINT_MAX);
+    // Failure is (u8*)-1 here, not null; without a buffer every hint is just marked.
+    if (cast(i64, d.hint_own) <= 0) { d.hint_own = cast(*u8, 0); }
     d.sel_on = 0;
     d.selecting = 0;
     d.field = 0;
@@ -209,6 +227,10 @@ let is f64 as _shift_dx with mut = 0.0;
 let is f64 as _shift_dy with mut = 0.0;
 let is i64 as _hint_was with mut = 0;
 let is i64 as _hint_dirty with mut = 0;
+// For --check: how many times a hint was marked for repaint, and how many times one was
+// shaped. A hint that did not change should move neither.
+let is i64 as _hint_marks with mut = 0;
+let is i64 as _hint_shapes with mut = 0;
 
 // The same when only this much of the page, in its own coordinates, looks any different:
 // only that is painted again, the way a caret blinking is.
@@ -631,20 +653,52 @@ fn _field_arrange(t as *tree.Tree, w as i64, data as *u8, r as *math.rect.Rect) 
     layout.place(t, tree.first_child(t, w), &at);
 }
 
-// A line of text over the page's corner, or none with n of 0. It is not copied.
+// Whether two hints say the same thing, which is the only case where the second one has
+// nothing to repaint.
+fn _same_hint(a as *u8, b as *u8, n as i64) as i64 {
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        if (a[i] != b[i]) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// A line of text over the page's corner, or none with n of 0. It is copied, because the
+// caller reuses the buffer it passes.
 fn set_hint(t as *tree.Tree, w as i64, s as *u8, n as i64) as void {
     let is *Data as d = cast(*Data, tree.data(t, w));
     if (d.hint_n == 0 && n == 0) { return; }
-    d.hint = s;
-    d.hint_n = n;
+    // The pointer did not leave the link it was on: the bytes are the same, so there is
+    // nothing to mark for repaint, and nothing to shape again after it.
+    let is i64 as own = cast(i64, d.hint_own);
+    if (own > 0 && n > 0 && n == d.hint_n && _same_hint(d.hint_own, s, n) == 1) { return; }
+    if (own > 0) {
+        let is i64 as i with mut = 0;
+        while (i < n && i < HINT_MAX - 1) {
+            d.hint_own[i] = s[i];
+            i = i + 1;
+        }
+        d.hint_own[i] = cast(u8, 0);
+        d.hint = d.hint_own;
+        d.hint_n = i;
+    } else {
+        // No room of its own: the old pointer, and no comparison to make.
+        d.hint = s;
+        d.hint_n = n;
+    }
     let is i64 as other = tree.blinked(t);
     if (other != 0 && other != w) {
         widget.changed(t, w, widget.CHANGED_PAINT);
         return;
     }
+    _hint_marks = _hint_marks + 1;
     _hint_dirty = 1;
     tree.blink(t, w);
 }
+
+fn hint_marks() as i64 { return _hint_marks; }
+fn hint_shapes() as i64 { return _hint_shapes; }
 
 // The texture of an image goes with the page that showed it.
 fn release_image(t as *tree.Tree, im as *dl.Image) as void {
@@ -1655,6 +1709,7 @@ fn _draw_hint(svc as *txt.Service, d as *Data, p as *painter.Painter) as void {
     pp.max_lines = 1;
     pp.ellipsis = 1;
     pp.width = p.rect.w * 0.6;
+    _hint_shapes = _hint_shapes + 1;
     if (txt.lay_plain(svc, &_run, d.hint, d.hint_n, &st, &pp) == 0) { return; }
     let is f64 as h = _run.height + 8.0;
     let is f64 as y = p.rect.y + p.rect.h - h;

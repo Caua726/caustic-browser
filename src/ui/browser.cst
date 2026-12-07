@@ -1279,6 +1279,7 @@ let is *dom.Node as _ed_node with mut = cast(*dom.Node, 0);
 let is i64 as _ed_widget with mut = 0;
 let is i64 as _ed_area with mut = 0;
 let is i64 as _ed_enter with mut = 0;
+let is i64 as _ed_changed with mut = 0;   // its widget says the text changed
 let is ui.style.Overrides as _ed_over with mut;
 
 fn _ed_text(n as *i64) as *u8 {
@@ -1295,6 +1296,7 @@ fn _drop_editor() as void {
     if (_ed_widget == 0) { return; }
     pv.close_field(br.t, _ed_doc.view);
     _ed_widget = 0;
+    _ed_changed = 0;
     _ed_node = cast(*dom.Node, 0);
     _ed_doc = cast(*Doc, 0);
 }
@@ -1408,6 +1410,10 @@ fn _same_word(s as *u8, n as i64, lit as *u8) as i64 {
 }
 
 fn _entered(t as *ui.tree.Tree, w as i64, arg as *u8, user as *u8) as void { _ed_enter = 1; }
+// The widget knows when its text changed; the loop should not have to read it to find out.
+fn _field_changed(t as *ui.tree.Tree, w as i64, arg as *u8, user as *u8) as void {
+    if (w == _ed_widget) { _ed_changed = 1; }
+}
 
 // A field of the page ready for typing, with the caret at a byte, or all of it selected
 // for a negative one.
@@ -1458,6 +1464,7 @@ fn _open_editor(d as *Doc, n as *dom.Node, caret as i64) as void {
         if (ph != null) { ui.entry.set_placeholder(t, ed, ph.value, ph.value_len); }
         ui.on(t, ed, ui.signal.ACTIVATED, fn_ptr(_entered));
     }
+    ui.on(t, ed, ui.signal.CHANGED, fn_ptr(_field_changed));
     // It should read as the page's field: the page's colours, font and size, and no frame.
     // The holder hides the text under it, with the box's corners, which a widget taller
     // than the box could not.
@@ -1487,6 +1494,7 @@ fn _open_editor(d as *Doc, n as *dom.Node, caret as i64) as void {
     if (fam[fam_n] == 0) { _ed_over.family = cast(*u8, &_ed_family); }
     _ed_over.weight = cast(i64, st.v.f[pr.P_FONT_WEIGHT]);
     ui.tree.set_overrides(t, ed, &_ed_over);
+    _ed_changed = 0;
     _ed_widget = ed;
     _ed_node = n;
     _ed_doc = d;
@@ -1506,28 +1514,25 @@ fn _open_editor(d as *Doc, n as *dom.Node, caret as i64) as void {
 
 // Between events: Enter submits, and a field the focus has left goes back to the page. A
 // menu holds the focus without the field having lost it, as its own right-click menu does.
-let is i64 as _ed_seen with mut = 0;
+// For --check: how many times the open field's text was read to look for a change.
+let is i64 as _ed_reads with mut = 0;
+fn editor_reads() as i64 { return _ed_reads; }
 fn _follow_editor() as void {
     // What was typed since the last look, for the page's scripts, as they would have it.
     if (_ed_widget != 0 && pg.holds(_ed_doc.pg, _ed_pg) == 0) { _drop_editor(); }
     if (_ed_widget != 0 && pg.js_on(_ed_pg) == 1) {
-        let is i64 as tn0 with mut = 0;
-        let is *u8 as tx = _ed_text(&tn0);
-        let is i64 as hh with mut = tn0 + 1;
-        let is i64 as ti with mut = 0;
-        while (ti < tn0) { hh = hh * 1099511628211 + cast(i64, tx[ti]); ti = ti + 1; }
-        if (hh != _ed_seen) {
-            let is i64 as was_seen = _ed_seen;
-            _ed_seen = hh;
-            if (was_seen != 0) {
-                forms.set_value(&_ed_pg.doc, _ed_node, tx, tn0);
-                pg.js_event(_ed_pg, _ed_node, "input", 5, cast(*i64, 0));
-                _ed_pg.dirty = 1;
-                pg.js_clear();
-                _keep_js(_ed_doc);
-            }
+        if (_ed_changed == 1) {
+            _ed_changed = 0;
+            let is i64 as tn0 with mut = 0;
+            _ed_reads = _ed_reads + 1;
+            let is *u8 as tx = _ed_text(&tn0);
+            forms.set_value(&_ed_pg.doc, _ed_node, tx, tn0);
+            pg.js_event(_ed_pg, _ed_node, "input", 5, cast(*i64, 0));
+            _ed_pg.dirty = 1;
+            pg.js_clear();
+            _keep_js(_ed_doc);
         }
-    } else if (_ed_widget == 0) { _ed_seen = 0; }
+    } else if (_ed_widget == 0) { _ed_changed = 0; }
     if (_ed_widget == 0 || br.n == 0 || ui.app.window_valid(br.a, br.win) == 0) { return; }
     let is *Doc as d = _ed_doc;
     if (_ed_enter == 1) {
@@ -2614,6 +2619,107 @@ fn _focus_in(i as i64) as i32 {
     return cast(i32, ui.router.focused(br.t, br.r) == _doc(i).entry);
 }
 
+fn _attr_is(n as *dom.Node, name as *u8, nl as i64, want as *u8, wn as i64) as i32 {
+    let is *dom.Attr as a = dom.find_attr(n, name, nl);
+    if (a == null) { return 0; }
+    return cast(i32, dom._same(a.value, a.value_len, want, wn));
+}
+
+// An unchanged hint is not marked for repaint again; clearing it once is enough.
+fn _hint_checks() as void {
+    _rounds(2);
+    let is *Doc as d = _doc(0);
+    let is *u8 as one = "https://example.test/a";
+    let is *u8 as two = "https://example.test/b";
+    let is i64 as n = 22;
+    pv.set_hint(br.t, d.view, cast(*u8, 0), 0);
+    _rounds(1);
+    let is i64 as m0 = pv.hint_marks();
+    pv.set_hint(br.t, d.view, one, n);
+    let is i64 as m1 = pv.hint_marks();
+    _rounds(1);
+    let is i64 as s1 = pv.hint_shapes();
+    pv.set_hint(br.t, d.view, one, n);
+    let is i64 as m2 = pv.hint_marks();
+    _rounds(2);
+    let is i64 as s2 = pv.hint_shapes();
+    pv.set_hint(br.t, d.view, two, n);
+    let is i64 as m3 = pv.hint_marks();
+    _expect("an unchanged hint is not marked again", cast(i32, m1 == m0 + 1 && m2 == m1));
+    _expect("an unchanged hint is not shaped again", cast(i32, s2 == s1));
+    _expect("a changed hint is marked", cast(i32, m3 == m2 + 1));
+    // The pointer moved to another link of the same resolved length: the caller rewrites
+    // one buffer, so the hint must have kept its own copy to tell them apart.
+    let is [32]u8 as buf with mut;
+    let is i64 as i with mut = 0;
+    while (i < n) { buf[i] = one[i]; i = i + 1; }
+    buf[n] = cast(u8, 0);
+    let is i64 as b0 = pv.hint_marks();
+    pv.set_hint(br.t, d.view, cast(*u8, &buf), n);
+    let is i64 as b1 = pv.hint_marks();
+    i = 0;
+    while (i < n) { buf[i] = two[i]; i = i + 1; }
+    buf[n] = cast(u8, 0);
+    pv.set_hint(br.t, d.view, cast(*u8, &buf), n);
+    let is i64 as b2 = pv.hint_marks();
+    _expect("a reused hint buffer still tells links apart", cast(i32, b1 == b0 + 1 && b2 == b1 + 1));
+    let is i64 as m4 = pv.hint_marks();
+    pv.set_hint(br.t, d.view, cast(*u8, 0), 0);
+    let is i64 as m5 = pv.hint_marks();
+    pv.set_hint(br.t, d.view, cast(*u8, 0), 0);
+    let is i64 as m6 = pv.hint_marks();
+    _expect("clearing a hint is marked once", cast(i32, m5 == m4 + 1 && m6 == m5));
+}
+
+// Typing reads the field only when it changed, and the page sees one input event.
+fn _field_checks() as void {
+    let is *Doc as d = _doc(br.cur);
+    open_address(cast(*u8, "tests/check/field.html"), 22);
+    _rounds(30);
+    _expect("the field fixture loads", cast(i32, cast(i64, d.pg) != 0 && d.pg.loaded == 1));
+    if (cast(i64, d.pg) == 0 || d.pg.loaded == 0) { return; }
+    let is *dom.Node as f = pg.first_of(d.pg, "input");
+    _expect("the fixture has its field", cast(i32, f != null));
+    if (f == null) { return; }
+    _open_editor(d, f, 0 - 1);
+    _expect("the field opens for typing", cast(i32, _ed_widget != 0));
+    if (_ed_widget == 0) { return; }
+    let is i64 as r0 = editor_reads();
+    _follow_editor();
+    let is i64 as r1 = editor_reads();
+    _follow_editor();
+    let is i64 as r2 = editor_reads();
+    _expect("an idle field is not read again", cast(i32, r1 == r0 && r2 == r1));
+    ui.entry.set_text(br.t, _ed_widget, "xy", 2);
+    _follow_editor();
+    let is i64 as r3 = editor_reads();
+    let is i64 as vn with mut = 0;
+    let is *u8 as v = forms.value_of(&d.pg.doc, f, &vn);
+    let is *dom.Node as body = pg.first_of(d.pg, "body");
+    _expect("typing writes the value", cast(i32, dom._same(v, vn, "xy", 2) == 1));
+    _expect("one input event reaches the page", _attr_is(body, "data-n", 6, "1", 1));
+    _expect("the handler sees the typed value", _attr_is(body, "data-value", 10, "xy", 2));
+    _expect("a changed field is read once", cast(i32, r3 == r2 + 1));
+    _follow_editor();
+    _expect("an unchanged field fires no event", _attr_is(body, "data-n", 6, "1", 1));
+    _expect("and is not read again", cast(i32, editor_reads() == r3));
+    _close_editor();
+    _expect("closing the field returns it", cast(i32, _ed_widget == 0));
+    _rounds(2);
+}
+
+// A rule inserted from script counts before the same turn's getComputedStyle reads it.
+fn _computed_checks() as void {
+    let is *Doc as d = _doc(br.cur);
+    open_address(cast(*u8, "tests/check/computed.html"), 25);
+    _rounds(30);
+    _expect("the computed fixture loads", cast(i32, cast(i64, d.pg) != 0 && d.pg.loaded == 1));
+    if (cast(i64, d.pg) == 0 || d.pg.loaded == 0) { return; }
+    let is *dom.Node as body = pg.first_of(d.pg, "body");
+    _expect("a rule inserted from script counts at once", _attr_is(body, "data-color", 10, "rgb(4, 5, 6)", 12));
+    _rounds(2);
+}
+
 // Drives the window through what a person does with tabs. Returns the failures.
 fn check() as i64 {
     _rounds(10);
@@ -2659,6 +2765,10 @@ fn check() as i64 {
     _rounds(5);
     _expect("closing the current one shows what is left", cast(i32, br.n == 1 && br.cur == 0 && _one_active_at(0) == 1));
     _expect("and the focus goes there", _focus_in(0));
+
+    _hint_checks();
+    _field_checks();
+    _computed_checks();
 
     close_tab(0);
     _rounds(5);
