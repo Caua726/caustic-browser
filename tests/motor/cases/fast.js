@@ -151,3 +151,13 @@ function PS() {} PS.prototype = "not an object"; var ps = new PS(); console.log(
   var ts=Object.prototype.toString;console.log(ts.call(String.prototype),ts.call(Number.prototype),ts.call(Boolean.prototype),ts.call(Array.prototype),Array.isArray(Array.prototype),String.prototype.length);
   console.log(/'/.test("'"),(/"/).source);
 })();
+// A proxy up the prototype chain answers reads, writes and 'in', with the first object as receiver.
+(function(){
+  var out=[],real={};Object.defineProperty(real,"acc",{set(v){out.push("setter "+(this===real))},get(){return 9},configurable:true});
+  var px=new Proxy(real,{get(k,b,r){out.push("get "+String(b)+" "+(r===o));return k[b]},set(k,b,w,r){out.push("set "+b+" "+(r===o));k[b]=w;return true},has(k,b){out.push("has "+String(b));return b in k}});
+  var o=Object.create(px);
+  o.x=1;o.acc=2;out.push(Object.getOwnPropertyNames(o).length+" "+real.x);
+  out.push(o.y+" "+o.acc+" "+("zz" in o));
+  class C{constructor(){this.f=5}}function B(){}B.prototype=px;Reflect.construct(C,[],B);out.push(real.f);
+  console.log(out.join("|"));
+})();

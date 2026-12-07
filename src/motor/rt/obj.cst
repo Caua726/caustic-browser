@@ -591,7 +591,15 @@ fn get_slow(ov as i64, key as i64, ic as *i64) as i64 {
     }
     let is i64 as pv with mut = start;
     let is i64 as depth with mut = 1;
+    let is i64 as via_px with mut = 0;
     while (is_ptr(pv) == 1) {
+        // A proxy up the chain answers for itself, with the object first asked as the receiver.
+        if (kind_of(pv) == K_PROXY) {
+            let is i64 as pf = px_trap(pv, "get");
+            if (pf != 0) { return rt_fcall(pf, cast(*Obj, pv).env[1], 3, cast(*Obj, pv).env[0], key, ov, UNDEF); }
+            pv = cast(*Obj, pv).env[0]; via_px = 1;
+            continue;
+        }
         let is *Obj as h = cast(*Obj, pv);
         if (cast(u64, h.shape) < 4096) { in_dbg_chain(ov, key, start, pv); return UNDEF; }
         let is i64 as hi = shape_find(h.shape, key);
@@ -602,6 +610,7 @@ fn get_slow(ov as i64, key as i64, ic as *i64) as i64 {
                 if (ac.getter == UNDEF) { return UNDEF; }
                 return rt_fcall(ac.getter, ov, 0, UNDEF, UNDEF, UNDEF, UNDEF);
             }
+            if (via_px == 1) { return val; }
             if (depth == 1 && cast(i64, ic) != 0 && is_obj(ov) == 1) {
                 ic[0] = cast(i64, cast(*Obj, ov).shape); ic[1] = hi; ic[2] = pv; ic[3] = cast(i64, h.shape);
             }
@@ -912,7 +921,15 @@ fn set_slow(ov as i64, key as i64, v as i64, ic as *i64) as void {
         return;
     }
     let is i64 as pv with mut = o.proto;
+    let is i64 as via_px with mut = 0;
     while (is_ptr(pv) == 1) {
+        // A proxy up the chain decides the write, told which object it was for.
+        if (kind_of(pv) == K_PROXY) {
+            let is i64 as pf = px_trap(pv, "set");
+            if (pf != 0) { rt_fcall(pf, cast(*Obj, pv).env[1], 4, cast(*Obj, pv).env[0], key, v, ov); return; }
+            pv = cast(*Obj, pv).env[0]; via_px = 1;
+            continue;
+        }
         let is *Obj as h = cast(*Obj, pv);
         let is i64 as hi = shape_find(h.shape, key);
         if (hi >= 0) {
@@ -930,7 +947,7 @@ fn set_slow(ov as i64, key as i64, v as i64, ic as *i64) as void {
     if ((o.frozen & 32) != 0) { return; }
     let is *Shape as old = o.shape;
     obj_add(o, key, v);
-    if (cast(i64, ic) != 0) { ic[0] = cast(i64, old); ic[1] = o.shape.idx; ic[2] = cast(i64, o.shape); }
+    if (via_px == 0 && cast(i64, ic) != 0) { ic[0] = cast(i64, old); ic[1] = o.shape.idx; ic[2] = cast(i64, o.shape); }
 }
 fn rt_set(ov as i64, key as i64, v as i64, ic as *i64) as void {
     if ((ov & PTR_MASK) == 0) {
@@ -1303,6 +1320,7 @@ fn rt_in(kv as i64, ov as i64) as i64 {
     let is i64 as key = key_of(kv);
     let is i64 as w with mut = ov;
     while (is_ptr(w) == 1) {
+        if (w != ov && kind_of(w) == K_PROXY) { return proxy_has(w, key); }
         if (own_has(w, key) == 1) { return TRUEV; }
         if (kind_of(w) == K_HOST && host_get(w, key) != 0) { return TRUEV; }
         w = cast(*Obj, w).proto;
