@@ -87,9 +87,9 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 
 | ID | Subtask | Status | Evidence / next step |
 |---|---|---|---|
-| F8.1 | Paint-less measurement layout | VERIFIED_DONE | `relayout(.., null)` for a script's measurement skips paint (`_measure_list`; slow mode keeps old); hits painted lazily in `hit_at` (`unpainted`); `tests/check/measure.html` 40 class+rect asks: lists painted 43→2 (`CAUSTIC_SLOW=1` A/B), layouts 42. F8-geo. |
-| F8.2 | Reuse measurement layout for visible list | VERIFIED_DONE | `refresh` paints the measured boxes when nothing restyled/moved since (`n_measured_kept`, count 6), list parity `same_as_laid_out`. F8-geo. |
-| F8.3 | Node→box map | VERIFIED_DONE | Node→box index per `layout.run` (`_index`, `Node.box_ix/box_gen`, `Box.ix_gen`); `box_walks` 0 in measure check; `build/bench_rect.html` 10000 rects on 20000 spans 50.7 s→42 ms (with the sheet-scan fix below). F8-geo. |
+| F8.1 | Paint-less measurement layout | VERIFIED_DONE | `relayout(.., null)` for a script's measurement skips paint (`_measure_list`; slow mode keeps old); hits painted lazily in `hit_at` (`unpainted`); `tests/check/measure.html` 40 class+rect asks: lists painted 43→2 (`CAUSTIC_SLOW=1` A/B), layouts 42. `a0ef555`. |
+| F8.2 | Reuse measurement layout for visible list | VERIFIED_DONE | `refresh` paints the measured boxes when nothing restyled/moved since (`n_measured_kept`, count 6), list parity `same_as_laid_out`. `a0ef555`. |
+| F8.3 | Node→box map | VERIFIED_DONE | Node→box index per `layout.run` (`_index`, `Node.box_ix/box_gen`, `Box.ix_gen`); `box_walks` 0 in measure check; `build/bench_rect.html` 10000 rects on 20000 spans 50.7 s→42 ms (with the sheet-scan fix below). `a0ef555`. |
 
 ## F9 — DOM lookups
 
@@ -97,15 +97,15 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 |---|---|---|---|
 | F9.1 | Lazy id/class/tag indexes | VERIFIED_DONE | Lazy id index in `h_by_id` (`src/motor/host.cst`), built on the second ask with `dom.tree_gen` unchanged, first element in tree order per id; `add_attr` now bumps `tree_gen`; `tests/check/ids.html` (dupes, remove, insert, id change); `build/bench_ids.html` 20000 lookups / 5000 elements: 670→12 ms. Class/tag indexes not built: qSA/`getElementsBy*` go through selectors (see F13.3). `658d3d8`. |
 | F9.2 | Growable qSA buffer, no truncation | VERIFIED_DONE | `h_query_all` with cap 0 fills a host-owned growable list, one pass, no 16384 truncation and no 128 KiB GC buffer per call; `tests/check/query.html` 20000 matches in order. `658d3d8`. |
-| F9.3 | Node→box map | VERIFIED_DONE | Same as F8.3. F8-geo. |
+| F9.3 | Node→box map | VERIFIED_DONE | Same as F8.3. `a0ef555`. |
 
 ## F10 — field typing
 
 | ID | Subtask | Status | Evidence / next step |
 |---|---|---|---|
 | F10.1 | Change counter instead of hashing | VERIFIED_DONE | `6f93b96`; see table above. |
-| F10.2 | Dirty only when value/DOM changed | TODO | VERIFIED_PRESENT: `_ed_pg.dirty = 1` on every real edit `src/ui/browser.cst:1531`. |
-| F10.3 | Paint-only field redraw | TODO | Depends on F1.1/F2. |
+| F10.2 | Dirty only when value/DOM changed | VERIFIED_DONE | `_follow_editor` marks the page only when `pg.typing_shows` (a rule reads `[value]`/`:empty` — `Engine.asks_value` — or the `input` handler touched the DOM, or slow mode); close still marks it. `tests/check/field2.html`: 5 keys, layouts 5→0 (`CAUSTIC_SLOW=1` A/B); listener case in `field.html` still lays out. F10-typing. |
+| F10.3 | Paint-only field redraw | VERIFIED_DONE | Listener-free typing paints nothing of the page (`_n(3)` unchanged), only the field widget; on close the list equals a fresh layout. F10-typing. |
 
 ## F11 — hint
 
@@ -221,7 +221,7 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 
 | ID | Finding | Status | Evidence |
 |---|---|---|---|
-| N1 | `_sheets_now` never cleared `sheets_touched` (the full pass also finds scripts), so every geometry/computed-style read after any sheet or script touch walked the whole document | VERIFIED_DONE | `sheets_touched = 2` = sheets seen; `sheets_scans` counter 0 in measure check; `build/bench_rect2.html` 500 rects / 20000 divs 8757 ms→<1 ms. F8-geo. |
+| N1 | `_sheets_now` never cleared `sheets_touched` (the full pass also finds scripts), so every geometry/computed-style read after any sheet or script touch walked the whole document | VERIFIED_DONE | `sheets_touched = 2` = sheets seen; `sheets_scans` counter 0 in measure check; `build/bench_rect2.html` 500 rects / 20000 divs 8757 ms→<1 ms. `a0ef555`. |
 | N2 | `getBoundingClientRect` of an inline element returns 0 (no box of its own) | OPEN (correctness, not performance) | `build/bench_rect.html` `w=0`, before and after. |
 
 ## Summary at plan creation

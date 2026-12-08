@@ -100,6 +100,7 @@ struct Engine {
     state_sibling as i64;      // a rule asks about a person's doing across + or ~
     reflow   as i64;           // since styling began, an element changed in what layout reads
     era      as i64;           // the styling of all of it that the styles in memory are from
+    asks_value as i64;         // a rule reads [value] or :empty, which typing into a field changes
     era_was  as i64;           // and the one before, kept until this one is done
     base     as *u8;
     keyframes as *sh.Keyframes;
@@ -157,6 +158,7 @@ fn init(e as *Engine, a as *arena.Arena, ia as *arena.Arena, base as *u8) as voi
     e.root_em = 16.0;
     e.has_has = 0;
     e.state_sibling = 0;
+    e.asks_value = 0;
     e.reflow = 0;
     e.base = base;
     if (_initial_ready == 0) {
@@ -215,6 +217,27 @@ fn _selector_has(x as *sh.Selector, depth as i64) as i64 {
     return 0;
 }
 
+// Whether x reads what typing into a field changes: its value attribute, or a textarea's text.
+fn _selector_value(x as *sh.Selector, depth as i64) as i64 {
+    if (depth > 32) { return 1; }
+    let is *sh.Compound as c with mut = x.right;
+    while (c != null) {
+        let is *sh.Simple as s with mut = c.first;
+        while (s != null) {
+            if (s.kind == sh.S_EMPTY) { return 1; }
+            if (s.kind == sh.S_ATTR && s.n == 5 && decl.eq(s.s, s.n, "value") == 1) { return 1; }
+            let is *sh.Selector as y with mut = s.sub;
+            while (y != null) {
+                if (_selector_value(y, depth + 1) == 1) { return 1; }
+                y = y.next;
+            }
+            s = s.next;
+        }
+        c = c.left;
+    }
+    return 0;
+}
+
 // Whether a sibling combinator is anywhere in x, inside :is(), :not() and :has() too.
 fn _selector_sibling(x as *sh.Selector, depth as i64) as i64 {
     if (depth > 32) { return 1; }
@@ -240,6 +263,7 @@ fn _index(e as *Engine, x as *sh.Selector, r as *sh.Rule) as void {
     let is *Entry as en = cast(*Entry, arena.alloc(e.ia, sizeof(Entry)));
     // A rule that looks down from an element: this page's styles cannot be redone a part at a time.
     if (e.has_has == 0 && _selector_has(x, 0) == 1) { e.has_has = 1; }
+    if (e.asks_value == 0 && _selector_value(x, 0) == 1) { e.asks_value = 1; }
     en.sel = x;
     en.rule = r;
     en.seq = e.seq;
