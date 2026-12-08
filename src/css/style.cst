@@ -582,7 +582,56 @@ fn _nth_ok(k as i64, a as i64, b as i64) as i64 {
     return 0;
 }
 
+// Where n is among its siblings, from the first or the last, of all or of its name. Styling goes
+// through siblings in order, so each is one more than the one before, kept until the tree
+// changes; asking each element of a long list walked all those before it.
+let is i64 as _pos_walks with mut = 0;
+fn pos_walks() as i64 { return _pos_walks; }
 fn _position(n as *dom.Node, from_end as i64, of_type as i64) as i64 {
+    if (slow() == 1 || n.parent == null) { return _position_walk(n, from_end, of_type); }
+    let is i64 as g = dom.tree_gen;
+    if (of_type == 0) {
+        let is i64 as at = _pos_first(n, g);
+        if (from_end == 0) { return at; }
+        let is *dom.Node as p = n.parent;
+        if (p.kids_gen != g) {
+            let is *dom.Node as last with mut = p.last;
+            while (last != null && last.kind != dom.ELEMENT) { last = last.prev; }
+            p.kids = 0;
+            if (last != null) { p.kids = _pos_first(last, g); }
+            p.kids_gen = g;
+        }
+        return p.kids - at + 1;
+    }
+    if (from_end == 0) {
+        if (n.nth_tgen == g) { return n.nth_tpos; }
+        let is *dom.Node as x with mut = _prev_elem(n);
+        while (x != null && _same_name(n, x) == 0) { x = _prev_elem(x); }
+        let is i64 as k with mut = 1;
+        if (x != null) {
+            if (x.nth_tgen == g) { k = x.nth_tpos + 1; }
+            else { k = _position_walk(n, 0, 1); }
+        }
+        n.nth_tpos = k;
+        n.nth_tgen = g;
+        return k;
+    }
+    return _position_walk(n, from_end, of_type);
+}
+fn _pos_first(n as *dom.Node, g as i64) as i64 {
+    if (n.nth_gen == g) { return n.nth_pos; }
+    let is *dom.Node as x = _prev_elem(n);
+    let is i64 as k with mut = 1;
+    if (x != null) {
+        if (x.nth_gen == g) { k = x.nth_pos + 1; }
+        else { k = _position_walk(n, 0, 0); }
+    }
+    n.nth_pos = k;
+    n.nth_gen = g;
+    return k;
+}
+fn _position_walk(n as *dom.Node, from_end as i64, of_type as i64) as i64 {
+    _pos_walks = _pos_walks + 1;
     let is i64 as k with mut = 1;
     let is *dom.Node as x with mut = cast(*dom.Node, 0);
     if (from_end == 1) { x = _next_elem(n); }
@@ -927,6 +976,38 @@ fn _try_names(e as *Engine, n as *dom.Node, pseudo as i64, b as **Entry, mask as
     _try_list(e, n, pseudo, univ, f);
 }
 
+let is [MAX_MATCHES]*Entry as _merged with mut;
+let is i64 as _merges with mut = 0;
+fn merges() as i64 { return _merges; }
+fn _merge_matches(n as i64) as void {
+    _merges = _merges + 1;
+    let is i64 as w with mut = 1;
+    while (w < n) {
+        let is i64 as lo with mut = 0;
+        while (lo < n) {
+            let is i64 as mid with mut = lo + w;
+            if (mid > n) { mid = n; }
+            let is i64 as hi with mut = lo + 2 * w;
+            if (hi > n) { hi = n; }
+            let is i64 as a with mut = lo;
+            let is i64 as b with mut = mid;
+            let is i64 as o with mut = lo;
+            while (a < mid && b < hi) {
+                // The right one first only when it truly cascades before: what ties keeps its order.
+                if (_cascades_before(_matches[b], _matches[a]) == 1) { _merged[o] = _matches[b]; b = b + 1; }
+                else { _merged[o] = _matches[a]; a = a + 1; }
+                o = o + 1;
+            }
+            while (a < mid) { _merged[o] = _matches[a]; a = a + 1; o = o + 1; }
+            while (b < hi) { _merged[o] = _matches[b]; b = b + 1; o = o + 1; }
+            lo = hi;
+        }
+        let is i64 as i with mut = 0;
+        while (i < n) { _matches[i] = _merged[i]; i = i + 1; }
+        w = w * 2;
+    }
+}
+
 fn _collect(e as *Engine, n as *dom.Node, pseudo as i64) as i64 {
     let is _Found as f with mut;
     f.n = 0;
@@ -944,8 +1025,13 @@ fn _collect(e as *Engine, n as *dom.Node, pseudo as i64) as i64 {
     } else if (e.npseudo > 0 && pseudo > sh.PSEUDO_NONE && pseudo < NPSEUDO) {
         _try_names(e, n, pseudo, &e.pbuckets[0], PBUCKETS - 1, e.puniversal[pseudo], &f);
     }
-    // Few enough that insertion sort is the fast one. The same selector can be found
-    // twice when two names share a bucket, and running it twice changes nothing.
+    // Few enough, as usual, that insertion sort is the fast one; past that, merging. The same
+    // selector can be found twice when two names share a bucket, and running it twice changes
+    // nothing. Both keep entries that cascade alike in the order they were found.
+    if (f.n > 32 && slow() == 0) {
+        _merge_matches(f.n);
+        return f.n;
+    }
     let is i64 as i with mut = 1;
     while (i < f.n) {
         let is *Entry as x = _matches[i];
@@ -1186,11 +1272,88 @@ fn _emit_tok(e as *Engine, o as *_Toks, t as *tok.Token) as void {
     o.n = o.n + 1;
 }
 
-fn _find_var(st as *Style, s as *u8, n as i64) as *Var {
-    let is *Var as x with mut = st.vars;
+// A page can give :root thousands of custom properties, and every element under it shares that
+// list: a var() looked through all of it. A list asked about a second time gets an index by
+// name, kept in the styles' memory for as long as that lasts; four lists at a time.
+let is i64 as VAR_LONG with imut = 24;
+let is [4]*Var as _vi_head with mut;
+let is [4]i64 as _vi_era with mut;
+let is [4]i64 as _vi_asked with mut;
+let is [4]**Var as _vi_tab with mut;
+let is [4]i64 as _vi_cap with mut;
+let is i64 as _vi_next with mut = 0;
+let is i64 as _vi_made with mut = 0;
+fn var_indexes() as i64 { return _vi_made; }
+fn _var_walk(x0 as *Var, s as *u8, n as i64) as *Var {
+    let is *Var as x with mut = x0;
     while (x != null) {
         if (x.n == n && _bytes_eq(x.name, s, n, 0) == 1) { return x; }
         x = x.next;
+    }
+    return cast(*Var, 0);
+}
+fn _var_hash(s as *u8, n as i64) as i64 {
+    let is i64 as h with mut = 2166136261;
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        h = ((h ^ cast(i64, s[i])) * 16777619) & 4294967295;
+        i = i + 1;
+    }
+    return h;
+}
+fn _var_index(e as *Engine, head as *Var, k as i64) as void {
+    let is i64 as count with mut = 0;
+    let is *Var as x with mut = head;
+    while (x != null) { count = count + 1; x = x.next; }
+    let is i64 as cap with mut = 64;
+    while (cap < count * 2) { cap = cap * 2; }
+    let is **Var as tab = cast(**Var, arena.alloc(e.a, cap * 8));
+    let is i64 as mask = cap - 1;
+    x = head;
+    while (x != null) {
+        let is i64 as i with mut = _var_hash(x.name, x.n) & mask;
+        let is i64 as seen with mut = 0;
+        // The nearest one with a name is the one that counts; one further up is hidden by it.
+        while (tab[i] != null && seen == 0) {
+            if (tab[i].n == x.n && _bytes_eq(tab[i].name, x.name, x.n, 0) == 1) { seen = 1; }
+            else { i = (i + 1) & mask; }
+        }
+        if (seen == 0) { tab[i] = x; }
+        x = x.next;
+    }
+    _vi_tab[k] = tab;
+    _vi_cap[k] = cap;
+    _vi_made = _vi_made + 1;
+}
+fn _find_var(e as *Engine, st as *Style, s as *u8, n as i64) as *Var {
+    let is *Var as head = st.vars;
+    if (head == null || slow() == 1) { return _var_walk(head, s, n); }
+    let is i64 as k with mut = 0;
+    while (k < 4 && (_vi_head[k] != head || _vi_era[k] != e.era)) { k = k + 1; }
+    if (k == 4) {
+        // Short lists, and lists asked about once, are walked.
+        let is i64 as long with mut = 0;
+        let is *Var as x with mut = head;
+        while (x != null && long < VAR_LONG) { long = long + 1; x = x.next; }
+        if (long < VAR_LONG) { return _var_walk(head, s, n); }
+        k = _vi_next;
+        _vi_next = (_vi_next + 1) & 3;
+        _vi_head[k] = head;
+        _vi_era[k] = e.era;
+        _vi_asked[k] = 1;
+        _vi_tab[k] = cast(**Var, 0);
+        return _var_walk(head, s, n);
+    }
+    if (_vi_tab[k] == null) {
+        _vi_asked[k] = _vi_asked[k] + 1;
+        _var_index(e, head, k);
+    }
+    let is **Var as tab = _vi_tab[k];
+    let is i64 as mask = _vi_cap[k] - 1;
+    let is i64 as i with mut = _var_hash(s, n) & mask;
+    while (tab[i] != null) {
+        if (tab[i].n == n && _bytes_eq(tab[i].name, s, n, 0) == 1) { return tab[i]; }
+        i = (i + 1) & mask;
     }
     return cast(*Var, 0);
 }
@@ -1225,7 +1388,7 @@ fn _expand(e as *Engine, st as *Style, t as *tok.Token, n as i64, o as *_Toks, d
         let is i64 as a with mut = i + 1;
         while (a < n && t[a].kind == tok.T_WS) { a = a + 1; }
         if (a >= n || t[a].kind != tok.T_IDENT) { return 0; }
-        let is *Var as found = _find_var(st, t[a].s, t[a].n);
+        let is *Var as found = _find_var(e, st, t[a].s, t[a].n);
         let is i64 as usable with mut = 0;
         if (found != null) {
             // In a cycle, every property on it has no value, whatever fallback sits inside.
@@ -1650,7 +1813,22 @@ fn _compute(e as *Engine, n as *dom.Node, ps as *Style, pseudo as i64) as *Style
     over.cap = 0;
     if (pseudo == sh.PSEUDO_NONE) {
         let is *dom.Attr as at = dom.find_attr(n, "style", 5);
-        if (at != null && at.value_len > 0) { sh.parse_inline(e.a, at.value, at.value_len, &inline, e.base); }
+        if (at != null && at.value_len > 0) {
+            // The same bytes, for the same styling of all of it whose memory holds what they made.
+            if (slow() == 0 && n.inl_src == at.value && n.inl_len == at.value_len && n.inl_era == e.era && n.inl_base == e.base) {
+                inline.d = cast(*v.Decl, n.inl_d);
+                inline.n = n.inl_n;
+                _inl_kept = _inl_kept + 1;
+            } else {
+                sh.parse_inline(e.a, at.value, at.value_len, &inline, e.base);
+                n.inl_src = at.value;
+                n.inl_len = at.value_len;
+                n.inl_era = e.era;
+                n.inl_base = e.base;
+                n.inl_d = cast(*u8, inline.d);
+                n.inl_n = inline.n;
+            }
+        }
         if (n.anim_css_n > 0) { sh.parse_inline(e.a, n.anim_css, n.anim_css_n, &over, e.base); }
     }
     let is i64 as pass with mut = 0;
@@ -1831,6 +2009,10 @@ fn same_for_layout(a as *Style, b as *Style) as i64 {
     if (same_for_layout(a.placeholder, b.placeholder) == 0) { return 0; }
     return _same_late(a.late, b.late);
 }
+
+// Style attributes taken as parsed before instead of parsed again.
+let is i64 as _inl_kept with mut = 0;
+fn inline_kept() as i64 { return _inl_kept; }
 
 // Elements styled, one count for each, pseudo-elements apart.
 let is i64 as _styled with mut = 0;
