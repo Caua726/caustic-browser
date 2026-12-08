@@ -118,6 +118,11 @@ struct List {
     cmds as *Cmd;
     n    as i64;
     cap  as i64;
+    // Where its pictures are, for finding the ones that changed without going through it all.
+    imgs    as *i64;
+    nimg    as i64;
+    capimg  as i64;
+    img_all as i64;   // 1 when one could not be noted, and the whole list has to be looked at
 }
 
 fn rgb(r as i64, g as i64, b as i64) as i64 { return r * 65536 + g * 256 + b; }
@@ -133,6 +138,10 @@ fn init(l as *List) as i64 {
     l.n = 0;
     l.cap = 0;
     l.cmds = cast(*Cmd, 0);
+    l.imgs = cast(*i64, 0);
+    l.nimg = 0;
+    l.capimg = 0;
+    l.img_all = 0;
     let is *u8 as p = mem.core.mmap_anon(INIT_CAP * sizeof(Cmd));
     if (_map_ok(p) == 0) { return ERR_ALLOC; }
     l.cmds = cast(*Cmd, p);
@@ -142,12 +151,49 @@ fn init(l as *List) as i64 {
 
 fn free(l as *List) as void {
     if (l.cap > 0) { mem.core.munmap(cast(*u8, l.cmds), l.cap * sizeof(Cmd)); }
+    if (l.capimg > 0) { mem.core.munmap(cast(*u8, l.imgs), l.capimg * 8); }
     l.cmds = cast(*Cmd, 0);
     l.n = 0;
     l.cap = 0;
+    l.imgs = cast(*i64, 0);
+    l.nimg = 0;
+    l.capimg = 0;
 }
 
-fn clear(l as *List) as void { l.n = 0; }
+fn clear(l as *List) as void {
+    l.n = 0;
+    l.nimg = 0;
+    l.img_all = 0;
+}
+
+fn _note_image(l as *List, i as i64) as void {
+    if (l.nimg == l.capimg) {
+        let is i64 as cap with mut = l.capimg * 2;
+        if (cap < 64) { cap = 64; }
+        let is *u8 as p = mem.core.mmap_anon(cap * 8);
+        if (_map_ok(p) == 0) { l.img_all = 1; return; }
+        if (l.capimg > 0) {
+            mem.core.memcpy(p, cast(*u8, l.imgs), l.nimg * 8);
+            mem.core.munmap(cast(*u8, l.imgs), l.capimg * 8);
+        }
+        l.imgs = cast(*i64, p);
+        l.capimg = cap;
+    }
+    l.imgs[l.nimg] = i;
+    l.nimg = l.nimg + 1;
+}
+// c, already in l, becomes a picture.
+fn make_image(l as *List, c as *Cmd, img as *Image) as void {
+    c.kind = IMAGE;
+    c.img = img;
+    _note_image(l, (cast(i64, c) - cast(i64, l.cmds)) / sizeof(Cmd));
+}
+// How many pictures l holds, and where the k-th is; -1 for how many when that is not known.
+fn images(l as *List) as i64 {
+    if (l.img_all == 1) { return 0 - 1; }
+    return l.nimg;
+}
+fn image_at(l as *List, k as i64) as *Cmd { return at(l, l.imgs[k]); }
 fn count(l as *List) as i64 { return l.n; }
 fn at(l as *List, i as i64) as *Cmd {
     return cast(*Cmd, cast(i64, l.cmds) + i * sizeof(Cmd));
@@ -239,8 +285,7 @@ fn run(l as *List, x as f64, y as f64, s as *u8, n as i64, family as *u8, size a
 fn image(l as *List, x as f64, y as f64, w as f64, h as f64, img as *Image, alpha as f64) as *Cmd {
     let is *Cmd as c = box(l, x, y, w, h, 16777215, alpha);
     if (cast(i64, c) != 0) {
-        c.kind = IMAGE;
-        c.img = img;
+        make_image(l, c, img);
     }
     return c;
 }

@@ -1101,6 +1101,10 @@ fn _restyle_frames(d as *Doc) as void {
 // paints it as it is by then.
 
 let is i64 as _motion_id with mut = 0;
+// Whether the last frame of what moves could say where it changed; and frames and copies made.
+let is i64 as _motion_local with mut = 0;
+let is i64 as _motion_frames with mut = 0;
+let is i64 as _motion_snaps with mut = 0;
 
 // Whatever shows a picture that changed, drawn again. Only what the window can see counts.
 fn _images_moved(d as *Doc) as void {
@@ -1113,10 +1117,15 @@ fn _images_moved(d as *Doc) as void {
     let is f64 as y0 with mut = 0.0;
     let is f64 as x1 with mut = 0.0;
     let is f64 as y1 with mut = 0.0;
-    let is i64 as n = dl.count(&d.list);
+    // The list knows where its pictures are; only when it could not note one is all of it looked at.
+    let is i64 as ni = dl.images(&d.list);
+    let is i64 as n with mut = ni;
+    if (ni < 0 || style.slow() == 1) { n = dl.count(&d.list); }
+    _img_looked = _img_looked + n;
     let is i64 as i with mut = 0;
     while (i < n) {
-        let is *dl.Cmd as c = dl.at(&d.list, i);
+        let is *dl.Cmd as c with mut = dl.at(&d.list, i);
+        if (ni >= 0 && style.slow() == 0) { c = dl.image_at(&d.list, i); }
         if (c.kind == dl.IMAGE && c.img.moved == 1) {
             let is f64 as top with mut = c.y;
             if (c.fixed == 1) { top = top + sy; }
@@ -1132,12 +1141,15 @@ fn _images_moved(d as *Doc) as void {
     }
     i = 0;
     while (i < n) {
-        let is *dl.Cmd as c = dl.at(&d.list, i);
+        let is *dl.Cmd as c with mut = dl.at(&d.list, i);
+        if (ni >= 0 && style.slow() == 0) { c = dl.image_at(&d.list, i); }
         if (c.kind == dl.IMAGE) { c.img.moved = 0; }
         i = i + 1;
     }
     if (any == 1) { pv.set_list_part(br.t, d.view, &d.list, x0, y0, x1, y1); }
 }
+// Commands looked at for pictures that changed.
+let is i64 as _img_looked with mut = 0;
 
 fn _motion_due(user as *u8) as void {
     let is i64 as still with mut = 0;
@@ -1146,15 +1158,30 @@ fn _motion_due(user as *u8) as void {
         if (_has_page(d) == 1 && pg.moving(d.pg) == 1) {
             still = 1;
             if (pg.css_moving(d.pg) == 1) {
-                dl.snap(&d.list, &_shown);
+                // A copy of the list to tell what changed is only wanted when what moves cannot
+                // say where it is; it could the frame before, and very likely can again. When it
+                // turns out it cannot, the whole of the page is drawn instead.
+                let is i64 as snapped with mut = 0;
+                if (_motion_local == 0 || style.slow() == 1) {
+                    dl.snap(&d.list, &_shown);
+                    snapped = 1;
+                    _motion_snaps = _motion_snaps + 1;
+                }
                 if (pg.tick(d.pg, &d.list, pv.scroll_y(br.t, d.view)) == 1) {
                     pg.list_made();
+                    _motion_frames = _motion_frames + 1;
                     let is f64 as x0 with mut = 0.0;
                     let is f64 as y0 with mut = 0.0;
                     let is f64 as x1 with mut = 0.0;
                     let is f64 as y1 with mut = 0.0;
-                    if (pg.moved_area(d.pg, &x0, &y0, &x1, &y1) == 1) { pv.set_list_part(br.t, d.view, &d.list, x0, y0, x1, y1); }
-                    else { pv.set_list_changed(br.t, d.view, &d.list, &_shown); }
+                    if (pg.moved_area(d.pg, &x0, &y0, &x1, &y1) == 1) {
+                        _motion_local = 1;
+                        pv.set_list_part(br.t, d.view, &d.list, x0, y0, x1, y1);
+                    } else {
+                        _motion_local = 0;
+                        if (snapped == 1) { pv.set_list_changed(br.t, d.view, &d.list, &_shown); }
+                        else { pv.set_list(br.t, d.view, &d.list); }
+                    }
                 }
             }
             if (pg.images_step(d.pg) == 1) { _images_moved(d); }
@@ -3174,6 +3201,44 @@ fn _style_engine_checks() as void {
     _expect("from an index of the long list", cast(i32, style.var_indexes() > vi0));
 }
 
+// Something turning: each frame says where it changed, so the list is not copied for it.
+fn _motion_checks() as void {
+    let is *Doc as d = _doc(br.cur);
+    open_address(cast(*u8, "tests/check/spin.html"), 21);
+    _rounds(30);
+    _expect("the spin fixture loads", cast(i32, cast(i64, d.pg) != 0 && d.pg.loaded == 1));
+    if (cast(i64, d.pg) == 0 || d.pg.loaded == 0) { return; }
+    let is i64 as imgs with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < dl.count(&d.list)) {
+        if (dl.at(&d.list, i).kind == dl.IMAGE) { imgs = imgs + 1; }
+        i = i + 1;
+    }
+    _expect("the list knows where each of its pictures is", cast(i32, imgs >= 1 && dl.images(&d.list) == imgs));
+    i = 0;
+    let is i64 as right with mut = 1;
+    while (i < dl.images(&d.list)) {
+        if (dl.image_at(&d.list, i).kind != dl.IMAGE) { right = 0; }
+        i = i + 1;
+    }
+    _expect("and each it knows is one", cast(i32, right == 1));
+    let is i64 as f0 = _motion_frames;
+    let is i64 as s0 = _motion_snaps;
+    let is i64 as g0 = paint.hit_grows();
+    let is i64 as k with mut = 0;
+    while (k < 40) {
+        _motion_due(cast(*u8, 0));
+        _rounds(1);
+        k = k + 1;
+    }
+    _perf("spin: frames", _motion_frames - f0);
+    _perf("spin: hit lists grown", paint.hit_grows() - g0);
+    _expect("painting every frame grows no hit list after the first", cast(i32, paint.hit_grows() - g0 <= 1));
+    _perf("spin: copies of the list", _motion_snaps - s0);
+    _expect("what turns makes frames", cast(i32, _motion_frames - f0 >= 5));
+    _expect("and the list is copied for at most the first", cast(i32, _motion_snaps - s0 <= 1));
+}
+
 fn _links(n as *dom.Node, out as **dom.Node, k0 as i64, cap as i64) as i64 {
     let is i64 as k with mut = k0;
     let is *dom.Node as c with mut = n.first;
@@ -3297,6 +3362,7 @@ fn check() as i64 {
     _state_checks();
     _tile_checks();
     _style_engine_checks();
+    _motion_checks();
 
     close_tab(0);
     _rounds(5);

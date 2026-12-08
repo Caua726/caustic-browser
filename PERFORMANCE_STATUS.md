@@ -59,10 +59,10 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 
 | ID | Subtask | Status | Evidence / next step |
 |---|---|---|---|
-| F5.1 | Conditional snapshot (skip when area local) | TODO | VERIFIED_PRESENT: unconditional `dl.snap` `src/ui/browser.cst:1146`; `moved_area` called after. |
+| F5.1 | Conditional snapshot (skip when area local) | VERIFIED_DONE | `_motion_due` copies the list only when the last frame could not say where it changed (`_motion_local`); a wrong guess draws the whole page (`pv.set_list`). `tests/check/spin.html` 40 frames: list copies 40→0 (`CAUSTIC_SLOW=1` A/B). F5-list. |
 | F5.2 | Patch `MOVED`/`RECT` commands in place | TODO | VERIFIED_PRESENT: `dl.snap` copies all `src/paint/display_list.cst:379`; `anim.tick` `src/page/page.cst:2259`. |
-| F5.3 | Reusable hit/transient buffers | TODO | VERIFIED_PRESENT: `_retire_paint` `:2168`; hits allocated from arena `src/paint/paint.cst:184`. |
-| F5.4 | Track moved images in a list | TODO | VERIFIED_PRESENT: `_images_moved` full scan ×2 `src/ui/browser.cst:1103`. |
+| F5.3 | Reusable hit/transient buffers | VERIFIED_DONE | Hit list in a per-`Ctx` mmap buffer (`hbuf`/`hcap`) reused by every painting, freed with a frame (`paint.free_hits`); spin: hit-list growths 0 over 41 frames. F5-list. |
+| F5.4 | Track moved images in a list | VERIFIED_DONE | `dl.List` notes its IMAGE commands (`make_image`, `images`, `image_at`; `img_all` fallback); `_images_moved` looks only at them; `spin.html` check: index equals the IMAGE commands. F5-list. |
 
 ## F6 — load path
 
@@ -121,14 +121,14 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 |---|---|---|---|
 | F12.1 | Pseudo-element gating/index | VERIFIED_DONE | Pseudo-element index `pbuckets`/`puniversal` + `_try_names`; check: pseudo tries 234→2 per full restyle. `cc4d68e`. |
 | F12.2 | Transition/animation document flags | VERIFIED_DONE | `_may_transition` gate in `_element_trans`; check: transition scans 15→0. `cc4d68e`. |
-| F12.3 | Inline-style parse cache | VERIFIED_DONE | Parsed style attribute kept on the node (`inl_*`) for the same bytes, base and style-arena era; `nth.html` hover reuses it, a changed attribute is parsed again. F13-engine. |
+| F12.3 | Inline-style parse cache | VERIFIED_DONE | Parsed style attribute kept on the node (`inl_*`) for the same bytes, base and style-arena era; `nth.html` hover reuses it, a changed attribute is parsed again. `e667616`. |
 | F12.4 | `_age`/`after_restyle` limited to dirty subtrees | PARTIAL | `_age` removed from incremental restyle (old style kept on the way down in `_walk_touched`; `styled_at`/`style.pass()` lets anim keep transitions of untouched elements, regression check "which goes on while something else is hovered"). `anim.after_restyle` still walks the whole document. `cc4d68e`. |
 
 ## F13 — selector matching
 
 | ID | Subtask | Status | Evidence / next step |
 |---|---|---|---|
-| F13.1 | Sibling position cache | VERIFIED_DONE | `_position` reads the previous sibling's cached place (`Node.nth_pos/nth_tpos`, parent `kids`, keyed by `dom.tree_gen`); `tests/check/nth.html` 300 items: sibling walks 1200→1 (`CAUSTIC_SLOW=1` A/B), odd/even/last right before and after inserting first. Last-of-type still walks. F13-engine. |
+| F13.1 | Sibling position cache | VERIFIED_DONE | `_position` reads the previous sibling's cached place (`Node.nth_pos/nth_tpos`, parent `kids`, keyed by `dom.tree_gen`); `tests/check/nth.html` 300 items: sibling walks 1200→1 (`CAUSTIC_SLOW=1` A/B), odd/even/last right before and after inserting first. Last-of-type still walks. `e667616`. |
 | F13.2 | `:has` memoization/bottom-up | TODO | UNCHANGED_SINCE_AUDIT: `_has_one` `:426`. |
 | F13.3 | Attribute/state buckets | TODO | UNCHANGED_SINCE_AUDIT: `_index` `:173`; `_collect` `:702`. |
 
@@ -189,8 +189,8 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 | S1 | Limit `_age` to dirty subtrees | VERIFIED_DONE | Same as F12.4 `_age` half: incremental restyle no longer ages the whole DOM. `cc4d68e`. |
 | S2 | Avoid periodic full restyle / arena reclaim | VERIFIED_DONE | Fixed 512-restyle limit replaced by arena-size cap `st_cap` (2× full + 8 MiB); bench: full restyles 2→1 over 1310 hovers. `cc4d68e`. |
 | S3 | Avoid double layout when scrollbar appears | TODO | `src/page/page.cst:2060-2085`. |
-| S4 | Track moved images instead of list scan | TODO | `src/ui/browser.cst:1103`. |
-| S5 | Reusable hit buffer | TODO | `src/paint/paint.cst:184`; `src/page/page.cst:2168`. |
+| S4 | Track moved images instead of list scan | VERIFIED_DONE | Same as F5.4. F5-list. |
+| S5 | Reusable hit buffer | VERIFIED_DONE | Same as F5.3. F5-list. |
 | S6 | Background tiles click/viewport clamp; modulo position | VERIFIED_DONE | Same as F15.2. `cc4d68e`. |
 | S7 | SVG cache key includes subtree revision | TODO | `src/ui/page_view.cst:1529`. |
 | S8 | Schedule relayout after webfont arrives | TODO | `src/loader/webfont.cst:240-274`; `src/page/page.cst:1097`. |
@@ -200,9 +200,9 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 | S12 | Cache parsed `sizes` | TODO | `src/loader/img_source.cst`. |
 | S13 | iframe counter / reuse frames list | TODO | `src/page/page.cst:1899,2658`. |
 | S14 | Cheaper event dispatch | TODO | `src/motor/rt/dom.cst:1449,1476,1526`. |
-| S15 | Inline-style parse cache | VERIFIED_DONE | Same as F12.3. F13-engine. |
-| S16 | Hash-map `var()` expansion/cache | VERIFIED_DONE | Long (≥24) custom-property chains get a hash index on their second lookup (4-slot cache keyed by chain head and era); `tests/check/vars.html` 600 vars: nearest wins, override, fallback; `build/bench_vars.html` 2000 vars × 3000 elements, full restyle+layout 138–202→76–103 ms (combined with F13.1/S17/F12.3). F13-engine. |
-| S17 | Non-quadratic match sort | VERIFIED_DONE | More than 32 matches are merge-sorted (stable, same `_cascades_before`); `nth.html` 41 rules on one element: last-of-equal and more-specific win, `merges` counter. F13-engine. |
+| S15 | Inline-style parse cache | VERIFIED_DONE | Same as F12.3. `e667616`. |
+| S16 | Hash-map `var()` expansion/cache | VERIFIED_DONE | Long (≥24) custom-property chains get a hash index on their second lookup (4-slot cache keyed by chain head and era); `tests/check/vars.html` 600 vars: nearest wins, override, fallback; `build/bench_vars.html` 2000 vars × 3000 elements, full restyle+layout 138–202→76–103 ms (combined with F13.1/S17/F12.3). `e667616`. |
+| S17 | Non-quadratic match sort | VERIFIED_DONE | More than 32 matches are merge-sorted (stable, same `_cascades_before`); `nth.html` 41 rules on one element: last-of-equal and more-specific win, `merges` counter. `e667616`. |
 | S18 | Do not silently drop visible tiles | VERIFIED_DONE | Same as F15.3. `cc4d68e`. |
 | S19 | Grow qSA buffer, remove 16384 cap | VERIFIED_DONE | Same as F9.2. `658d3d8`. |
 | S20 | Hoist `dl.count` in `_paint` | VERIFIED_DONE | `ncmd` hoisted out of `_paint` loop. `cc4d68e`. |

@@ -176,12 +176,42 @@ fn _elem_of(b0 as *bx.Box) as *dom.Node {
 }
 
 // 1 when it went in, as the last of them.
+let is i64 as _hit_grows with mut = 0;
+fn hit_grows() as i64 { return _hit_grows; }
+fn free_hits(c as *bx.Ctx) as void {
+    if (c.hcap > 0) { mem.core.munmap(cast(*u8, c.hbuf), c.hcap * sizeof(bx.HitItem)); }
+    c.hbuf = cast(*bx.HitItem, 0);
+    c.hcap = 0;
+    c.hits = cast(*bx.HitItem, 0);
+    c.nhits = 0;
+    c.caphits = 0;
+}
 fn _hit_add(p as *Painter, b as *bx.Box, owner as *bx.Box, x as f64, y as f64, w as f64, h as f64, text as i64) as i64 {
     if (w <= 0.0 || h <= 0.0) { return 0; }
     if (bx.prop(b, pr.P_POINTER_EVENTS) == pr.K_NONE || bx.prop(b, pr.P_VISIBILITY) != pr.K_VISIBLE) { return 0; }
     let is *dom.Node as n = _elem_of(b);
     if (n == null) { return 0; }
     let is *bx.Ctx as c = p.c;
+    // The list of what is where is made again every painting: in memory kept for it, which grows
+    // to what a page needs once instead of being taken anew, twice over, every time.
+    if (c.caphits == 0 && c.hcap > 0 && style.slow() == 0) {
+        c.hits = c.hbuf;
+        c.caphits = c.hcap;
+    }
+    if (c.nhits == c.caphits && style.slow() == 0) {
+        let is i64 as nc with mut = c.caphits * 2;
+        if (nc == 0) { nc = 1024; }
+        let is *u8 as m = mem.core.mmap_anon(nc * sizeof(bx.HitItem));
+        let is i64 as mv = cast(i64, m);
+        if (mv == 0 || mv == 0 - 1) { return 0; }
+        if (c.nhits > 0) { mem.core.memcpy(m, cast(*u8, c.hits), c.nhits * sizeof(bx.HitItem)); }
+        if (c.hcap > 0) { mem.core.munmap(cast(*u8, c.hbuf), c.hcap * sizeof(bx.HitItem)); }
+        c.hbuf = cast(*bx.HitItem, m);
+        c.hcap = nc;
+        c.hits = c.hbuf;
+        c.caphits = nc;
+        _hit_grows = _hit_grows + 1;
+    }
     if (c.nhits == c.caphits) {
         let is i64 as nc with mut = c.caphits * 2;
         if (nc == 0) { nc = 1024; }
@@ -304,8 +334,7 @@ fn _tiles(p as *Painter, b as *bx.Box, im as *dl.Image, x as f64, y as f64, w as
     if (cl != null) { cl.fixed = p.fixed; }
     let is *dl.Cmd as span = _tile_span(p, x, y, w, h, iw, ih, first_x, first_y, rep_x, rep_y);
     if (span != null) {
-        span.kind = dl.IMAGE;
-        span.img = im;
+        dl.make_image(p.l, span, im);
         span.alpha = alpha;
         span.rw = iw;
         span.rh = ih;
