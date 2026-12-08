@@ -14,6 +14,7 @@ use "./table.cst" as table;
 use "./flex.cst" as flex;
 use "./grid.cst" as grid;
 use "./measure.cst" as measure;
+use "../css/style.cst" as style;
 
 struct Rect {
     x as f64;
@@ -280,7 +281,36 @@ fn run(c as *bx.Ctx, d as *dom.Document) as *bx.Box {
     let is *bx.Box as root = build.build(c, d);
     flow.root_layout(c, root);
     place_again(c, root);
+    _index(root);
     return root;
+}
+
+// Each element told its first box, as box_of would find it, once per layout instead of a walk
+// of every box at every ask.
+let is i64 as _ix_gen with mut = 0;
+let is i64 as _ix_walks with mut = 0;
+fn box_walks() as i64 { return _ix_walks; }
+fn _index(root as *bx.Box) as void {
+    if (root == null) { return; }
+    _ix_gen = _ix_gen + 1;
+    _ix_deep = 0;
+    _index_from(root, _ix_gen, 0);
+    // Deeper than the index goes: box_of walks, as it always did.
+    if (_ix_deep == 0) { root.ix_gen = _ix_gen; }
+}
+let is i64 as _ix_deep with mut = 0;
+fn _index_from(b as *bx.Box, g as i64, depth as i64) as void {
+    if (depth > 4096) { _ix_deep = 1; return; }
+    let is *dom.Node as n = b.node;
+    if (n != null && n.box_gen != g) {
+        n.box_gen = g;
+        n.box_ix = cast(*u8, b);
+    }
+    let is *bx.Box as k with mut = b.first;
+    while (k != null) {
+        _index_from(k, g, depth + 1);
+        k = k.next;
+    }
 }
 
 // The boxes for the document as it is styled now, without laying them out: what a change
@@ -305,10 +335,18 @@ struct Hit {
 
 // The box of an element, if it has one of its own.
 fn box_of(b as *bx.Box, n as *dom.Node) as *bx.Box {
+    if (b.ix_gen != 0 && style.slow() == 0) {
+        if (n.box_gen == b.ix_gen) { return cast(*bx.Box, n.box_ix); }
+        return cast(*bx.Box, 0);
+    }
+    _ix_walks = _ix_walks + 1;
+    return _box_walk(b, n);
+}
+fn _box_walk(b as *bx.Box, n as *dom.Node) as *bx.Box {
     if (b.node == n) { return b; }
     let is *bx.Box as k with mut = b.first;
     while (k != null) {
-        let is *bx.Box as r = box_of(k, n);
+        let is *bx.Box as r = _box_walk(k, n);
         if (r != null) { return r; }
         k = k.next;
     }

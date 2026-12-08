@@ -87,17 +87,17 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 
 | ID | Subtask | Status | Evidence / next step |
 |---|---|---|---|
-| F8.1 | Paint-less measurement layout | TODO | VERIFIED_PRESENT: `_js_rect` `src/page/page.cst:1338`; `relayout` always paints `:2131`; `p.dirty=1` `:1349`. |
-| F8.2 | Reuse measurement layout for visible list | TODO | VERIFIED_PRESENT: `_follow_view` `src/ui/browser.cst:1057-1061` restyles after read. |
-| F8.3 | Node→box map | TODO | VERIFIED_PRESENT: `box_of` recursive `src/layout/layout.cst:294`. |
+| F8.1 | Paint-less measurement layout | VERIFIED_DONE | `relayout(.., null)` for a script's measurement skips paint (`_measure_list`; slow mode keeps old); hits painted lazily in `hit_at` (`unpainted`); `tests/check/measure.html` 40 class+rect asks: lists painted 43→2 (`CAUSTIC_SLOW=1` A/B), layouts 42. F8-geo. |
+| F8.2 | Reuse measurement layout for visible list | VERIFIED_DONE | `refresh` paints the measured boxes when nothing restyled/moved since (`n_measured_kept`, count 6), list parity `same_as_laid_out`. F8-geo. |
+| F8.3 | Node→box map | VERIFIED_DONE | Node→box index per `layout.run` (`_index`, `Node.box_ix/box_gen`, `Box.ix_gen`); `box_walks` 0 in measure check; `build/bench_rect.html` 10000 rects on 20000 spans 50.7 s→42 ms (with the sheet-scan fix below). F8-geo. |
 
 ## F9 — DOM lookups
 
 | ID | Subtask | Status | Evidence / next step |
 |---|---|---|---|
-| F9.1 | Lazy id/class/tag indexes | VERIFIED_DONE | Lazy id index in `h_by_id` (`src/motor/host.cst`), built on the second ask with `dom.tree_gen` unchanged, first element in tree order per id; `add_attr` now bumps `tree_gen`; `tests/check/ids.html` (dupes, remove, insert, id change); `build/bench_ids.html` 20000 lookups / 5000 elements: 670→12 ms. Class/tag indexes not built: qSA/`getElementsBy*` go through selectors (see F13.3). F9-ids. |
-| F9.2 | Growable qSA buffer, no truncation | VERIFIED_DONE | `h_query_all` with cap 0 fills a host-owned growable list, one pass, no 16384 truncation and no 128 KiB GC buffer per call; `tests/check/query.html` 20000 matches in order. F9-ids. |
-| F9.3 | Node→box map | TODO | Shared with F8.3. |
+| F9.1 | Lazy id/class/tag indexes | VERIFIED_DONE | Lazy id index in `h_by_id` (`src/motor/host.cst`), built on the second ask with `dom.tree_gen` unchanged, first element in tree order per id; `add_attr` now bumps `tree_gen`; `tests/check/ids.html` (dupes, remove, insert, id change); `build/bench_ids.html` 20000 lookups / 5000 elements: 670→12 ms. Class/tag indexes not built: qSA/`getElementsBy*` go through selectors (see F13.3). `658d3d8`. |
+| F9.2 | Growable qSA buffer, no truncation | VERIFIED_DONE | `h_query_all` with cap 0 fills a host-owned growable list, one pass, no 16384 truncation and no 128 KiB GC buffer per call; `tests/check/query.html` 20000 matches in order. `658d3d8`. |
+| F9.3 | Node→box map | VERIFIED_DONE | Same as F8.3. F8-geo. |
 
 ## F10 — field typing
 
@@ -204,7 +204,7 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 | S16 | Hash-map `var()` expansion/cache | TODO | `src/css/style.cst:976-1067`. |
 | S17 | Non-quadratic match sort | TODO | `src/css/style.cst:721-731`. |
 | S18 | Do not silently drop visible tiles | VERIFIED_DONE | Same as F15.3. `cc4d68e`. |
-| S19 | Grow qSA buffer, remove 16384 cap | VERIFIED_DONE | Same as F9.2. F9-ids. |
+| S19 | Grow qSA buffer, remove 16384 cap | VERIFIED_DONE | Same as F9.2. `658d3d8`. |
 | S20 | Hoist `dl.count` in `_paint` | VERIFIED_DONE | `ncmd` hoisted out of `_paint` loop. `cc4d68e`. |
 | S21 | Remove duplicate `_sheets_now` | VERIFIED_DONE | `6f93b96`; `src/page/page.cst:1472`. |
 | S22 | CSSOM parsed declaration list | TODO | `src/motor/rt/dom.cst:921`; same as F18.3. |
@@ -216,6 +216,13 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 | S28 | Hash-based cache trim | TODO | `src/motor/host.cst:1024-1104`; same as F19.2. |
 | S29 | Hash map for `_made_slot` | TODO | `src/ui/page_view.cst:1397`. |
 | S30 | Larger/2-way `_laid` cache | TODO | `src/ui/page_view.cst:1323`. |
+
+## Found while implementing (not in the original audit)
+
+| ID | Finding | Status | Evidence |
+|---|---|---|---|
+| N1 | `_sheets_now` never cleared `sheets_touched` (the full pass also finds scripts), so every geometry/computed-style read after any sheet or script touch walked the whole document | VERIFIED_DONE | `sheets_touched = 2` = sheets seen; `sheets_scans` counter 0 in measure check; `build/bench_rect2.html` 500 rects / 20000 divs 8757 ms→<1 ms. F8-geo. |
+| N2 | `getBoundingClientRect` of an inline element returns 0 (no box of its own) | OPEN (correctness, not performance) | `build/bench_rect.html` `w=0`, before and after. |
 
 ## Summary at plan creation
 

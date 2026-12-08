@@ -143,6 +143,7 @@ struct Page {
     win_since     as i64;
     fetches_out   as i64;
     js_list       as dl.List;
+    unpainted     as i64;     // laid out for a script to measure, with nothing painted from it yet
     loaded as i64;          // has a document
     url    as [MAX_URL]u8;  // where it came from, after redirects
     base   as [MAX_URL]u8;  // what its relative URLs mean: the URL, or its <base>
@@ -1353,7 +1354,7 @@ fn _js_rect(user as *u8, node as *dom.Node, which as i64) as i64 {
     _sheets_now(p);
     if (jshost.dirty == 1 || p.root == null) {
         _style_again(p, p.engine.vw, p.engine.vh);
-        relayout(p, p.vw, p.vh, &p.js_list);
+        relayout(p, p.vw, p.vh, _measure_list(p));
         p.laid_gen = p.style_gen;
         jshost.dirty = 2;
         // What is showing did not come from this, and has to be made again.
@@ -1446,7 +1447,7 @@ fn _cs_color(out as i64, c as i64) as i64 {
 // make the boxes any older: once laid out for these styles, they stay as they are.
 fn _js_layout(p as *Page) as void {
     if (p.root != null && (p.dirty == 0 || p.laid_gen == p.style_gen)) { return; }
-    relayout(p, p.vw, p.vh, &p.js_list);
+    relayout(p, p.vw, p.vh, _measure_list(p));
     p.laid_gen = p.style_gen;
 }
 // One of the properties getComputedStyle reports, by its number in the script's list.
@@ -1704,8 +1705,16 @@ fn _js_script_arrived(p as *Page, j as *fetcher.Job) as void {
 // A script asks what something looks like just after adding a sheet: it counts already. Scripts
 // that were added wait for the turn to end, as they would.
 let is i64 as _only_sheets with mut = 0;
+let is i64 as _sheets_scans with mut = 0;
+fn sheets_scans() as i64 { return _sheets_scans; }
+// 2 in sheets_touched: the sheets have been seen since the last touch, and only what the full pass
+// also does, finding scripts put in, is left. Asking where something is a thousand times without
+// touching anything looked through the whole document a thousand times.
 fn _sheets_now(p as *Page) as void {
+    if (jshost.sheets_touched != 1 && style.slow() == 0) { return; }
     if (jshost.sheets_touched == 0) { return; }
+    jshost.sheets_touched = 2;
+    _sheets_scans = _sheets_scans + 1;
     _only_sheets = 1;
     _js_sheets_once(p);
     _only_sheets = 0;
@@ -2145,8 +2154,33 @@ fn relayout(p as *Page, vw as f64, vh as f64, l as *dl.List) as void {
     p.doc_h = h;
     anim.after_layout(&p.motion, p.root);
     _sync_frames(p);
+    // Laid out for a script to measure: what is shown is painted from these boxes when it is
+    // made again, and what is under the pointer when that is asked.
+    if (cast(i64, l) == 0) {
+        p.unpainted = 1;
+        return;
+    }
+    p.unpainted = 0;
     n_paint = n_paint + 1;
     paint.paint(&p.c, p.root, l, w, h, &p.tmp_a);
+}
+
+// Where a layout for a script to measure paints: nowhere, but with CAUSTIC_SLOW=1 as it was.
+fn _measure_list(p as *Page) as *dl.List {
+    if (style.slow() == 1) { return &p.js_list; }
+    return cast(*dl.List, 0);
+}
+
+// The boxes there are, painted into l: hits and all, with no layout.
+fn _paint_only(p as *Page, l as *dl.List) as void {
+    _retire_paint(p);
+    p.c.a = &p.paint_a;
+    p.c.hits = cast(*bx.HitItem, 0);
+    p.c.nhits = 0;
+    p.c.caphits = 0;
+    n_paint = n_paint + 1;
+    paint.paint(&p.c, p.root, l, p.doc_w, p.doc_h, &p.tmp_a);
+    p.c.a = &p.box_a;
 }
 
 // What a page lets go of stays until the list on the screen has been made again, because that
@@ -2217,6 +2251,7 @@ let is i64 as n_layout with mut = 0;
 let is i64 as n_paint with mut = 0;
 let is i64 as n_kept with mut = 0;
 let is i64 as n_kept_miss with mut = 0;
+let is i64 as n_measured_kept with mut = 0;   // what a script's measuring laid out, painted as it was
 fn tries(k as i64) as i64 { return style.tries(k); }
 fn styled() as i64 { return style.styled(); }
 fn trans_scans() as i64 { return anim.trans_scans(); }
@@ -2231,6 +2266,7 @@ fn count(k as i64) as i64 {
     if (k == 2) { return n_layout; }
     if (k == 3) { return n_paint; }
     if (k == 4) { return n_kept; }
+    if (k == 6) { return n_measured_kept; }
     return n_kept_miss;
 }
 
@@ -2413,6 +2449,11 @@ fn hit_at(p as *Page, x as f64, y as f64, sx as f64, sy as f64, out as *layout.H
     out.box = cast(*bx.Box, 0);
     out.over_text = 0;
     if (p.root == null) { return; }
+    // Laid out for a script and not painted: what is where comes from painting it.
+    if (p.unpainted == 1) {
+        _paint_only(p, &p.js_list);
+        p.unpainted = 2;
+    }
     paint.hit(&p.c, x, y, sx, sy, &out.node, &out.box, &out.over_text);
 }
 
@@ -2531,17 +2572,22 @@ fn focused(p as *Page) as *dom.Node { return p.focus; }
 fn refresh(p as *Page, l as *dl.List) as void {
     if (p.loaded == 0) { return; }
     _refresh_frames(p);
+    let is i64 as styled0 = style.styled();
+    let is i64 as full0 = n_style_full;
     _style_again(p, p.engine.vw, p.engine.vh);
     p.dirty = 0;
+    // Laid out when a script asked where something was, and nothing restyled or moved since:
+    // those boxes are what this would lay out, and only want painting.
+    if (p.unpainted != 0 && p.root != null && style.slow() == 0 && style.styled() == styled0 && n_style_full == full0 &&
+        p.laid_tree == dom.tree_gen && p.laid_fonts == layout.fonts_seen()) {
+        p.unpainted = 0;
+        n_measured_kept = n_measured_kept + 1;
+        _paint_only(p, l);
+        return;
+    }
     if (_kept_boxes(p) == 1) {
-        _retire_paint(p);
-        p.c.a = &p.paint_a;
-        p.c.hits = cast(*bx.HitItem, 0);
-        p.c.nhits = 0;
-        p.c.caphits = 0;
-        n_paint = n_paint + 1;
-        paint.paint(&p.c, p.root, l, p.doc_w, p.doc_h, &p.tmp_a);
-        p.c.a = &p.box_a;
+        p.unpainted = 0;
+        _paint_only(p, l);
         return;
     }
     relayout(p, p.vw, p.vh, l);
