@@ -66,6 +66,7 @@ struct SheetSlot {
 struct Loaded {
     url  as *u8;
     n    as i64;
+    h    as i64;     // its URL's hash
     ok   as i64;
     done as i64;     // the answer has come, whatever it was
     away as i64;     // asked of, or answered from, another origin: a canvas that draws it can't be read
@@ -172,6 +173,7 @@ struct Page {
     root   as *bx.Box;
     images as *Loaded;
     img_watch as *ImgWatch;
+    img_tab   as **Loaded;   // images by their URL's hash, IMG_TAB places, made with the first
     img_firing as i64;
     nimages as i64;
     era    as i64;      // this load's number, to know an answer for an older one
@@ -229,6 +231,7 @@ fn unload(p as *Page) as void {
         l = l.next;
     }
     p.images = cast(*Loaded, 0);
+    p.img_tab = cast(**Loaded, 0);
     p.img_watch = cast(*ImgWatch, 0);
     p.img_firing = 0;
     p.nimages = 0;
@@ -519,7 +522,36 @@ fn _asking(p as *Page, dest as i64) as void {
     fetcher.next_from = cast(*u8, &p.url);
 }
 
+// Every image box asks by URL at every layout: a list gone through for each made a page of
+// hundreds of pictures cost their number squared. Twice as many places as images can be.
+let is i64 as IMG_TAB with imut = 1024;
+let is i64 as _img_probes with mut = 0;
+fn image_probes() as i64 { return _img_probes; }
+fn _url_hash(u as *u8, n as i64) as i64 {
+    let is i64 as h with mut = 2166136261;
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        h = ((h ^ cast(i64, u[i])) * 16777619) & 4294967295;
+        i = i + 1;
+    }
+    return h;
+}
+fn _same_url(l as *Loaded, u as *u8, n as i64) as i64 {
+    if (l.n != n) { return 0; }
+    return cast(i64, mem.memcmp(l.url, u, n) == 0);
+}
 fn _find(p as *Page, u as *u8, n as i64) as *Loaded {
+    if (style.slow() == 0 && p.img_tab != null) {
+        let is i64 as h = _url_hash(u, n);
+        let is i64 as i with mut = h & (IMG_TAB - 1);
+        while (p.img_tab[i] != null) {
+            _img_probes = _img_probes + 1;
+            let is *Loaded as x = p.img_tab[i];
+            if (x.h == h && _same_url(x, u, n) == 1) { return x; }
+            i = (i + 1) & (IMG_TAB - 1);
+        }
+        return cast(*Loaded, 0);
+    }
     let is *Loaded as l with mut = p.images;
     while (l != null) {
         if (l.n == n) {
@@ -537,9 +569,14 @@ fn _fetch_image(p as *Page, u as *u8, n as i64) as void {
     let is *Loaded as l = cast(*Loaded, arena.alloc(&p.docs_a, sizeof(Loaded)));
     l.url = arena.copy(&p.docs_a, u, n);
     l.n = n;
+    l.h = _url_hash(u, n);
     l.next = p.images;
     p.images = l;
     p.nimages = p.nimages + 1;
+    if (p.img_tab == null) { p.img_tab = cast(**Loaded, arena.alloc(&p.docs_a, IMG_TAB * 8)); }
+    let is i64 as ti with mut = l.h & (IMG_TAB - 1);
+    while (p.img_tab[ti] != null) { ti = (ti + 1) & (IMG_TAB - 1); }
+    p.img_tab[ti] = l;
     // A data: address is the picture itself, and is often far longer than an address may be.
     if (n > 5 && u[0] == 100 && u[1] == 97 && u[2] == 116 && u[3] == 97 && u[4] == 58) {
         let is net.Resource as r with mut;
@@ -630,8 +667,15 @@ fn _load_images(p as *Page) as void {
 }
 // What this <img> shows now, asked for if nobody has yet.
 fn _img_watch(p as *Page, x as *dom.Node) as *ImgWatch {
-    let is *ImgWatch as w with mut = p.img_watch;
-    while (w != null && (w.node != x || w.sheet != 0)) { w = w.next; }
+    let is *ImgWatch as w with mut = cast(*ImgWatch, 0);
+    // The element keeps its own, for this load of the page: finding it in the list of all of them,
+    // for each <img>, cost their number squared.
+    if (style.slow() == 0) {
+        if (x.watch_era == p.era && x.watch != null) { w = cast(*ImgWatch, x.watch); }
+    } else {
+        w = p.img_watch;
+        while (w != null && (w.node != x || w.sheet != 0)) { w = w.next; }
+    }
     let is *Loaded as l with mut = cast(*Loaded, 0);
     let is i64 as un with mut = 0;
     let is f64 as density with mut = 1.0;
@@ -658,6 +702,8 @@ fn _img_watch(p as *Page, x as *dom.Node) as *ImgWatch {
         w.sheet = 0;
         w.next = p.img_watch;
         p.img_watch = w;
+        x.watch = cast(*u8, w);
+        x.watch_era = p.era;
     }
     if (w.l != l) { w.l = l; w.fired = 0; }
     return w;
@@ -853,6 +899,7 @@ fn _start_document(p as *Page) as void {
     arena.init(&p.tmp_a);
     p.started = 1;
     p.images = cast(*Loaded, 0);
+    p.img_tab = cast(**Loaded, 0);
     p.img_watch = cast(*ImgWatch, 0);
     p.img_firing = 0;
     p.nimages = 0;

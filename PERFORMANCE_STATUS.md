@@ -137,8 +137,8 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 | ID | Subtask | Status | Evidence / next step |
 |---|---|---|---|
 | F14.1 | Reuse shaped runs measure→paint | TODO | VERIFIED_PRESENT: `measure.text_width` keeps width only `src/layout/measure.cst:97`; `_laid_run` `src/ui/page_view.cst:1315`. |
-| F14.2 | Text hash once in `Cmd` | VERIFIED_DONE | `Cmd.th`: a text command's hash worked out once (`_th`), used by `_hash` (snap, `changes`, `same_lists`) and `_laid_run` (`dl.text_hash`); `test_paint`: a third comparison hashes no text (`text_hashes`), other text still differs. Timing not taken: load average 19 at the time. F14-text. |
-| F14.3 | Linear `_break_word` | VERIFIED_DONE | `_most_that_fit`: doubling then halving over whole letters instead of measuring every prefix (slow mode keeps the old loop); `tests/check/breaking.html` (break-all, anywhere, multibyte) lays out and paints the same list as the old way (`_same_as_slow`, `style.set_slow`); `build/bench_break.html` 200000-char word at 900px: 105–150→5–12 ms. F14-text. |
+| F14.2 | Text hash once in `Cmd` | VERIFIED_DONE | `Cmd.th`: a text command's hash worked out once (`_th`), used by `_hash` (snap, `changes`, `same_lists`) and `_laid_run` (`dl.text_hash`); `test_paint`: a third comparison hashes no text (`text_hashes`), other text still differs. Timing not taken: load average 19 at the time. `daa9115`. |
+| F14.3 | Linear `_break_word` | VERIFIED_DONE | `_most_that_fit`: doubling then halving over whole letters instead of measuring every prefix (slow mode keeps the old loop); `tests/check/breaking.html` (break-all, anywhere, multibyte) lays out and paints the same list as the old way (`_same_as_slow`, `style.set_slow`); `build/bench_break.html` 200000-char word at 900px: 105–150→5–12 ms. `daa9115`. |
 | F14.4 | `_set_text` alias + `n*8+1` fix | VERIFIED_DONE | `_set_text` aliases DOM bytes when output would be identical (no tab/CR/collapse/transform), cap `n + 7*tabs + 1`; counters `text_kept`/`text_copied`; `tiles.html` `<pre>` check. `cc4d68e`. |
 
 ## F15 — display-list layout
@@ -195,8 +195,8 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 | S7 | SVG cache key includes subtree revision | TODO | `src/ui/page_view.cst:1529`. |
 | S8 | Schedule relayout after webfont arrives | TODO | `src/loader/webfont.cst:240-274`; `src/page/page.cst:1097`. |
 | S9 | Viewport-based lazy image deferral | TODO | `src/page/page.cst:604`. |
-| S10 | URL hash map for image lookup | TODO | `src/page/page.cst:516,559,604`. |
-| S11 | Node→watch map for `_img_watch` | TODO | `src/page/page.cst:626`. |
+| S10 | URL hash map for image lookup | VERIFIED_DONE | Per-page open-addressed table of images by URL hash (`img_tab`, 1024 places for ≤512 images, `Loaded.h`); `tests/check/images.html` 301 pictures / 300 addresses: one `Loaded` per address, 331 places looked at for a full restyle+layout (a list walk was ~150 compares per lookup). S10-img. |
+| S11 | Node→watch map for `_img_watch` | VERIFIED_DONE | `<img>` keeps its watch (`Node.watch`, guarded by `watch_era == p.era`); 301 load events heard, same as `CAUSTIC_SLOW=1`. S10-img. |
 | S12 | Cache parsed `sizes` | TODO | `src/loader/img_source.cst`. |
 | S13 | iframe counter / reuse frames list | TODO | `src/page/page.cst:1899,2658`. |
 | S14 | Cheaper event dispatch | TODO | `src/motor/rt/dom.cst:1449,1476,1526`. |
@@ -223,6 +223,7 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 |---|---|---|---|
 | N1 | `_sheets_now` never cleared `sheets_touched` (the full pass also finds scripts), so every geometry/computed-style read after any sheet or script touch walked the whole document | VERIFIED_DONE | `sheets_touched = 2` = sheets seen; `sheets_scans` counter 0 in measure check; `build/bench_rect2.html` 500 rects / 20000 divs 8757 ms→<1 ms. `a0ef555`. |
 | N2 | `getBoundingClientRect` of an inline element returns 0 (no box of its own) | OPEN (correctness, not performance) | `build/bench_rect.html` `w=0`, before and after. |
+| N3 | Inline `onload`/`onerror` attributes on `<img>` never fire (listeners do); a missing file gets no `error` | OPEN (correctness, not performance) | first `tests/check/images.html` drafts: 0 events in both modes. |
 
 ## Summary at plan creation
 
