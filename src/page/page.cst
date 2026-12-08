@@ -160,6 +160,10 @@ struct Page {
     gone_paint as i64;
     gone_style as i64;
     paint_a  as arena.Arena;   // what a frame painted without a layout holds on to
+    look_a   as arena.Arena;   // the styles of boxes kept through a change only paint sees
+    laid_tree  as i64;   // dom.tree_gen when its boxes were made
+    laid_fonts as i64;   // and the fonts measurement had seen
+    st_cap     as i64;   // how big its styles may grow before all of them are made again
     motion   as anim.Anim;
 
     engine as style.Engine;
@@ -240,6 +244,7 @@ fn unload(p as *Page) as void {
     _retire(&p.box_a);
     _retire(&p.tmp_a);
     _retire(&p.paint_a);
+    _retire(&p.look_a);
     anim.free(&p.motion);
     p.loaded = 0;
     p.started = 0;
@@ -836,6 +841,10 @@ fn _start_document(p as *Page) as void {
     arena.init(&p.style_a);
     arena.init(&p.box_a);
     arena.init(&p.paint_a);
+    arena.init(&p.look_a);
+    p.laid_tree = 0 - 1;
+    p.laid_fonts = 0 - 1;
+    p.st_cap = 0;
     p.held = 0;
     p.gone_box = 0;
     p.gone_paint = 0;
@@ -951,6 +960,8 @@ fn _sheets_in(p as *Page) as void {
     _apply_slots(p, p.sheets_first);
     p.engine.scope_now = 0;
     style.style_document(&p.engine, &p.doc, p.vw, p.vh);
+    if (style.slow() == 0) { style.settle_marks(&p.doc); }
+    p.st_cap = _arena_bytes(&p.style_a) * 2 + 8388608;
     anim.after_restyle(&p.motion, &p.doc, time.now_ms());
     if (decl.saw_viewport == 1) { p.engine.viewport = 1; }
     p.c.a = &p.box_a;
@@ -2064,6 +2075,7 @@ fn _lay_out_again(p as *Page, vw as f64) as void {
     p.c.nhits = 0;
     p.c.caphits = 0;
     p.root = layout.run(&p.c, &p.doc);
+    n_layout = n_layout + 1;
 }
 
 // Whether the bar it was laid out with was the right one. Only a page's own window has one
@@ -2088,6 +2100,7 @@ fn relayout(p as *Page, vw as f64, vh as f64, l as *dl.List) as void {
     let is i64 as resized = cast(i64, vw != p.engine.vw || vh != p.engine.vh);
     if (resized == 1 && p.engine.viewport == 1) { _style_again(p, vw, vh); }
     _retire_boxes(p);
+    _retire(&p.look_a);
     _retire_paint(p);
     p.c.hits = cast(*bx.HitItem, 0);
     p.c.nhits = 0;
@@ -2099,6 +2112,7 @@ fn relayout(p as *Page, vw as f64, vh as f64, l as *dl.List) as void {
     p.c.vh = vh;
     let is i64 as lt0 = _us_now();
     p.root = layout.run(&p.c, &p.doc);
+    n_layout = n_layout + 1;
     lay_us = lay_us + _us_now() - lt0;
     lay_n = lay_n + 1;
     _st_report();
@@ -2116,9 +2130,12 @@ fn relayout(p as *Page, vw as f64, vh as f64, l as *dl.List) as void {
         p.c.nhits = 0;
         p.c.caphits = 0;
         p.root = layout.run(&p.c, &p.doc);
+        n_layout = n_layout + 1;
         _settle_bar(p, vw, vh);
         _let_go_of_styles(p);
     }
+    p.laid_tree = dom.tree_gen;
+    p.laid_fonts = layout.fonts_seen();
     if (env.getenv("CAUSTIC_BOXES") != null) { boxdump.boxes(p.root); }
     let is f64 as w with mut = vw;
     let is f64 as h with mut = vh;
@@ -2128,6 +2145,7 @@ fn relayout(p as *Page, vw as f64, vh as f64, l as *dl.List) as void {
     p.doc_h = h;
     anim.after_layout(&p.motion, p.root);
     _sync_frames(p);
+    n_paint = n_paint + 1;
     paint.paint(&p.c, p.root, l, w, h, &p.tmp_a);
 }
 
@@ -2191,6 +2209,31 @@ fn _let_go_of_styles(p as *Page) as void {
     _retire(&p.style_held);
 }
 
+// What the page has done, counted, for --check to hold it to: styles made for everything and for
+// a part, layouts, lists painted, and changes that kept the boxes or tried to and could not.
+let is i64 as n_style_full with mut = 0;
+let is i64 as n_style_inc with mut = 0;
+let is i64 as n_layout with mut = 0;
+let is i64 as n_paint with mut = 0;
+let is i64 as n_kept with mut = 0;
+let is i64 as n_kept_miss with mut = 0;
+fn tries(k as i64) as i64 { return style.tries(k); }
+fn styled() as i64 { return style.styled(); }
+fn trans_scans() as i64 { return anim.trans_scans(); }
+fn color_of(n as *dom.Node) as i64 {
+    let is *style.Style as st = style.of(n);
+    if (st == null) { return 0 - 1; }
+    return st.v.i[pr.P_COLOR] & 16777215;
+}
+fn count(k as i64) as i64 {
+    if (k == 0) { return n_style_full; }
+    if (k == 1) { return n_style_inc; }
+    if (k == 2) { return n_layout; }
+    if (k == 3) { return n_paint; }
+    if (k == 4) { return n_kept; }
+    return n_kept_miss;
+}
+
 // New styles for everything, with the old ones kept until what changed has been seen.
 let is i64 as st_times with mut = -1;
 let is i64 as st_no_small with mut = 0;
@@ -2226,14 +2269,33 @@ fn _st_num(b as *u8, a0 as i64, v as i64) as i64 {
     while (n > 0) { n = n - 1; b[a] = d[n]; a = a + 1; }
     return a;
 }
+fn _arena_bytes(a as *arena.Arena) as i64 {
+    let is i64 as n with mut = 0;
+    let is *arena.Block as b with mut = a.blocks;
+    while (cast(i64, b) != 0) {
+        n = n + b.size;
+        b = b.next;
+    }
+    return n;
+}
+
+// Whether a rule of this page's looks down with :has(). It was once whether any page's did.
+fn _has_has(p as *Page) as i64 {
+    if (style.slow() == 1) { return sh.saw_has; }
+    return p.engine.has_has;
+}
 fn _style_again(p as *Page, vw as f64, vh as f64) as void {
     p.style_gen = p.style_gen + 1;
     let is i64 as t0 = _us_now();
     // Only what has changed, for as long as nothing has changed that everything depends on. What it makes goes
     // beside what is there, which the boxes may hold, and is let go of with all the rest now and then.
-    if (p.doc.style_full == 0 && vw == p.engine.vw && vh == p.engine.vh && p.engine.containers == 0 && sh.saw_has == 0 && p.st_small < 512 && st_no_small == 0) {
+    // Everything is styled again to let go of the memory parts have taken, when they have taken as
+    // much as all of it did and more, not after so many of them however small.
+    if (p.doc.style_full == 0 && vw == p.engine.vw && vh == p.engine.vh && p.engine.containers == 0 && _has_has(p) == 0 && st_no_small == 0 &&
+        ((style.slow() == 1 && p.st_small < 512) || (style.slow() == 0 && _arena_bytes(&p.style_a) < p.st_cap))) {
         p.st_small = p.st_small + 1;
         style.style_touched(&p.engine, &p.doc);
+        n_style_inc = n_style_inc + 1;
         st_us = st_us + _us_now() - t0;
         st_n = st_n + 1;
         _st_report();
@@ -2245,6 +2307,10 @@ fn _style_again(p as *Page, vw as f64, vh as f64) as void {
     let is arena.Arena as old with mut = p.style_a;
     arena.init(&p.style_a);
     style.style_document(&p.engine, &p.doc, vw, vh);
+    n_style_full = n_style_full + 1;
+    if (style.slow() == 0) { style.settle_marks(&p.doc); }
+    // What a part styled at a time may add before everything is styled again, and the old let go of.
+    p.st_cap = _arena_bytes(&p.style_a) * 2 + 8388608;
     st_us = st_us + _us_now() - t0;
     st_n = st_n + 1;
     _st_report();
@@ -2274,6 +2340,7 @@ fn tick(p as *Page, l as *dl.List, sy as f64) as i64 {
     p.c.hits = cast(*bx.HitItem, 0);
     p.c.nhits = 0;
     p.c.caphits = 0;
+    n_paint = n_paint + 1;
     paint.paint(&p.c, p.root, l, p.doc_w, p.doc_h, &p.tmp_a);
     p.c.a = &p.box_a;
     return 1;
@@ -2379,6 +2446,29 @@ fn cursor_of(h as *layout.Hit) as i64 {
 
 // --- What a person is doing to it ---
 
+// What a person did changed what a rule sees in n: n, what is inside it and what comes after it
+// are styled again, the way a script's change to n is, instead of the whole document. Only a rule
+// that looks down with :has() could see it from elsewhere, and then everything is styled anyway.
+fn _state_changed(p as *Page, n as *dom.Node) as void {
+    if (style.slow() == 1) { p.doc.style_full = 1; p.dirty = 1; return; }
+    // What comes after n can only see it through + or ~: without a rule that asks about this
+    // across those, n and what is inside it are all there is to style.
+    if (p.engine.state_sibling == 1) { n.sd = n.sd | 1; }
+    else { n.sd = n.sd | 4; }
+    let is *dom.Node as up with mut = n.parent;
+    while (up != null && (up.sd & 2) == 0) {
+        up.sd = up.sd | 2;
+        up = up.parent;
+    }
+    p.dirty = 1;
+}
+
+// Whether a change of these flags of n can change any style.
+fn _matters(p as *Page, n as *dom.Node, flags as i64) as i64 {
+    if (style.slow() == 1) { return style.state_matters(&p.engine, n); }
+    return style.state_matters_for(&p.engine, n, flags);
+}
+
 // An element and everything above it, gaining or losing a flag. Styles only go stale if a
 // rule asks about an element whose answer changed, and the page is told when one does.
 fn _flag_chain(p as *Page, n0 as *dom.Node, flag as i64, on as i64, spare as *dom.Node) as void {
@@ -2390,7 +2480,7 @@ fn _flag_chain(p as *Page, n0 as *dom.Node, flag as i64, on as i64, spare as *do
         if (has != on) {
             if (on == 1) { n.flags = n.flags | flag; }
             else { n.flags = n.flags & (0 - 1 - flag); }
-            if (style.state_matters(&p.engine, n) == 1) { p.doc.style_full = 1; p.dirty = 1; }
+            if (_matters(p, n, flag) == 1) { _state_changed(p, n); }
         }
         n = n.parent;
     }
@@ -2416,20 +2506,20 @@ fn set_focus(p as *Page, n as *dom.Node, ring as i64) as void {
     if (p.focus == n) {
         if (n != null && ring == 1 && (n.flags & dom.FLAG_FOCUS_RING) == 0) {
             n.flags = n.flags | dom.FLAG_FOCUS_RING;
-            if (style.state_matters(&p.engine, n) == 1) { p.doc.style_full = 1; p.dirty = 1; }
+            if (_matters(p, n, dom.FLAG_FOCUS_RING) == 1) { _state_changed(p, n); }
         }
         return;
     }
     let is *dom.Node as old = p.focus;
     if (old != null) {
         old.flags = old.flags & (0 - 1 - dom.FLAG_FOCUS - dom.FLAG_FOCUS_RING);
-        if (style.state_matters(&p.engine, old) == 1) { p.doc.style_full = 1; p.dirty = 1; }
+        if (_matters(p, old, dom.FLAG_FOCUS | dom.FLAG_FOCUS_RING) == 1) { _state_changed(p, old); }
         _flag_chain(p, old, dom.FLAG_FOCUS_WITHIN, 0, n);
     }
     if (n != null) {
         n.flags = n.flags | dom.FLAG_FOCUS;
         if (ring == 1) { n.flags = n.flags | dom.FLAG_FOCUS_RING; }
-        if (style.state_matters(&p.engine, n) == 1) { p.doc.style_full = 1; p.dirty = 1; }
+        if (_matters(p, n, dom.FLAG_FOCUS | dom.FLAG_FOCUS_RING) == 1) { _state_changed(p, n); }
         _flag_chain(p, n, dom.FLAG_FOCUS_WITHIN, 1, cast(*dom.Node, 0));
     }
     p.focus = n;
@@ -2443,7 +2533,115 @@ fn refresh(p as *Page, l as *dl.List) as void {
     _refresh_frames(p);
     _style_again(p, p.engine.vw, p.engine.vh);
     p.dirty = 0;
+    if (_kept_boxes(p) == 1) {
+        _retire_paint(p);
+        p.c.a = &p.paint_a;
+        p.c.hits = cast(*bx.HitItem, 0);
+        p.c.nhits = 0;
+        p.c.caphits = 0;
+        n_paint = n_paint + 1;
+        paint.paint(&p.c, p.root, l, p.doc_w, p.doc_h, &p.tmp_a);
+        p.c.a = &p.box_a;
+        return;
+    }
     relayout(p, p.vw, p.vh, l);
+}
+
+// --- A change only paint sees ---
+//
+// Most of what a person does to a page, and much of what scripts do, changes how things look
+// and not where they are: a link's colour under the pointer, a class that gives a background.
+// The boxes are made again from the new styles, without laying them out, and compared with the
+// ones there are. When they are the same but for what layout never reads, the old boxes, which
+// know where everything is, take the new styles and are painted. Anything else lays it out.
+
+fn _same_bytes(a as *u8, b as *u8, n as i64) as i64 {
+    if (n == 0 || cast(i64, a) == cast(i64, b)) { return 1; }
+    if (cast(i64, a) == 0 || cast(i64, b) == 0) { return 0; }
+    return cast(i64, mem.memcmp(a, b, n) == 0);
+}
+
+// Whether b, made now, is the box a was made as, and so on all the way down.
+fn _same_boxes(a as *bx.Box, b as *bx.Box, depth as i64) as i64 {
+    if (depth > 2048) { return 0; }
+    if (a.kind != b.kind || a.node != b.node || a.anon != b.anon || a.atomic != b.atomic) { return 0; }
+    if (a.is_float != b.is_float || a.is_abs != b.is_abs || a.is_fixed != b.is_fixed) { return 0; }
+    if (a.tlen != b.tlen || _same_bytes(a.text, b.text, a.tlen) == 0) { return 0; }
+    if (cast(i64, a.img) != cast(i64, b.img) || a.iw != b.iw || a.ih != b.ih || a.ratio != b.ratio) { return 0; }
+    if (a.control != b.control || a.vcenter != b.vcenter || a.checked != b.checked) { return 0; }
+    if (a.marker != b.marker || cast(i64, a.mimg) != cast(i64, b.mimg)) { return 0; }
+    if (a.mlen != b.mlen || _same_bytes(a.mtext, b.mtext, a.mlen) == 0) { return 0; }
+    if (a.colspan != b.colspan || a.rowspan != b.rowspan) { return 0; }
+    if (style.same_for_layout(a.st, b.st) == 0) { return 0; }
+    let is *bx.Box as x with mut = a.first;
+    let is *bx.Box as y with mut = b.first;
+    while (x != null && y != null) {
+        if (_same_boxes(x, y, depth + 1) == 0) { return 0; }
+        x = x.next;
+        y = y.next;
+    }
+    return cast(i64, x == null && y == null);
+}
+
+fn _take_styles(a as *bx.Box, b as *bx.Box) as void {
+    a.st = b.st;
+    let is *bx.Box as x with mut = a.first;
+    let is *bx.Box as y with mut = b.first;
+    while (x != null && y != null) {
+        _take_styles(x, y);
+        x = x.next;
+        y = y.next;
+    }
+}
+
+// CAUSTIC_FORCE_LAYOUT lays every change out, for comparing.
+let is i64 as _force_layout with mut = 0 - 1;
+
+// 1 when the page's boxes still hold and have taken its new styles.
+fn _kept_boxes(p as *Page) as i64 {
+    if (_force_layout < 0) { _force_layout = cast(i64, env.getenv("CAUSTIC_FORCE_LAYOUT") != null); }
+    if (_force_layout == 1 || style.slow() == 1 || p.root == null) { return 0; }
+    // What is in the document, and what text measures as, are what the boxes were made from.
+    if (p.laid_tree != dom.tree_gen || p.laid_fonts != layout.fonts_seen()) { return 0; }
+    // A style that asks how big its container is has its answer from a layout.
+    if (p.engine.containers == 1) { return 0; }
+    if (p.engine.viewport == 1 && (p.vw != p.engine.vw || p.vh != p.engine.vh)) { return 0; }
+    // Styling already saw an element change in what layout reads: the boxes cannot hold.
+    if (p.engine.reflow == 1) {
+        n_kept_miss = n_kept_miss + 1;
+        return 0;
+    }
+    let is arena.Arena as a with mut;
+    arena.init(&a);
+    let is *arena.Arena as was = p.c.a;
+    p.c.a = &a;
+    let is *bx.Box as fresh = layout.boxes(&p.c, &p.doc);
+    p.c.a = was;
+    if (fresh == null || _same_boxes(p.root, fresh, 0) == 0) {
+        arena.free(&a);
+        n_kept_miss = n_kept_miss + 1;
+        return 0;
+    }
+    _take_styles(p.root, fresh);
+    // The styles made for boxes that have none of their own are in a; the boxes now point there.
+    _retire(&p.look_a);
+    p.look_a = a;
+    _let_go_of_styles(p);
+    anim.after_layout(&p.motion, p.root);
+    n_kept = n_kept + 1;
+    return 1;
+}
+
+// For --check: whether the list l holds is what laying the page out from nothing paints. The
+// page is laid out again in the course of it.
+fn same_as_laid_out(p as *Page, l as *dl.List) as i64 {
+    if (p.loaded == 0 || p.root == null) { return 0; }
+    let is dl.List as fresh with mut;
+    if (dl.init(&fresh) != 0) { return 0; }
+    relayout(p, p.vw, p.vh, &fresh);
+    let is i64 as r = dl.same_lists(l, &fresh);
+    dl.free(&fresh);
+    return r;
 }
 
 // Only where things are and what is drawn: a box inside the page scrolled.
@@ -2456,6 +2654,7 @@ fn replace(p as *Page, l as *dl.List) as void {
     if (p.c.doc_h > h) { h = p.c.doc_h; }
     p.doc_w = w;
     p.doc_h = h;
+    n_paint = n_paint + 1;
     paint.paint(&p.c, p.root, l, w, h, &p.tmp_a);
 }
 
@@ -2485,10 +2684,10 @@ fn anchor_y(p as *Page, frag as *u8, n as i64) as f64 {
                 if (p.target != x) {
                     if (p.target != null) {
                         p.target.flags = p.target.flags & (0 - 1 - dom.FLAG_TARGET);
-                        if (style.state_matters(&p.engine, p.target) == 1) { p.doc.style_full = 1; p.dirty = 1; }
+                        if (_matters(p, p.target, dom.FLAG_TARGET) == 1) { _state_changed(p, p.target); }
                     }
                     x.flags = x.flags | dom.FLAG_TARGET;
-                    if (style.state_matters(&p.engine, x) == 1) { p.doc.style_full = 1; p.dirty = 1; }
+                    if (_matters(p, x, dom.FLAG_TARGET) == 1) { _state_changed(p, x); }
                     p.target = x;
                 }
                 // What a page keeps clear at the top, a fixed header's height as a rule.
@@ -2723,6 +2922,7 @@ fn repaint(p as *Page, l as *dl.List) as void {
     p.c.hits = cast(*bx.HitItem, 0);
     p.c.nhits = 0;
     p.c.caphits = 0;
+    n_paint = n_paint + 1;
     paint.paint(&p.c, p.root, l, p.doc_w, p.doc_h, &p.tmp_a);
     p.c.a = &p.box_a;
 }

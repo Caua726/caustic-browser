@@ -28,6 +28,7 @@ use "../loader/webfont.cst" as webfont;
 use "caustic-media/ui/anim.cst" as anim;
 use "../layout/measure.cst" as measure;
 use "../paint/display_list.cst" as dl;
+use "../paint/tile.cst" as tile;
 use "../paint/pixels.cst" as pixels;
 use "../paint/svg.cst" as svg;
 use "std/mem.cst" as mem;
@@ -132,6 +133,15 @@ let is i32 as _ready with mut = 0;
 // Every text command is laid out into this and drawn at once, so one will do.
 let is txt.Run as _run with mut;
 let is txt.Run as _mrun with mut;
+// The hint as last shaped, and for what: whose it was, which change of any hint it followed, how
+// wide and at what scale, in which theme. A repaint with all of that the same draws it again.
+let is txt.Run as _hint_run with mut;
+let is i64 as _hint_gen with mut = 0;
+let is i64 as _hint_for with mut = 0;
+let is i64 as _hint_for_gen with mut = 0 - 1;
+let is f64 as _hint_for_w with mut = 0.0;
+let is f64 as _hint_for_sc with mut = 0.0;
+let is i64 as _hint_for_theme with mut = 0;
 
 fn _destroy(t as *tree.Tree, w as i64, data as *u8) as void {
     let is *Data as d = cast(*Data, data);
@@ -157,6 +167,7 @@ fn _init(t as *tree.Tree) as void {
     _field_kind.arrange = fn_ptr(_field_arrange);
     _field_kind.paint = fn_ptr(_field_paint);
     _run = txt.run();
+    _hint_run = txt.run();
     let is i64 as li with mut = 0;
     while (li < LAID) {
         _laid[li].key = 0;
@@ -687,6 +698,7 @@ fn set_hint(t as *tree.Tree, w as i64, s as *u8, n as i64) as void {
         d.hint = s;
         d.hint_n = n;
     }
+    _hint_gen = _hint_gen + 1;
     let is i64 as other = tree.blinked(t);
     if (other != 0 && other != w) {
         widget.changed(t, w, widget.CHANGED_PAINT);
@@ -1709,12 +1721,23 @@ fn _draw_hint(svc as *txt.Service, d as *Data, p as *painter.Painter) as void {
     pp.max_lines = 1;
     pp.ellipsis = 1;
     pp.width = p.rect.w * 0.6;
-    _hint_shapes = _hint_shapes + 1;
-    if (txt.lay_plain(svc, &_run, d.hint, d.hint_n, &st, &pp) == 0) { return; }
-    let is f64 as h = _run.height + 8.0;
+    let is f64 as sc = draw2d.scale(p.canvas);
+    // Only a hint with bytes of its own can be known unchanged by _hint_gen.
+    if (cast(i64, d.hint_own) <= 0 || _hint_for != cast(i64, d) || _hint_for_gen != _hint_gen ||
+        _hint_for_w != pp.width || _hint_for_sc != sc || _hint_for_theme != cast(i64, p.theme)) {
+        _hint_for = 0;
+        _hint_shapes = _hint_shapes + 1;
+        if (txt.lay_plain(svc, &_hint_run, d.hint, d.hint_n, &st, &pp) == 0) { return; }
+        _hint_for = cast(i64, d);
+        _hint_for_gen = _hint_gen;
+        _hint_for_w = pp.width;
+        _hint_for_sc = sc;
+        _hint_for_theme = cast(i64, p.theme);
+    }
+    let is f64 as h = _hint_run.height + 8.0;
     let is f64 as y = p.rect.y + p.rect.h - h;
-    shapes.fill_rounded(p.canvas, p.rect.x, y, _run.width + 16.0, h, 0.0, 4.0, 0.0, 0.0, math.color.hex(1382685));
-    txt.draw(svc, p.canvas, &_run, p.rect.x + 8.0, y + 4.0, math.color.hex(15855348));
+    shapes.fill_rounded(p.canvas, p.rect.x, y, _hint_run.width + 16.0, h, 0.0, 4.0, 0.0, 0.0, math.color.hex(1382685));
+    txt.draw(svc, p.canvas, &_hint_run, p.rect.x + 8.0, y + 4.0, math.color.hex(15855348));
 }
 
 let is i64 as MAX_MOVED with imut = 16;
@@ -1790,7 +1813,53 @@ fn _shows(x0 as f64, y0 as f64, x1 as f64, y1 as f64, moved as i64) as i64 {
     return cast(i64, hx > _show_x0 && lx < _show_x1 && hy > _show_y0 && ly < _show_y1);
 }
 
+// Times the page has been painted, a part or all of it.
+let is i64 as _paints with mut = 0;
+fn paints() as i64 { return _paints; }
+
+// A picture or gradient that repeats, made one command: each tile of it that shows, drawn as a
+// command of its own would be. Under a transform which tiles show is not worked out, and all are
+// tried up to a limit; a 2D one moving a background of thousands of tiles is not what pages do.
+let is f64 as MAX_REPEAT with imut = 65536.0;
+fn _repeat(svc as *txt.Service, p as *painter.Painter, c as *dl.Cmd, x as f64, y as f64, moved as i64) as void {
+    let is dl.Cmd as one;
+    mem.core.memcpy(cast(*u8, &one), cast(*u8, c), sizeof(dl.Cmd));
+    one.w = c.rw;
+    one.h = c.rh;
+    one.rw = 0.0;
+    one.rh = 0.0;
+    let is f64 as nx = tile.across(c.w, c.rw);
+    let is f64 as ny = tile.across(c.h, c.rh);
+    let is f64 as i0 with mut = 0.0;
+    let is f64 as i1 with mut = nx;
+    let is f64 as j0 with mut = 0.0;
+    let is f64 as j1 with mut = ny;
+    if (moved == 0) {
+        i0 = tile.first_seen(x, c.rw, _show_x0);
+        i1 = tile.last_seen(x, c.rw, _show_x1, nx);
+        j0 = tile.first_seen(y, c.rh, _show_y0);
+        j1 = tile.last_seen(y, c.rh, _show_y1, ny);
+    }
+    let is f64 as drawn with mut = 0.0;
+    let is f64 as j with mut = j0;
+    while (j < j1 && drawn < MAX_REPEAT) {
+        let is f64 as i with mut = i0;
+        while (i < i1 && drawn < MAX_REPEAT) {
+            let is f64 as tx = x + i * c.rw;
+            let is f64 as ty = y + j * c.rh;
+            if (moved == 0 || _shows(tx, ty, tx + c.rw, ty + c.rh, moved) == 1) {
+                if (c.kind == dl.IMAGE) { _image(svc, p, &one, tx, ty); }
+                else if (cast(i64, svc) != 0 && cast(i64, svc.d) != 0) { _draw_gradient(svc, p, &one, tx, ty); }
+                drawn = drawn + 1.0;
+            }
+            i = i + 1.0;
+        }
+        j = j + 1.0;
+    }
+}
+
 fn _paint(t as *tree.Tree, w as i64, data as *u8, p as *painter.Painter) as void {
+    _paints = _paints + 1;
     shapes.fill_rect(p.canvas, p.rect.x, p.rect.y, p.rect.w, p.rect.h, math.color.hex(WHITE));
     let is *Data as d = cast(*Data, data);
     let is *dl.List as l = d.list;
@@ -1814,8 +1883,9 @@ fn _paint(t as *tree.Tree, w as i64, data as *u8, p as *painter.Painter) as void
         if (cast(f64, ky1) / sc < _show_y1) { _show_y1 = cast(f64, ky1) / sc; }
     }
     let is i64 as i with mut = 0;
+    let is i64 as ncmd = dl.count(l);
     _made_frame = _made_frame + 1;
-    while (i < dl.count(l)) {
+    while (i < ncmd) {
         let is *dl.Cmd as c = dl.at(l, i);
         i = i + 1;
         let is f64 as ox with mut = p.rect.x - d.sx;
@@ -1828,7 +1898,7 @@ fn _paint(t as *tree.Tree, w as i64, data as *u8, p as *painter.Painter) as void
             // All it holds is inside it, so none of that shows if it does not.
             if (_shows(ox + c.x, oy + c.y, ox + c.x + c.w, oy + c.y + c.h, moved) == 0) {
                 let is i64 as depth with mut = 1;
-                while (depth > 0 && i < dl.count(l)) {
+                while (depth > 0 && i < ncmd) {
                     let is i64 as ik = dl.at(l, i).kind;
                     if (ik == dl.CLIP) { depth = depth + 1; }
                     if (ik == dl.UNCLIP) { depth = depth - 1; }
@@ -1918,6 +1988,10 @@ fn _paint(t as *tree.Tree, w as i64, data as *u8, p as *painter.Painter) as void
         }
         if (c.kind == dl.SHADOW) {
             shapes.shadow(p.canvas, ox + c.x, oy + c.y, c.w, c.h, c.radius, c.leading, _color(c));
+        }
+        if (c.rw > 0.0 && (c.kind == dl.IMAGE || c.kind == dl.GRADIENT)) {
+            _repeat(svc, p, c, ox + c.x, oy + c.y, moved);
+            continue;
         }
         if (c.kind == dl.IMAGE) { _image(svc, p, c, ox + c.x, oy + c.y); }
         if (cast(i64, svc) != 0 && cast(i64, svc.d) != 0) {

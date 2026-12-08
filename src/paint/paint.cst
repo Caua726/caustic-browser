@@ -21,6 +21,7 @@ use "../loader/url.cst" as url;
 use "../page/forms.cst" as forms;
 use "../css/transform.cst" as tr;
 use "./display_list.cst" as dl;
+use "./tile.cst" as tile;
 use "std/math.cst" as fm;
 use "std/mem.cst" as mem;
 
@@ -295,16 +296,28 @@ fn _tiles(p as *Painter, b as *bx.Box, im as *dl.Image, x as f64, y as f64, w as
     let is i64 as rep_y = cast(i64, rep == pr.K_REPEAT || rep == pr.K_REPEAT_Y || rep == pr.K_SPACE || rep == pr.K_ROUND);
     let is f64 as first_x with mut = px;
     let is f64 as first_y with mut = py;
-    if (rep_x == 1) {
-        while (first_x > 0.0) { first_x = first_x - iw; }
-        while (first_x + iw <= 0.0) { first_x = first_x + iw; }
-    }
-    if (rep_y == 1) {
-        while (first_y > 0.0) { first_y = first_y - ih; }
-        while (first_y + ih <= 0.0) { first_y = first_y + ih; }
-    }
+    // The first tile at or before the area's edge, in one step as for gradients: stepping there one
+    // tile at a time took as long as the position was far, and forever for a far enough one.
+    if (rep_x == 1) { first_x = tile.first_tile(px, iw); }
+    if (rep_y == 1) { first_y = tile.first_tile(py, ih); }
     let is *dl.Cmd as cl = dl.clip(p.l, x, y, w, h);
     if (cl != null) { cl.fixed = p.fixed; }
+    let is *dl.Cmd as span = _tile_span(p, x, y, w, h, iw, ih, first_x, first_y, rep_x, rep_y);
+    if (span != null) {
+        span.kind = dl.IMAGE;
+        span.img = im;
+        span.alpha = alpha;
+        span.rw = iw;
+        span.rh = ih;
+        span.fixed = p.fixed;
+        if (tint >= 0) {
+            span.color = _rgb(tint);
+            span.alpha = alpha * _a(tint);
+            span.deco = 1;
+        }
+        dl.unclip(p.l);
+        return;
+    }
     let is i64 as tiles with mut = 0;
     let is f64 as ty with mut = first_y;
     while (ty < h && tiles < MAX_TILES) {
@@ -327,6 +340,23 @@ fn _tiles(p as *Painter, b as *bx.Box, im as *dl.Image, x as f64, y as f64, w as
         ty = ty + ih;
     }
     dl.unclip(p.l);
+}
+
+// More tiles than this go as one command that repeats, which the window draws only where it
+// shows: a tall page of small tiles made thousands of commands, and past 4096 lost the rest.
+let is f64 as ONE_COMMAND with imut = 64.0;
+let is i64 as _tiled with mut = 0;
+fn tiled() as i64 { return _tiled; }
+
+// The span of tiles, as one command, when there are many: 1 when it was listed.
+fn _tile_span(p as *Painter, x as f64, y as f64, w as f64, h as f64, iw as f64, ih as f64, fx as f64, fy as f64, rep_x as i64, rep_y as i64) as *dl.Cmd {
+    let is f64 as nx with mut = 1.0;
+    let is f64 as ny with mut = 1.0;
+    if (rep_x == 1) { nx = tile.count(fx, iw, w); }
+    if (rep_y == 1) { ny = tile.count(fy, ih, h); }
+    if (nx * ny <= ONE_COMMAND || style.slow() == 1) { return cast(*dl.Cmd, 0); }
+    _tiled = _tiled + 1;
+    return dl.box(p.l, x + fx, y + fy, nx * iw, ny * ih, 16777215, 1.0);
 }
 
 fn _len(p as *Painter, b as *bx.Box, l as *v.Len, base as f64) as f64 {
@@ -457,14 +487,21 @@ fn _grad_tiles(p as *Painter, b as *bx.Box, g as *v.Gradient, x as f64, y as f64
     let is i64 as rep_y = cast(i64, rep != pr.K_NO_REPEAT && rep != pr.K_REPEAT_X);
     let is f64 as first_x with mut = px;
     let is f64 as first_y with mut = py;
-    if (rep_x == 1) {
-        first_x = px - fm.ceil(px / iw) * iw;
-    }
-    if (rep_y == 1) {
-        first_y = py - fm.ceil(py / ih) * ih;
-    }
+    if (rep_x == 1) { first_x = tile.first_tile(px, iw); }
+    if (rep_y == 1) { first_y = tile.first_tile(py, ih); }
     let is *dl.Cmd as cl = dl.clip(p.l, x, y, w, h);
     if (cl != null) { cl.fixed = p.fixed; }
+    let is *dl.Cmd as span = _tile_span(p, x, y, w, h, iw, ih, first_x, first_y, rep_x, rep_y);
+    if (span != null) {
+        span.kind = dl.GRADIENT;
+        span.grad = gp;
+        span.alpha = alpha;
+        span.rw = iw;
+        span.rh = ih;
+        span.fixed = p.fixed;
+        dl.unclip(p.l);
+        return;
+    }
     let is i64 as tiles with mut = 0;
     let is f64 as ty with mut = first_y;
     while (ty < h && tiles < MAX_TILES) {

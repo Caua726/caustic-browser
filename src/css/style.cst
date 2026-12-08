@@ -20,8 +20,13 @@ use "./values.cst" as v;
 use "./decl.cst" as decl;
 use "./sheet.cst" as sh;
 use "std/mem.cst" as mem;
+use "std/env.cst" as env;
 
 let is i64 as BUCKETS with imut = 4096;
+// Rules for ::before, ::after and ::placeholder have their own index, much smaller: looking for
+// those on every element should cost what there are of them, not what there are of the rest.
+let is i64 as PBUCKETS with imut = 256;
+let is i64 as NPSEUDO with imut = 4;
 let is i64 as MAX_MATCHES with imut = 4096;
 // Nothing bounds how deep a page can nest, and everything from here to painting recurses.
 // Past this, as in other browsers' parsers, elements simply do not show.
@@ -82,6 +87,9 @@ struct Engine {
     ia       as *arena.Arena;   // the index
     buckets  as [BUCKETS]*Entry;
     universal as *Entry;
+    pbuckets as [PBUCKETS]*Entry;
+    puniversal as [NPSEUDO]*Entry;
+    npseudo  as i64;           // how many entries are in the pseudo-element index
     dynamic  as *Entry;
     seq      as i64;
     viewport as i64;           // something depends on the window's size, so a new one means new styles
@@ -89,6 +97,10 @@ struct Engine {
     vh       as f64;
     root_em  as f64;
     has_has  as i64;
+    state_sibling as i64;      // a rule asks about a person's doing across + or ~
+    reflow   as i64;           // since styling began, an element changed in what layout reads
+    era      as i64;           // the styling of all of it that the styles in memory are from
+    era_was  as i64;           // and the one before, kept until this one is done
     base     as *u8;
     keyframes as *sh.Keyframes;
     scope_now as i64;          // what the sheets being added are for
@@ -121,6 +133,17 @@ fn init(e as *Engine, a as *arena.Arena, ia as *arena.Arena, base as *u8) as voi
         i = i + 1;
     }
     e.universal = cast(*Entry, 0);
+    i = 0;
+    while (i < PBUCKETS) {
+        e.pbuckets[i] = cast(*Entry, 0);
+        i = i + 1;
+    }
+    i = 0;
+    while (i < NPSEUDO) {
+        e.puniversal[i] = cast(*Entry, 0);
+        i = i + 1;
+    }
+    e.npseudo = 0;
     e.dynamic = cast(*Entry, 0);
     e.seq = 0;
     e.keyframes = cast(*sh.Keyframes, 0);
@@ -133,6 +156,8 @@ fn init(e as *Engine, a as *arena.Arena, ia as *arena.Arena, base as *u8) as voi
     e.vh = 0.0;
     e.root_em = 16.0;
     e.has_has = 0;
+    e.state_sibling = 0;
+    e.reflow = 0;
     e.base = base;
     if (_initial_ready == 0) {
         mem.memzero(cast(*u8, &_initial), sizeof(pr.Values));
@@ -170,8 +195,51 @@ fn add_sheet(e as *Engine, s as *sh.Sheet) as void {
     }
 }
 
+// Whether :has() is anywhere in x, inside :is() and :not() too.
+fn _selector_has(x as *sh.Selector, depth as i64) as i64 {
+    if (depth > 32) { return 1; }
+    let is *sh.Compound as c with mut = x.right;
+    while (c != null) {
+        let is *sh.Simple as s with mut = c.first;
+        while (s != null) {
+            if (s.kind == sh.S_HAS) { return 1; }
+            let is *sh.Selector as y with mut = s.sub;
+            while (y != null) {
+                if (_selector_has(y, depth + 1) == 1) { return 1; }
+                y = y.next;
+            }
+            s = s.next;
+        }
+        c = c.left;
+    }
+    return 0;
+}
+
+// Whether a sibling combinator is anywhere in x, inside :is(), :not() and :has() too.
+fn _selector_sibling(x as *sh.Selector, depth as i64) as i64 {
+    if (depth > 32) { return 1; }
+    if (x.lead == sh.C_ADJACENT || x.lead == sh.C_SIBLING) { return 1; }
+    let is *sh.Compound as c with mut = x.right;
+    while (c != null) {
+        if (c.comb == sh.C_ADJACENT || c.comb == sh.C_SIBLING) { return 1; }
+        let is *sh.Simple as s with mut = c.first;
+        while (s != null) {
+            let is *sh.Selector as y with mut = s.sub;
+            while (y != null) {
+                if (_selector_sibling(y, depth + 1) == 1) { return 1; }
+                y = y.next;
+            }
+            s = s.next;
+        }
+        c = c.left;
+    }
+    return 0;
+}
+
 fn _index(e as *Engine, x as *sh.Selector, r as *sh.Rule) as void {
     let is *Entry as en = cast(*Entry, arena.alloc(e.ia, sizeof(Entry)));
+    // A rule that looks down from an element: this page's styles cannot be redone a part at a time.
+    if (e.has_has == 0 && _selector_has(x, 0) == 1) { e.has_has = 1; }
     en.sel = x;
     en.rule = r;
     en.seq = e.seq;
@@ -188,6 +256,7 @@ fn _index(e as *Engine, x as *sh.Selector, r as *sh.Rule) as void {
         part = part.next;
     }
     if (_selector_asks(x) == 1) {
+        if (e.state_sibling == 0 && _selector_sibling(x, 0) == 1) { e.state_sibling = 1; }
         en.dyn_next = e.dynamic;
         e.dynamic = en;
     }
@@ -200,6 +269,19 @@ fn _index(e as *Engine, x as *sh.Selector, r as *sh.Rule) as void {
         if (s.kind == sh.S_CLASS && (best == null || best.kind == sh.S_TYPE)) { best = s; }
         if (s.kind == sh.S_TYPE && best == null) { best = s; }
         s = s.next;
+    }
+    let is i64 as ps = x.pseudo;
+    if (ps > sh.PSEUDO_NONE && ps < NPSEUDO) {
+        e.npseudo = e.npseudo + 1;
+        if (best == null) {
+            en.next = e.puniversal[ps];
+            e.puniversal[ps] = en;
+            return;
+        }
+        let is i64 as ph = _hash(best.s, best.n) & (PBUCKETS - 1);
+        en.next = e.pbuckets[ph];
+        e.pbuckets[ph] = en;
+        return;
     }
     if (best == null) {
         en.next = e.universal;
@@ -223,7 +305,8 @@ fn _is_state(s as *sh.Simple) as i64 {
 // Whether this simple selector's answer can change while the page just sits there.
 fn _simple_asks(s as *sh.Simple) as i64 {
     if (_is_state(s) == 1) { return 1; }
-    if (s.kind == sh.S_NOT || s.kind == sh.S_IS || s.kind == sh.S_HAS) {
+    // :not(), :is(), :has(), :host(), :host-context() and ::slotted() hold selectors of their own.
+    if (s.sub != null) {
         let is *sh.Selector as x with mut = s.sub;
         while (x != null) {
             if (_selector_asks(x) == 1) { return 1; }
@@ -272,6 +355,94 @@ fn state_matters(e as *Engine, n as *dom.Node) as i64 {
             c = c.left;
         }
         en = en.dyn_next;
+    }
+    return 0;
+}
+
+// The flags of an element a state pseudo-class reads, as _match_simple reads them.
+fn _kind_flags(k as i64) as i64 {
+    if (k == sh.S_HOVER) { return dom.FLAG_HOVER; }
+    if (k == sh.S_ACTIVE) { return dom.FLAG_ACTIVE; }
+    if (k == sh.S_FOCUS) { return dom.FLAG_FOCUS; }
+    if (k == sh.S_FOCUS_WITHIN) { return dom.FLAG_FOCUS_WITHIN; }
+    if (k == sh.S_FOCUS_VISIBLE) { return dom.FLAG_FOCUS_RING; }
+    if (k == sh.S_TARGET) { return dom.FLAG_TARGET; }
+    return 0;
+}
+
+fn _selector_asks_of(x as *sh.Selector, flags as i64, depth as i64) as i64 {
+    if (depth > 32) { return 1; }
+    let is *sh.Compound as c with mut = x.right;
+    while (c != null) {
+        if (_compound_asks_of(c, flags, depth) == 1) { return 1; }
+        c = c.left;
+    }
+    return 0;
+}
+
+// Whether c reads any of these flags of the element it is tried against, in :not(), :is() and
+// :has() too.
+fn _compound_asks_of(c as *sh.Compound, flags as i64, depth as i64) as i64 {
+    let is *sh.Simple as s with mut = c.first;
+    while (s != null) {
+        if ((_kind_flags(s.kind) & flags) != 0) { return 1; }
+        if (s.sub != null) {
+            let is *sh.Selector as x with mut = s.sub;
+            while (x != null) {
+                if (_selector_asks_of(x, flags, depth + 1) == 1) { return 1; }
+                x = x.next;
+            }
+        }
+        s = s.next;
+    }
+    return 0;
+}
+
+// state_matters for a change of these flags only: a rule about :focus-visible on everything
+// does not make every element the pointer crosses worth styling again.
+fn state_matters_for(e as *Engine, n as *dom.Node, flags as i64) as i64 {
+    let is *Entry as en with mut = e.dynamic;
+    while (en != null) {
+        if (_selector_matters(n, en.sel, flags, 0) == 1) { return 1; }
+        en = en.dyn_next;
+    }
+    return 0;
+}
+
+// Whether some compound of x, or of a selector inside one, reads these flags itself and could
+// be about n. In .item:is(.menu:hover .item) the element hovered is the .menu, not the .item:
+// what is inside it is what changes, and it is the one asked about here.
+fn _selector_matters(n as *dom.Node, x as *sh.Selector, flags as i64, depth as i64) as i64 {
+    if (depth > 32) { return 1; }
+    let is *sh.Compound as c with mut = x.right;
+    while (c != null) {
+        if (_compound_matters(n, c, flags, depth) == 1) { return 1; }
+        c = c.left;
+    }
+    return 0;
+}
+fn _compound_matters(n as *dom.Node, c as *sh.Compound, flags as i64, depth as i64) as i64 {
+    let is i64 as own with mut = 0;
+    let is *sh.Simple as s with mut = c.first;
+    while (s != null) {
+        if ((_kind_flags(s.kind) & flags) != 0) { own = 1; }
+        s = s.next;
+    }
+    if (own == 1 && _matches_but_for_state(n, c) == 1) { return 1; }
+    s = c.first;
+    while (s != null) {
+        // :host(:hover) is about a host and ::slotted(:hover) about what is in a slot.
+        let is i64 as may with mut = cast(i64, s.sub != null);
+        if (s.kind == sh.S_HOST && n.host_scope == 0) { may = 0; }
+        if (s.kind == sh.S_SLOTTED && n.in_slot == null) { may = 0; }
+        if (may == 1) {
+            let is *sh.Selector as y with mut = s.sub;
+            while (y != null) {
+                if (_selector_matters(n, y, flags, depth + 1) == 1) { return 1; }
+                y = y.next;
+            }
+        }
+        s = s.next;
     }
     return 0;
 }
@@ -677,9 +848,24 @@ fn _container_holds(c0 as *sh.Container, n as *dom.Node) as i64 {
     return 1;
 }
 
+// CAUSTIC_SLOW=1 does what was done before each of the shorter ways was found: the whole
+// document styled for what a person does, every index gone through for pseudo-elements, every
+// change laid out. The same program, to compare the two.
+let is i64 as _slow with mut = 0 - 1;
+fn slow() as i64 {
+    if (_slow < 0) { _slow = cast(i64, env.getenv("CAUSTIC_SLOW") != null); }
+    return _slow;
+}
+
+// Entries tried against an element, for the element itself and for its pseudo-elements.
+let is [2]i64 as _tries with mut;
+fn tries(k as i64) as i64 { return _tries[k]; }
+
 fn _try_list(e as *Engine, n as *dom.Node, pseudo as i64, l0 as *Entry, f as *_Found) as void {
     let is *Entry as en with mut = l0;
+    let is i64 as tk = cast(i64, pseudo != sh.PSEUDO_NONE);
     while (en != null) {
+        _tries[tk] = _tries[tk] + 1;
         if (en.sel.pseudo == pseudo && f.n < MAX_MATCHES && _in_scope(en, n) == 1 &&
             (en.rule.media == null || sh.media_holds(en.rule.media, e.vw, e.vh) == 1) &&
             (en.rule.container == null || _container_holds(en.rule.container, n) == 1) &&
@@ -699,11 +885,10 @@ fn _cascades_before(a as *Entry, b as *Entry) as i64 {
     return cast(i64, a.seq < b.seq);
 }
 
-fn _collect(e as *Engine, n as *dom.Node, pseudo as i64) as i64 {
-    let is _Found as f with mut;
-    f.n = 0;
+// The buckets n's id, classes and name lead to, and what names nothing.
+fn _try_names(e as *Engine, n as *dom.Node, pseudo as i64, b as **Entry, mask as i64, univ as *Entry, f as *_Found) as void {
     let is *dom.Attr as id = dom.find_attr(n, "id", 2);
-    if (id != null && id.value_len > 0) { _try_list(e, n, pseudo, e.buckets[_hash(id.value, id.value_len)], &f); }
+    if (id != null && id.value_len > 0) { _try_list(e, n, pseudo, b[_hash(id.value, id.value_len) & mask], f); }
     let is *dom.Attr as cl = dom.find_attr(n, "class", 5);
     if (cl != null) {
         let is i64 as i with mut = 0;
@@ -711,11 +896,30 @@ fn _collect(e as *Engine, n as *dom.Node, pseudo as i64) as i64 {
             while (i < cl.value_len && _is_ws(cast(i64, cl.value[i])) == 1) { i = i + 1; }
             let is i64 as st = i;
             while (i < cl.value_len && _is_ws(cast(i64, cl.value[i])) == 0) { i = i + 1; }
-            if (i > st) { _try_list(e, n, pseudo, e.buckets[_hash(&cl.value[st], i - st)], &f); }
+            if (i > st) { _try_list(e, n, pseudo, b[_hash(&cl.value[st], i - st) & mask], f); }
         }
     }
-    _try_list(e, n, pseudo, e.buckets[_hash(n.name, n.name_len)], &f);
-    _try_list(e, n, pseudo, e.universal, &f);
+    _try_list(e, n, pseudo, b[_hash(n.name, n.name_len) & mask], f);
+    _try_list(e, n, pseudo, univ, f);
+}
+
+fn _collect(e as *Engine, n as *dom.Node, pseudo as i64) as i64 {
+    let is _Found as f with mut;
+    f.n = 0;
+    if (slow() == 1) {
+        // Every entry, the pseudo-elements' among them, as one index had them.
+        _try_names(e, n, pseudo, &e.buckets[0], BUCKETS - 1, e.universal, &f);
+        _try_names(e, n, pseudo, &e.pbuckets[0], PBUCKETS - 1, e.puniversal[1], &f);
+        let is i64 as k with mut = 2;
+        while (k < NPSEUDO) {
+            _try_list(e, n, pseudo, e.puniversal[k], &f);
+            k = k + 1;
+        }
+    } else if (pseudo == sh.PSEUDO_NONE) {
+        _try_names(e, n, pseudo, &e.buckets[0], BUCKETS - 1, e.universal, &f);
+    } else if (e.npseudo > 0 && pseudo > sh.PSEUDO_NONE && pseudo < NPSEUDO) {
+        _try_names(e, n, pseudo, &e.pbuckets[0], PBUCKETS - 1, e.puniversal[pseudo], &f);
+    }
     // Few enough that insertion sort is the fast one. The same selector can be found
     // twice when two names share a bucket, and running it twice changes nothing.
     let is i64 as i with mut = 1;
@@ -1455,11 +1659,20 @@ fn _compute(e as *Engine, n as *dom.Node, ps as *Style, pseudo as i64) as *Style
 fn _walk(e as *Engine, n as *dom.Node, ps as *Style, depth as i64) as void {
     if (depth > MAX_DEPTH) { return; }
     let is *Style as st = _compute(e, n, ps, sh.PSEUDO_NONE);
+    _styled = _styled + 1;
     n.style = cast(*u8, st);
-    if (st.v.i[pr.P_DISPLAY] == pr.K_NONE) { return; }
+    n.style_era = e.era;
+    n.styled_at = _pass;
+    let is *Style as old = cast(*Style, n.old_style);
+    if (st.v.i[pr.P_DISPLAY] == pr.K_NONE) {
+        if (e.reflow == 0 && same_for_layout(old, st) == 0) { e.reflow = 1; }
+        return;
+    }
     st.before = _compute(e, n, st, sh.PSEUDO_BEFORE);
     st.after = _compute(e, n, st, sh.PSEUDO_AFTER);
     if (n.ns == dom.NS_HTML && (n.tag == tg.INPUT || n.tag == tg.TEXTAREA)) { st.placeholder = _compute(e, n, st, sh.PSEUDO_PLACEHOLDER); }
+    if (e.reflow == 0 && (old == null || same_for_layout(old, st) == 0 || same_for_layout(old.before, st.before) == 0 ||
+                          same_for_layout(old.after, st.after) == 0)) { e.reflow = 1; }
     let is *dom.Node as c with mut = dom.flat_first(n);
     while (c != null) {
         if (c.kind == dom.ELEMENT) { _walk(e, c, st, depth + 1); }
@@ -1471,11 +1684,18 @@ fn _walk(e as *Engine, n as *dom.Node, ps as *Style, depth as i64) as void {
 // element gets one only when a rule gives it content. Elements under a display: none
 // are skipped and keep null.
 fn style_document(e as *Engine, d as *dom.Document, vw as f64, vh as f64) as void {
+    e.reflow = 0;
     e.vw = vw;
     e.vh = vh;
     e.root_em = 16.0;
+    _pass = _pass + 1;
+    // An element taken out before the last styling of all of it and put back has a style from
+    // memory let go of since: it is styled as new.
+    _eras = _eras + 1;
+    e.era_was = e.era;
+    e.era = _eras;
     shadow.slots_refresh(d);
-    _clear(d.node.first, 0);
+    _clear(d.node.first, e.era_was, 0);
     let is *dom.Node as c with mut = d.node.first;
     while (c != null) {
         if (c.kind == dom.ELEMENT) { _walk(e, c, cast(*Style, 0), 0); }
@@ -1485,15 +1705,23 @@ fn style_document(e as *Engine, d as *dom.Document, vw as f64, vh as f64) as voi
 
 // Styles from before: a part of the tree that has become display: none must not keep
 // one from an arena that is gone.
-fn _clear(first as *dom.Node, depth as i64) as void {
+let is i64 as _eras with mut = 0;
+// Stylings so far, of all of it or a part: what was not styled in the last kept its style.
+let is i64 as _pass with mut = 0;
+fn pass() as i64 { return _pass; }
+fn _kept(c as *dom.Node, era as i64) as *u8 {
+    if (c.style_era != era) { return cast(*u8, 0); }
+    return c.style;
+}
+fn _clear(first as *dom.Node, era as i64, depth as i64) as void {
     if (depth > MAX_DEPTH) { return; }
     let is *dom.Node as c with mut = first;
     while (c != null) {
         if (c.kind == dom.ELEMENT) {
-            c.old_style = c.style;
+            c.old_style = _kept(c, era);
             c.style = cast(*u8, 0);
-            _clear(c.first, depth + 1);
-            if (c.shadow != null) { _clear(c.shadow.first, depth + 1); }
+            _clear(c.first, era, depth + 1);
+            if (c.shadow != null) { _clear(c.shadow.first, era, depth + 1); }
         }
         c = c.next;
     }
@@ -1504,8 +1732,11 @@ fn _clear(first as *dom.Node, depth as i64) as void {
 // siblings can ask about it, so those go too. Whatever is in a shadow tree goes with its host, as what shows
 // in a slot is not under the slot in the document.
 fn style_touched(e as *Engine, d as *dom.Document) as void {
+    e.reflow = 0;
+    _pass = _pass + 1;
     shadow.slots_refresh(d);
-    _age(d.node.first, 0);
+    // Only what is styled again needs its style from before, and that is kept on the way down.
+    if (slow() == 1) { _age(d.node.first, e.era, 0); }
     let is *dom.Node as c with mut = d.node.first;
     while (c != null) {
         if (c.kind == dom.ELEMENT && c.sd != 0) { _walk_touched(e, c, cast(*Style, 0), 0); }
@@ -1513,18 +1744,74 @@ fn style_touched(e as *Engine, d as *dom.Document) as void {
     }
     d.node.sd = 0;
 }
-fn _age(first as *dom.Node, depth as i64) as void {
+fn _age(first as *dom.Node, era as i64, depth as i64) as void {
     if (depth > MAX_DEPTH) { return; }
     let is *dom.Node as c with mut = first;
     while (c != null) {
         if (c.kind == dom.ELEMENT) {
-            c.old_style = c.style;
-            _age(c.first, depth + 1);
-            if (c.shadow != null) { _age(c.shadow.first, depth + 1); }
+            c.old_style = _kept(c, era);
+            if (c.old_style == null) { c.style = cast(*u8, 0); }
+            _age(c.first, era, depth + 1);
+            if (c.shadow != null) { _age(c.shadow.first, era, depth + 1); }
         }
         c = c.next;
     }
 }
+// After everything was styled: no mark is left to be styled again.
+fn settle_marks(d as *dom.Document) as void {
+    _settled(d.node.first, 0);
+    d.node.sd = 0;
+}
+
+// --- What layout reads ---
+//
+// What paint reads and layout does not, checked against every pr.P_ that src/layout uses.
+// transform is apart: layout asks only whether there is one.
+fn _paint_prop(q as i64) as i64 {
+    if (q == pr.P_COLOR || q == pr.P_BACKGROUND_COLOR || q == pr.P_OUTLINE_COLOR || q == pr.P_ACCENT_COLOR) { return 1; }
+    if (q >= pr.P_BORDER_TOP_COLOR && q <= pr.P_BORDER_LEFT_COLOR) { return 1; }
+    if (q >= pr.P_BORDER_TOP_LEFT_RADIUS && q <= pr.P_BORDER_BOTTOM_LEFT_RADIUS) { return 1; }
+    if (q == pr.P_OPACITY || q == pr.P_CURSOR || q == pr.P_BOX_SHADOW || q == pr.P_VISIBILITY || q == pr.P_Z_INDEX) { return 1; }
+    if (q == pr.P_OUTLINE_WIDTH || q == pr.P_OUTLINE_STYLE || q == pr.P_OUTLINE_OFFSET) { return 1; }
+    if (q == pr.P_FILL || q == pr.P_STROKE || q == pr.P_POINTER_EVENTS) { return 1; }
+    if (q == pr.P_TEXT_DECORATION_LINE || q == pr.P_X_DECORATIONS) { return 1; }
+    if (q == pr.P_BACKGROUND_IMAGE || q == pr.P_X_GRADIENT) { return 1; }
+    return 0;
+}
+
+fn _same_late(a as *Late, b as *Late) as i64 {
+    let is *Late as x with mut = a;
+    let is *Late as y with mut = b;
+    while (x != null && y != null) {
+        if (x.p != y.p || x.em != y.em) { return 0; }
+        if (mem.memcmp(cast(*u8, &x.len), cast(*u8, &y.len), sizeof(v.Len)) != 0) { return 0; }
+        x = x.next;
+        y = y.next;
+    }
+    return cast(i64, x == null && y == null);
+}
+
+// Whether layout would find the two styles the same.
+fn same_for_layout(a as *Style, b as *Style) as i64 {
+    if (a == b) { return 1; }
+    if (a == null || b == null) { return 0; }
+    let is i64 as q with mut = 0;
+    while (q < pr.P_COUNT) {
+        if (q == pr.P_TRANSFORM) {
+            if (cast(i64, a.v.i[q] == pr.K_NONE) != cast(i64, b.v.i[q] == pr.K_NONE)) { return 0; }
+        } else if (_paint_prop(q) == 0) {
+            if (a.v.i[q] != b.v.i[q] || a.v.f[q] != b.v.f[q] || a.v.p[q] != b.v.p[q]) { return 0; }
+        }
+        q = q + 1;
+    }
+    if (same_for_layout(a.placeholder, b.placeholder) == 0) { return 0; }
+    return _same_late(a.late, b.late);
+}
+
+// Elements styled, one count for each, pseudo-elements apart.
+let is i64 as _styled with mut = 0;
+fn styled() as i64 { return _styled; }
+
 fn _settled(first as *dom.Node, depth as i64) as void {
     if (depth > MAX_DEPTH) { return; }
     let is *dom.Node as c with mut = first;
@@ -1539,9 +1826,10 @@ fn _settled(first as *dom.Node, depth as i64) as void {
 }
 fn _walk_touched(e as *Engine, n as *dom.Node, ps as *Style, depth as i64) as void {
     if (depth > MAX_DEPTH) { return; }
-    if ((n.sd & 1) != 0 || n.shadow != null) {
-        _clear(n.first, depth + 1);
-        if (n.shadow != null) { _clear(n.shadow.first, depth + 1); }
+    if ((n.sd & 5) != 0 || n.shadow != null) {
+        _clear(n.first, e.era, depth + 1);
+        if (n.shadow != null) { _clear(n.shadow.first, e.era, depth + 1); }
+        n.old_style = _kept(n, e.era);
         n.style = cast(*u8, 0);
         _walk(e, n, ps, depth);
         n.sd = 0;

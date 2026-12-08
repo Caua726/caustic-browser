@@ -20,6 +20,7 @@ if (__target_is_linux) use "std/os/linux.cst" as linux;
 use "caustic-media/math/math.cst" as math;
 use "caustic-media/text/fonts/chain.cst" as chain;
 use "caustic-media/ui/ui.cst" as ui;
+use "caustic-media/ui/widget.cst" as widget;
 use "caustic-media/input/keys.cst" as keys;
 use "caustic-media/window/positioner.cst" as positioner;
 use "../css/props.cst" as pr;
@@ -34,6 +35,8 @@ use "../loader/ws.cst" as ws;
 use "../page/forms.cst" as forms;
 use "../page/page.cst" as pg;
 use "../paint/display_list.cst" as dl;
+use "../paint/paint.cst" as paint;
+use "../layout/build.cst" as lbuild;
 use "../paint/placeholder.cst" as placeholder;
 use "./page_view.cst" as pv;
 use "./chrome.cst" as chrome;
@@ -2648,6 +2651,17 @@ fn _hint_checks() as void {
     _expect("an unchanged hint is not marked again", cast(i32, m1 == m0 + 1 && m2 == m1));
     _expect("an unchanged hint is not shaped again", cast(i32, s2 == s1));
     _expect("a changed hint is marked", cast(i32, m3 == m2 + 1));
+    // Painted again for something else, the hint as shaped last is drawn as it is.
+    _rounds(2);
+    let is i64 as s3 = pv.hint_shapes();
+    let is i64 as p3 = pv.paints();
+    widget.changed(br.t, d.view, widget.CHANGED_PAINT);
+    _rounds(2);
+    widget.changed(br.t, d.view, widget.CHANGED_PAINT);
+    _rounds(2);
+    _perf("hint: repaints", pv.paints() - p3);
+    _perf("hint: shaped in them", pv.hint_shapes() - s3);
+    _expect("a repaint with the same hint does not shape it again", cast(i32, pv.paints() > p3 && pv.hint_shapes() == s3));
     // The pointer moved to another link of the same resolved length: the caller rewrites
     // one buffer, so the hint must have kept its own copy to tell them apart.
     let is [32]u8 as buf with mut;
@@ -2720,6 +2734,343 @@ fn _computed_checks() as void {
     _rounds(2);
 }
 
+fn _by_id(n as *dom.Node, id as *u8, len as i64) as *dom.Node {
+    let is *dom.Node as c with mut = n.first;
+    while (c != null) {
+        if (c.kind == dom.ELEMENT) {
+            if (_attr_is(c, "id", 2, id, len) == 1) { return c; }
+            let is *dom.Node as r = _by_id(c, id, len);
+            if (r != null) { return r; }
+        }
+        c = c.next;
+    }
+    return cast(*dom.Node, 0);
+}
+
+// What --check measured, for comparing a run with CAUSTIC_SLOW=1 against one without.
+fn _perf(what as *u8, n as i64) as void {
+    io.write_str(1, "perf  ");
+    io.write_str(1, what);
+    io.write_str(1, " ");
+    let is [24]u8 as d;
+    let is i64 as k with mut = 0;
+    let is i64 as x with mut = n;
+    if (x < 0) { io.write_str(1, "-"); x = 0 - x; }
+    if (x == 0) { d[0] = cast(u8, 48); k = 1; }
+    while (x > 0) { d[k] = cast(u8, 48 + x % 10); x = x / 10; k = k + 1; }
+    let is [24]u8 as o;
+    let is i64 as j with mut = 0;
+    while (k > 0) { k = k - 1; o[j] = d[k]; j = j + 1; }
+    o[j] = cast(u8, 10);
+    o[j + 1] = cast(u8, 0);
+    io.write_str(1, cast(*u8, &o));
+}
+
+fn _n(k as i64) as i64 { return pg.count(k); }
+
+// What a person does that changes only how things look styles the part of the page it reaches and
+// lays nothing out, and what that paints is what a layout from nothing would.
+fn _state_checks() as void {
+    let is *Doc as d = _doc(br.cur);
+    open_address(cast(*u8, "tests/check/has.html"), 20);
+    _rounds(30);
+    _expect("the :has() fixture loads", cast(i32, cast(i64, d.pg) != 0 && d.pg.loaded == 1));
+    if (cast(i64, d.pg) == 0 || d.pg.loaded == 0) { return; }
+    let is *dom.Node as ha = _by_id(d.pg.doc.node, "ha", 2);
+    let is *dom.Node as hd = _by_id(d.pg.doc.node, "h", 1);
+    _expect("it has its link", cast(i32, ha != null && hd != null));
+    if (ha == null || hd == null) { return; }
+    let is i64 as hf0 = _n(0);
+    pg.set_hover(d.pg, ha);
+    _rounds(2);
+    _expect("a rule that looks down with :has() is answered", cast(i32, pg.color_of(hd) == 723981));
+    _expect("and the whole of that page is styled for it", cast(i32, _n(0) > hf0));
+    pg.set_hover(d.pg, cast(*dom.Node, 0));
+    _rounds(2);
+
+    open_address(cast(*u8, "tests/check/state.html"), 22);
+    _rounds(30);
+    _expect("the state fixture loads", cast(i32, cast(i64, d.pg) != 0 && d.pg.loaded == 1));
+    if (cast(i64, d.pg) == 0 || d.pg.loaded == 0) { return; }
+    let is *dom.Node as root = d.pg.doc.node;
+    let is *dom.Node as a1 = _by_id(root, "a1", 2);
+    let is *dom.Node as s1 = _by_id(root, "s1", 2);
+    let is *dom.Node as a2 = _by_id(root, "a2", 2);
+    let is *dom.Node as inner = _by_id(root, "i", 1);
+    let is *dom.Node as wide = _by_id(root, "w", 1);
+    _expect("it has its elements", cast(i32, a1 != null && s1 != null && a2 != null && inner != null && wide != null));
+    if (a1 == null || s1 == null || a2 == null || inner == null || wide == null) { return; }
+
+    let is i64 as f0 = _n(0);
+    let is i64 as i0 = _n(1);
+    let is i64 as l0 = _n(2);
+    let is i64 as k0 = _n(4);
+    pg.set_hover(d.pg, a1);
+    _rounds(2);
+    _perf("hover: whole-document styles", _n(0) - f0);
+    _perf("hover: part styles", _n(1) - i0);
+    _perf("hover: layouts", _n(2) - l0);
+    _perf("hover: boxes kept", _n(4) - k0);
+    _expect("hovering a link answers its rules", cast(i32, pg.color_of(a1) == 66051 && pg.color_of(s1) == 263430 && pg.color_of(a2) != 66051));
+    _expect("after a page with :has(), hovering styles only a part of this one", cast(i32, _n(0) == f0 && _n(1) > i0));
+    _expect("a change only paint sees lays nothing out", cast(i32, _n(2) == l0 && _n(4) > k0));
+    _expect("and paints what a layout from nothing paints", cast(i32, pg.same_as_laid_out(d.pg, &d.list) == 1));
+    d.pg.dirty = 1;
+    _rounds(1);
+
+    let is i64 as f1 = _n(0);
+    let is i64 as l1 = _n(2);
+    let is i64 as k1 = _n(4);
+    pg.set_hover(d.pg, inner);
+    _rounds(2);
+    _expect("a rule about an ancestor's state reaches inside it", cast(i32, pg.color_of(inner) == 460809 && pg.color_of(a1) != 66051 && pg.color_of(s1) != 263430));
+    _expect("with no layout", cast(i32, _n(2) == l1 && _n(4) > k1 && _n(0) == f1));
+    _expect("and boxes with no element of their own take the new styles", cast(i32, pg.same_as_laid_out(d.pg, &d.list) == 1));
+    d.pg.dirty = 1;
+    _rounds(1);
+
+    let is i64 as l2 = _n(2);
+    let is i64 as m2 = _n(5);
+    pg.set_hover(d.pg, wide);
+    _rounds(2);
+    _expect("a change of size is laid out", cast(i32, _n(2) > l2 && _n(5) > m2));
+    _expect("and paints what a layout from nothing paints", cast(i32, pg.same_as_laid_out(d.pg, &d.list) == 1));
+    pg.set_hover(d.pg, cast(*dom.Node, 0));
+    d.pg.dirty = 1;
+    _rounds(2);
+
+    // Everything styled again: what was tried for pseudo-elements, and for transitions.
+    let is i64 as t0 = pg.tries(0);
+    let is i64 as p0 = pg.tries(1);
+    let is i64 as tr0 = pg.trans_scans();
+    d.pg.doc.style_full = 1;
+    d.pg.dirty = 1;
+    _rounds(2);
+    let is i64 as dt = pg.tries(0) - t0;
+    let is i64 as dp = pg.tries(1) - p0;
+    _perf("restyle: rules tried for elements", dt);
+    _perf("restyle: rules tried for pseudo-elements", dp);
+    _perf("restyle: elements looked through for transitions", pg.trans_scans() - tr0);
+    _expect("pseudo-elements are looked for among their own rules", cast(i32, dt > 0 && dp * 4 < dt));
+    _expect("an element no transition is asked of is not looked through", cast(i32, pg.trans_scans() == tr0));
+    _expect("which changes nothing that is painted", cast(i32, pg.same_as_laid_out(d.pg, &d.list) == 1));
+    d.pg.dirty = 1;
+    _rounds(2);
+
+    _nested_checks(d);
+
+    // With no rule that looks across + or ~, the rows after the hovered one are not styled again.
+    open_address(cast(*u8, "tests/check/rows.html"), 21);
+    _rounds(30);
+    _expect("the rows fixture loads", cast(i32, cast(i64, d.pg) != 0 && d.pg.loaded == 1));
+    if (cast(i64, d.pg) == 0 || d.pg.loaded == 0) { return; }
+    let is *dom.Node as r0 = _by_id(d.pg.doc.node, "r0", 2);
+    let is *dom.Node as r1 = _by_id(d.pg.doc.node, "r1", 2);
+    _expect("it has its rows", cast(i32, r0 != null && r1 != null));
+    if (r0 == null || r1 == null) { return; }
+    let is i64 as e0 = pg.styled();
+    let is i64 as rf0 = _n(0);
+    pg.set_hover(d.pg, r0);
+    _rounds(2);
+    _perf("hover row: elements styled", pg.styled() - e0);
+    _expect("the hovered row takes its rule", cast(i32, pg.color_of(r0) == 1974048 && pg.color_of(r1) != 1974048));
+    _expect("and only the row is styled again", cast(i32, _n(0) == rf0 && pg.styled() - e0 <= 3));
+    _expect("and it paints what a layout from nothing paints", cast(i32, pg.same_as_laid_out(d.pg, &d.list) == 1));
+    d.pg.dirty = 1;
+    _rounds(1);
+    pg.set_hover(d.pg, r1);
+    _rounds(2);
+    _expect("moving to the next row gives the rule back", cast(i32, pg.color_of(r1) == 1974048 && pg.color_of(r0) != 1974048));
+    _expect("and paints what a layout from nothing paints", cast(i32, pg.same_as_laid_out(d.pg, &d.list) == 1));
+    pg.set_hover(d.pg, cast(*dom.Node, 0));
+    d.pg.dirty = 1;
+    _rounds(2);
+}
+
+// As a script's change marks an element: it and what comes after it, and the way down to it.
+fn _touched(p as *pg.Page, n as *dom.Node) as void {
+    n.sd = n.sd | 1;
+    let is *dom.Node as up with mut = n.parent;
+    while (up != null) { up.sd = up.sd | 2; up = up.parent; }
+    p.dirty = 1;
+}
+
+// A state asked about inside :is(), :host() and ::slotted() reaches what it is about, and an
+// element put back after everything was styled without it is styled as new.
+fn _nested_checks(d as *Doc) as void {
+    open_address(cast(*u8, "tests/check/nested.html"), 23);
+    _rounds(30);
+    _expect("the nested state fixture loads", cast(i32, cast(i64, d.pg) != 0 && d.pg.loaded == 1));
+    if (cast(i64, d.pg) == 0 || d.pg.loaded == 0) { return; }
+    let is *dom.Node as root = d.pg.doc.node;
+    let is *dom.Node as i1 = _by_id(root, "i1", 2);
+    let is *dom.Node as i2 = _by_id(root, "i2", 2);
+    let is *dom.Node as hs = _by_id(root, "hs", 2);
+    let is *dom.Node as sl = _by_id(root, "sl", 2);
+    let is *dom.Node as mv = _by_id(root, "mv", 2);
+    let is *dom.Node as mb = _by_id(root, "mb", 2);
+    _expect("it has its elements", cast(i32, i1 != null && i2 != null && hs != null && sl != null && mv != null && mb != null));
+    if (i1 == null || i2 == null || hs == null || sl == null || mv == null || mb == null) { return; }
+    _expect("nothing is hovered yet", cast(i32, pg.color_of(i2) != 1381911 && pg.color_of(hs) != 2697771));
+
+    let is i64 as f0 = _n(0);
+    let is i64 as e0 = pg.styled();
+    pg.set_hover(d.pg, i1);
+    _rounds(2);
+    _perf("nested hover: elements styled", pg.styled() - e0);
+    _expect("hovering into .menu reaches .it:is(.menu:hover .it) on every one of them",
+            cast(i32, pg.color_of(i1) == 1381911 && pg.color_of(i2) == 1381911));
+    _expect("styling only .menu and what is in it", cast(i32, _n(0) == f0 && pg.styled() - e0 <= 4));
+    _expect("and it paints what a layout from nothing paints", cast(i32, pg.same_as_laid_out(d.pg, &d.list) == 1));
+    pg.set_hover(d.pg, cast(*dom.Node, 0));
+    _rounds(2);
+    _expect("leaving gives it back", cast(i32, pg.color_of(i2) != 1381911));
+
+    pg.set_hover(d.pg, sl);
+    _rounds(2);
+    _expect(":host(:hover) answers when its host is hovered", cast(i32, pg.color_of(hs) == 2697771));
+    _expect("::slotted(:hover) answers for what is in the slot", cast(i32, pg.color_of(sl) == 3355701));
+    _expect("and paints what a layout from nothing paints", cast(i32, pg.same_as_laid_out(d.pg, &d.list) == 1));
+    pg.set_hover(d.pg, cast(*dom.Node, 0));
+    _rounds(2);
+    _expect("and both are given back", cast(i32, pg.color_of(hs) != 2697771 && pg.color_of(sl) != 3355701));
+
+    // A transition running on one element goes on while another is styled again without it.
+    let is *dom.Node as ta = _by_id(root, "ta", 2);
+    let is *dom.Node as tb = _by_id(root, "tb", 2);
+    _expect("it has the transition's elements", cast(i32, ta != null && tb != null));
+    if (ta == null || tb == null) { return; }
+    pg.set_focus(d.pg, ta, 0);
+    _rounds(2);
+    let is i64 as running = d.pg.motion.n;
+    let is i64 as e1 = pg.styled();
+    pg.set_hover(d.pg, tb);
+    _rounds(2);
+    _perf("transition: elements styled for the other", pg.styled() - e1);
+    _expect("focus starts a transition", cast(i32, running >= 1));
+    _expect("which goes on while something else is hovered", cast(i32, d.pg.motion.n == running && pg.color_of(tb) == 4671561));
+    pg.set_hover(d.pg, cast(*dom.Node, 0));
+    pg.set_focus(d.pg, cast(*dom.Node, 0), 0);
+    _rounds(2);
+
+    // Taken out, everything styled again without it, put back and styled a part at a time.
+    let is *dom.Node as body = mv.parent;
+    dom.remove(mv);
+    d.pg.doc.style_full = 1;
+    d.pg.dirty = 1;
+    _rounds(2);
+    d.pg.doc.style_full = 1;
+    d.pg.dirty = 1;
+    _rounds(2);
+    let is i64 as f1 = _n(0);
+    dom.append(body, mv);
+    _touched(d.pg, mv);
+    _rounds(2);
+    _expect("an element put back is styled again a part at a time", cast(i32, _n(0) == f1 && style.of(mv) != null && style.of(mb) != null));
+    _expect("from styles of this styling, not of one let go of", cast(i32, mv.style_era == d.pg.engine.era && mb.style_era == d.pg.engine.era));
+    _expect("and paints what a layout from nothing paints", cast(i32, pg.same_as_laid_out(d.pg, &d.list) == 1));
+}
+
+// Thousands of small tiles are one command, which covers all of the area: none is lost past a
+// limit. A few stay a command each. Preformatted text with nothing to change is not copied.
+fn _tile_checks() as void {
+    let is *Doc as d = _doc(br.cur);
+    let is i64 as kept0 = lbuild.text_kept();
+    let is i64 as tiled0 = paint.tiled();
+    open_address(cast(*u8, "tests/check/tiles.html"), 22);
+    _rounds(30);
+    _expect("the tiles fixture loads", cast(i32, cast(i64, d.pg) != 0 && d.pg.loaded == 1));
+    if (cast(i64, d.pg) == 0 || d.pg.loaded == 0) { return; }
+    let is i64 as spans with mut = 0;
+    let is i64 as small with mut = 0;
+    let is i64 as covers with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < dl.count(&d.list)) {
+        let is *dl.Cmd as c = dl.at(&d.list, i);
+        if (c.kind == dl.GRADIENT && c.rw > 0.0) {
+            spans = spans + 1;
+            if (c.rw == 10.0 && c.rh == 10.0 && c.y <= 0.0 && c.y + c.h >= 50000.0 && c.w >= 100.0) { covers = 1; }
+        }
+        if (c.kind == dl.GRADIENT && c.rw == 0.0 && c.w == 10.0 && c.h == 10.0) { small = small + 1; }
+        i = i + 1;
+    }
+    _perf("tiles: repeating commands", spans);
+    _perf("tiles: single tiles", small);
+    _expect("5000 rows of tiles are one command", cast(i32, spans == 1 && paint.tiled() > tiled0));
+    _expect("which covers all of them, past the old 4096", cast(i32, covers == 1));
+    _expect("nine tiles stay nine commands", cast(i32, small == 9));
+    _expect("preformatted text with nothing to change is not copied", cast(i32, lbuild.text_kept() > kept0));
+}
+
+fn _links(n as *dom.Node, out as **dom.Node, k0 as i64, cap as i64) as i64 {
+    let is i64 as k with mut = k0;
+    let is *dom.Node as c with mut = n.first;
+    while (c != null && k < cap) {
+        if (c.kind == dom.ELEMENT) {
+            if (c.ns == dom.NS_HTML && c.tag == tg.A) { out[k] = c; k = k + 1; }
+            k = _links(c, out, k, cap);
+        }
+        c = c.next;
+    }
+    return k;
+}
+
+let is [4096]*dom.Node as _bench_links with mut;
+
+// This thread's own time, which other programs on the machine do not add to.
+fn _cpu_us() as i64 { let is [2]i64 as t with mut; syscall(228, 3, &t); return t[0] * 1000000 + t[1] / 1000; }
+
+// browser --bench FILE: once the page has settled, the pointer goes over each of its links in
+// turn and the page follows it as it would between events. The time is what that following
+// took, without drawing; with the counts it is for comparing CAUSTIC_SLOW=1 against without.
+fn bench(path as *u8, n as i64) as i64 {
+    _rounds(5);
+    let is *Doc as d = _doc(br.cur);
+    open_address(path, n);
+    let is i64 as k with mut = 0;
+    while (k < 600 && (cast(i64, d.pg) == 0 || d.pg.loaded == 0 || pg.settled(d.pg) == 0)) {
+        _rounds(1);
+        k = k + 1;
+    }
+    _rounds(5);
+    if (cast(i64, d.pg) == 0 || d.pg.loaded == 0) {
+        io.write_str(2, "--bench: the page did not load\n");
+        return 1;
+    }
+    let is i64 as nl = _links(d.pg.doc.node, &_bench_links[0], 0, 4096);
+    let is i64 as f0 = _n(0);
+    let is i64 as i0 = _n(1);
+    let is i64 as l0 = _n(2);
+    let is i64 as p0 = _n(3);
+    let is i64 as k0 = _n(4);
+    let is i64 as m0 = _n(5);
+    let is i64 as t0 = pg._us_now();
+    let is i64 as c0 = _cpu_us();
+    let is i64 as i with mut = 0;
+    while (i < nl) {
+        pg.set_hover(d.pg, _bench_links[i]);
+        _follow_view();
+        i = i + 1;
+    }
+    pg.set_hover(d.pg, cast(*dom.Node, 0));
+    _follow_view();
+    let is i64 as us = pg._us_now() - t0;
+    let is i64 as cpu = _cpu_us() - c0;
+    _perf("bench: links", nl);
+    _perf("bench: cpu microseconds", cpu);
+    if (nl > 0) { _perf("bench: cpu microseconds per link", cpu / (nl + 1)); }
+    _perf("bench: commands", dl.count(&d.list));
+    _perf("bench: microseconds", us);
+    if (nl > 0) { _perf("bench: microseconds per link", us / (nl + 1)); }
+    _perf("bench: whole-document styles", _n(0) - f0);
+    _perf("bench: part styles", _n(1) - i0);
+    _perf("bench: layouts", _n(2) - l0);
+    _perf("bench: lists painted", _n(3) - p0);
+    _perf("bench: boxes kept", _n(4) - k0);
+    _perf("bench: boxes not kept", _n(5) - m0);
+    return 0;
+}
+
 // Drives the window through what a person does with tabs. Returns the failures.
 fn check() as i64 {
     _rounds(10);
@@ -2769,6 +3120,8 @@ fn check() as i64 {
     _hint_checks();
     _field_checks();
     _computed_checks();
+    _state_checks();
+    _tile_checks();
 
     close_tab(0);
     _rounds(5);
