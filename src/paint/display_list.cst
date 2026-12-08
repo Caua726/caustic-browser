@@ -112,6 +112,7 @@ struct Cmd {
     bw     as [4]f64; // RING only: top, right, bottom, left
     bc     as [4]i64; // RING only: 0xAARRGGBB
     m      as *f64;   // MOVED only: six numbers
+    th     as i64;    // TEXT, RUN: its text's hash once worked out, 0 until then
 }
 
 struct List {
@@ -235,6 +236,7 @@ fn text(l as *List, x as f64, y as f64, w as f64, s as *u8, n as i64, size as f6
     c.color = color;
     c.text = s; c.len = n; c.size = size; c.weight = weight; c.leading = leading;
     _plain(c);
+    c.th = 0;
     return 1;
 }
 
@@ -382,14 +384,36 @@ fn _mix(h as i64, v as i64) as i64 { return (h ^ v) * 1099511628211; }
 
 fn _mix_f(h as i64, v as f64) as i64 { return _mix(h, cast(i64, v * 1024.0)); }
 
+// The hash of n bytes of text, as _hash begins one.
+fn _bytes_hash(s as *u8, n as i64) as i64 {
+    let is i64 as h with mut = 7;
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        h = _mix(h, cast(i64, s[i]));
+        i = i + 1;
+    }
+    return h;
+}
+// A text command's text hashed once: snapshots, comparisons and the window's cache of laid-out
+// runs each went through the bytes again. Text of a command is never changed once listed.
+let is i64 as _text_hashes with mut = 0;
+fn text_hashes() as i64 { return _text_hashes; }
+fn _th(c as *Cmd) as i64 {
+    if (c.th != 0) { return c.th; }
+    _text_hashes = _text_hashes + 1;
+    let is i64 as h = _bytes_hash(c.text, c.len);
+    c.th = h;
+    return h;
+}
+// The hash of text, which is c's own when it is all of c's text.
+fn text_hash(c as *Cmd, s as *u8, n as i64) as i64 {
+    if (cast(i64, s) == cast(i64, c.text) && n == c.len && (c.kind == TEXT || c.kind == RUN)) { return _th(c); }
+    return _bytes_hash(s, n);
+}
 fn _hash(c as *Cmd) as i64 {
     let is i64 as h with mut = 7;
     if ((c.kind == TEXT || c.kind == RUN) && cast(i64, c.text) != 0) {
-        let is i64 as i with mut = 0;
-        while (i < c.len) {
-            h = _mix(h, cast(i64, c.text[i]));
-            i = i + 1;
-        }
+        h = _th(c);
     }
     if (c.kind == GRADIENT && cast(i64, c.grad) != 0) {
         let is *GradPaint as g = c.grad;
@@ -453,8 +477,8 @@ fn snap(l as *List, s as *Snap) as i64 {
     let is i64 as i with mut = 0;
     while (i < l.n) {
         let is *Cmd as c = cast(*Cmd, cast(i64, l.cmds) + i * sizeof(Cmd));
-        s.cmds[i] = *c;
         s.hash[i] = _hash(c);
+        s.cmds[i] = *c;
         if (c.kind == MOVED && cast(i64, c.m) != 0) {
             let is i64 as k with mut = 0;
             while (k < 6) {

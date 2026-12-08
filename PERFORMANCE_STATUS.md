@@ -59,10 +59,10 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 
 | ID | Subtask | Status | Evidence / next step |
 |---|---|---|---|
-| F5.1 | Conditional snapshot (skip when area local) | VERIFIED_DONE | `_motion_due` copies the list only when the last frame could not say where it changed (`_motion_local`); a wrong guess draws the whole page (`pv.set_list`). `tests/check/spin.html` 40 frames: list copies 40→0 (`CAUSTIC_SLOW=1` A/B). F5-list. |
+| F5.1 | Conditional snapshot (skip when area local) | VERIFIED_DONE | `_motion_due` copies the list only when the last frame could not say where it changed (`_motion_local`); a wrong guess draws the whole page (`pv.set_list`). `tests/check/spin.html` 40 frames: list copies 40→0 (`CAUSTIC_SLOW=1` A/B). `4f2edeb`. |
 | F5.2 | Patch `MOVED`/`RECT` commands in place | TODO | VERIFIED_PRESENT: `dl.snap` copies all `src/paint/display_list.cst:379`; `anim.tick` `src/page/page.cst:2259`. |
-| F5.3 | Reusable hit/transient buffers | VERIFIED_DONE | Hit list in a per-`Ctx` mmap buffer (`hbuf`/`hcap`) reused by every painting, freed with a frame (`paint.free_hits`); spin: hit-list growths 0 over 41 frames. F5-list. |
-| F5.4 | Track moved images in a list | VERIFIED_DONE | `dl.List` notes its IMAGE commands (`make_image`, `images`, `image_at`; `img_all` fallback); `_images_moved` looks only at them; `spin.html` check: index equals the IMAGE commands. F5-list. |
+| F5.3 | Reusable hit/transient buffers | VERIFIED_DONE | Hit list in a per-`Ctx` mmap buffer (`hbuf`/`hcap`) reused by every painting, freed with a frame (`paint.free_hits`); spin: hit-list growths 0 over 41 frames. `4f2edeb`. |
+| F5.4 | Track moved images in a list | VERIFIED_DONE | `dl.List` notes its IMAGE commands (`make_image`, `images`, `image_at`; `img_all` fallback); `_images_moved` looks only at them; `spin.html` check: index equals the IMAGE commands. `4f2edeb`. |
 
 ## F6 — load path
 
@@ -137,8 +137,8 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 | ID | Subtask | Status | Evidence / next step |
 |---|---|---|---|
 | F14.1 | Reuse shaped runs measure→paint | TODO | VERIFIED_PRESENT: `measure.text_width` keeps width only `src/layout/measure.cst:97`; `_laid_run` `src/ui/page_view.cst:1315`. |
-| F14.2 | Text hash once in `Cmd` | TODO | VERIFIED_PRESENT: `_hash` `src/paint/display_list.cst:340`; snap `:379`; changes `:615`; `_laid_run` hashes `:1315`. |
-| F14.3 | Linear `_break_word` | TODO | VERIFIED_PRESENT: prefix measurement `src/layout/flow.cst:1358`. |
+| F14.2 | Text hash once in `Cmd` | VERIFIED_DONE | `Cmd.th`: a text command's hash worked out once (`_th`), used by `_hash` (snap, `changes`, `same_lists`) and `_laid_run` (`dl.text_hash`); `test_paint`: a third comparison hashes no text (`text_hashes`), other text still differs. Timing not taken: load average 19 at the time. F14-text. |
+| F14.3 | Linear `_break_word` | VERIFIED_DONE | `_most_that_fit`: doubling then halving over whole letters instead of measuring every prefix (slow mode keeps the old loop); `tests/check/breaking.html` (break-all, anywhere, multibyte) lays out and paints the same list as the old way (`_same_as_slow`, `style.set_slow`); `build/bench_break.html` 200000-char word at 900px: 105–150→5–12 ms. F14-text. |
 | F14.4 | `_set_text` alias + `n*8+1` fix | VERIFIED_DONE | `_set_text` aliases DOM bytes when output would be identical (no tab/CR/collapse/transform), cap `n + 7*tabs + 1`; counters `text_kept`/`text_copied`; `tiles.html` `<pre>` check. `cc4d68e`. |
 
 ## F15 — display-list layout
@@ -189,8 +189,8 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 | S1 | Limit `_age` to dirty subtrees | VERIFIED_DONE | Same as F12.4 `_age` half: incremental restyle no longer ages the whole DOM. `cc4d68e`. |
 | S2 | Avoid periodic full restyle / arena reclaim | VERIFIED_DONE | Fixed 512-restyle limit replaced by arena-size cap `st_cap` (2× full + 8 MiB); bench: full restyles 2→1 over 1310 hovers. `cc4d68e`. |
 | S3 | Avoid double layout when scrollbar appears | TODO | `src/page/page.cst:2060-2085`. |
-| S4 | Track moved images instead of list scan | VERIFIED_DONE | Same as F5.4. F5-list. |
-| S5 | Reusable hit buffer | VERIFIED_DONE | Same as F5.3. F5-list. |
+| S4 | Track moved images instead of list scan | VERIFIED_DONE | Same as F5.4. `4f2edeb`. |
+| S5 | Reusable hit buffer | VERIFIED_DONE | Same as F5.3. `4f2edeb`. |
 | S6 | Background tiles click/viewport clamp; modulo position | VERIFIED_DONE | Same as F15.2. `cc4d68e`. |
 | S7 | SVG cache key includes subtree revision | TODO | `src/ui/page_view.cst:1529`. |
 | S8 | Schedule relayout after webfont arrives | TODO | `src/loader/webfont.cst:240-274`; `src/page/page.cst:1097`. |
