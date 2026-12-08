@@ -4,7 +4,7 @@ Branch `agent/night-browser`, worktree
 `/home/caua/Documentos/Projetos-Pessoais/caustic-browser--agent-night`.
 Base `aa99bec`; verified commits `6f93b96`, `4810ca4`, `74211c7` preserved.
 `main` untouched. This file is updated after every verified task.
-"R1" below is the recovery commit that made batches 1 and 2 verified work; see
+`cc4d68e` is the recovery commit that made batches 1 and 2 verified work; see
 `PERFORMANCE_FINAL_REPORT.md` for hashes, measurements and gates.
 
 **Status values:** `VERIFIED_DONE`, `TODO`, `IN_PROGRESS`, `BLOCKED`, `NOT_APPLICABLE`.
@@ -28,7 +28,7 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 
 | ID | Subtask | Status | Evidence / next step |
 |---|---|---|---|
-| F1.1 | Paint-only fast path when no geometry property changed | VERIFIED_DONE | Paint-only path: `refresh`→`_kept_boxes` (`src/page/page.cst`), `same_for_layout` (`src/css/style.cst`), `same_as_laid_out` parity in `_state_checks`; bench 1310 hovers: layouts 1311→0, CPU/hover 44.5→14.0 ms (`CAUSTIC_SLOW=1` A/B). Commit: R1. |
+| F1.1 | Paint-only fast path when no geometry property changed | VERIFIED_DONE | Paint-only path: `refresh`→`_kept_boxes` (`src/page/page.cst`), `same_for_layout` (`src/css/style.cst`), `same_as_laid_out` parity in `_state_checks`; bench 1310 hovers: layouts 1311→0, CPU/hover 44.5→14.0 ms (`CAUSTIC_SLOW=1` A/B). Commit: `cc4d68e`. |
 | F1.2 | Incremental layout by dirty subtree | TODO | VERIFIED_PRESENT: whole-DOM `build.build` `src/layout/build.cst:1075`, arena retire `src/page/page.cst:2163`. Requires differential box-tree tests. |
 | F1.3 | Reuse boxes/style slots across restyles | TODO | VERIFIED_PRESENT: `_retire_boxes` `:2163`, `_retire` `:2152`, `list_made` `:2175`. |
 
@@ -36,14 +36,14 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 
 | ID | Subtask | Status | Evidence / next step |
 |---|---|---|---|
-| F2.1 | `style.invalidate_state` via `sd` walk | VERIFIED_DONE | `_state_changed` marks `sd` (bit 4 subtree / bit 1 with siblings) instead of `style_full`; `state_matters_for` per flag; nested `:is()/:host()/::slotted()` via `_selector_matters`; `tests/check/state.html`, `rows.html`, `nested.html`. R1. |
-| F2.2 | Conservative fallback gating (`:has`, shadow, slots) | VERIFIED_DONE | `_has_has` gate keeps `:has()` pages on full restyle (`tests/check/has.html`), shadow hosts walk their tree in `_walk_touched`; `:host(:hover)`, `::slotted(:hover)` checks in `_nested_checks`. R1. |
+| F2.1 | `style.invalidate_state` via `sd` walk | VERIFIED_DONE | `_state_changed` marks `sd` (bit 4 subtree / bit 1 with siblings) instead of `style_full`; `state_matters_for` per flag; nested `:is()/:host()/::slotted()` via `_selector_matters`; `tests/check/state.html`, `rows.html`, `nested.html`. `cc4d68e`. |
+| F2.2 | Conservative fallback gating (`:has`, shadow, slots) | VERIFIED_DONE | `_has_has` gate keeps `:has()` pages on full restyle (`tests/check/has.html`), shadow hosts walk their tree in `_walk_touched`; `:host(:hover)`, `::slotted(:hover)` checks in `_nested_checks`. `cc4d68e`. |
 
 ## F3 — `:has` global; container queries disable incremental style
 
 | ID | Subtask | Status | Evidence / next step |
 |---|---|---|---|
-| F3.1 | Per-document `saw_has` | VERIFIED_DONE | `Engine.has_has` per document, set in `_index`; `has.html` then `state.html` proves a `:has()` page no longer forces full restyle on the next. R1. |
+| F3.1 | Per-document `saw_has` | VERIFIED_DONE | `Engine.has_has` per document, set in `_index`; `has.html` then `state.html` proves a `:has()` page no longer forces full restyle on the next. `cc4d68e`. |
 | F3.2 | Targeted `:has` invalidation/memoization | TODO | VERIFIED_PRESENT: `_has_one`/`_one_below` `src/css/style.cst:412-445`, `_match_simple` `:462`. |
 | F3.3 | Container-query cache and one stable round | TODO | VERIFIED_PRESENT: `Engine.containers` `src/css/style.cst:95,163`; 3-round loop `src/page/page.cst:2110`. |
 
@@ -95,8 +95,8 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 
 | ID | Subtask | Status | Evidence / next step |
 |---|---|---|---|
-| F9.1 | Lazy id/class/tag indexes | TODO | UNCHANGED_SINCE_AUDIT: `h_by_id` DFS `src/motor/host.cst:132`; `h_query` `:89`. |
-| F9.2 | Growable qSA buffer, no truncation | TODO | UNCHANGED_SINCE_AUDIT: `n_query_all` 16384 cap `src/motor/rt/dom.cst:990`. |
+| F9.1 | Lazy id/class/tag indexes | VERIFIED_DONE | Lazy id index in `h_by_id` (`src/motor/host.cst`), built on the second ask with `dom.tree_gen` unchanged, first element in tree order per id; `add_attr` now bumps `tree_gen`; `tests/check/ids.html` (dupes, remove, insert, id change); `build/bench_ids.html` 20000 lookups / 5000 elements: 670→12 ms. Class/tag indexes not built: qSA/`getElementsBy*` go through selectors (see F13.3). F9-ids. |
+| F9.2 | Growable qSA buffer, no truncation | VERIFIED_DONE | `h_query_all` with cap 0 fills a host-owned growable list, one pass, no 16384 truncation and no 128 KiB GC buffer per call; `tests/check/query.html` 20000 matches in order. F9-ids. |
 | F9.3 | Node→box map | TODO | Shared with F8.3. |
 
 ## F10 — field typing
@@ -112,17 +112,17 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 | ID | Subtask | Status | Evidence / next step |
 |---|---|---|---|
 | F11.1 | Byte compare, no redundant damage | VERIFIED_DONE | `6f93b96`; see table above. |
-| F11.2 | One-entry shaped hint cache | VERIFIED_DONE | `_hint_run` cache keyed by (widget, `_hint_gen`, width, scale, theme), owned bytes only; check: 2 repaints, 0 reshapes. R1. |
+| F11.2 | One-entry shaped hint cache | VERIFIED_DONE | `_hint_run` cache keyed by (widget, `_hint_gen`, width, scale, theme), owned bytes only; check: 2 repaints, 0 reshapes. `cc4d68e`. |
 | F11.3 | Tile repaint | TODO | Depends on F4.1/F4.2. |
 
 ## F12 — per-element style fixed costs
 
 | ID | Subtask | Status | Evidence / next step |
 |---|---|---|---|
-| F12.1 | Pseudo-element gating/index | VERIFIED_DONE | Pseudo-element index `pbuckets`/`puniversal` + `_try_names`; check: pseudo tries 234→2 per full restyle. R1. |
-| F12.2 | Transition/animation document flags | VERIFIED_DONE | `_may_transition` gate in `_element_trans`; check: transition scans 15→0. R1. |
+| F12.1 | Pseudo-element gating/index | VERIFIED_DONE | Pseudo-element index `pbuckets`/`puniversal` + `_try_names`; check: pseudo tries 234→2 per full restyle. `cc4d68e`. |
+| F12.2 | Transition/animation document flags | VERIFIED_DONE | `_may_transition` gate in `_element_trans`; check: transition scans 15→0. `cc4d68e`. |
 | F12.3 | Inline-style parse cache | TODO | VERIFIED_PRESENT: `parse_inline` per element `src/css/style.cst:1425`. |
-| F12.4 | `_age`/`after_restyle` limited to dirty subtrees | PARTIAL | `_age` removed from incremental restyle (old style kept on the way down in `_walk_touched`; `styled_at`/`style.pass()` lets anim keep transitions of untouched elements, regression check "which goes on while something else is hovered"). `anim.after_restyle` still walks the whole document. R1. |
+| F12.4 | `_age`/`after_restyle` limited to dirty subtrees | PARTIAL | `_age` removed from incremental restyle (old style kept on the way down in `_walk_touched`; `styled_at`/`style.pass()` lets anim keep transitions of untouched elements, regression check "which goes on while something else is hovered"). `anim.after_restyle` still walks the whole document. `cc4d68e`. |
 
 ## F13 — selector matching
 
@@ -139,15 +139,15 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 | F14.1 | Reuse shaped runs measure→paint | TODO | VERIFIED_PRESENT: `measure.text_width` keeps width only `src/layout/measure.cst:97`; `_laid_run` `src/ui/page_view.cst:1315`. |
 | F14.2 | Text hash once in `Cmd` | TODO | VERIFIED_PRESENT: `_hash` `src/paint/display_list.cst:340`; snap `:379`; changes `:615`; `_laid_run` hashes `:1315`. |
 | F14.3 | Linear `_break_word` | TODO | VERIFIED_PRESENT: prefix measurement `src/layout/flow.cst:1358`. |
-| F14.4 | `_set_text` alias + `n*8+1` fix | VERIFIED_DONE | `_set_text` aliases DOM bytes when output would be identical (no tab/CR/collapse/transform), cap `n + 7*tabs + 1`; counters `text_kept`/`text_copied`; `tiles.html` `<pre>` check. R1. |
+| F14.4 | `_set_text` alias + `n*8+1` fix | VERIFIED_DONE | `_set_text` aliases DOM bytes when output would be identical (no tab/CR/collapse/transform), cap `n + 7*tabs + 1`; counters `text_kept`/`text_copied`; `tiles.html` `<pre>` check. `cc4d68e`. |
 
 ## F15 — display-list layout
 
 | ID | Subtask | Status | Evidence / next step |
 |---|---|---|---|
 | F15.1 | Compact `Cmd`/`Snap` | TODO | VERIFIED_PRESENT: `Cmd` `src/paint/display_list.cst:85`; `snap` `:379`. |
-| F15.2 | Clamp tiles; modulo normalization | VERIFIED_DONE | `tile.first_tile` closed form (unit tests incl. -1e9, 1e300); >64 tiles become one repeating IMAGE/GRADIENT command (`rw`/`rh`), rasterized only where visible (`_repeat` in `page_view.cst`); 50000px fixture: 1 command instead of 4096 truncated. R1. |
-| F15.3 | Never silently drop visible tiles | VERIFIED_DONE | No visible tile dropped: Xvfb pixel A/B, top region AE=0, old path left blank rows past tile 4096, new path fills them (`build/px/`). R1. |
+| F15.2 | Clamp tiles; modulo normalization | VERIFIED_DONE | `tile.first_tile` closed form (unit tests incl. -1e9, 1e300); >64 tiles become one repeating IMAGE/GRADIENT command (`rw`/`rh`), rasterized only where visible (`_repeat` in `page_view.cst`); 50000px fixture: 1 command instead of 4096 truncated. `cc4d68e`. |
+| F15.3 | Never silently drop visible tiles | VERIFIED_DONE | No visible tile dropped: Xvfb pixel A/B, top region AE=0, old path left blank rows past tile 4096, new path fills them (`build/px/`). `cc4d68e`. |
 
 ## F16 — GC
 
@@ -186,12 +186,12 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 
 | ID | Subtask | Status | Evidence / next step |
 |---|---|---|---|
-| S1 | Limit `_age` to dirty subtrees | VERIFIED_DONE | Same as F12.4 `_age` half: incremental restyle no longer ages the whole DOM. R1. |
-| S2 | Avoid periodic full restyle / arena reclaim | VERIFIED_DONE | Fixed 512-restyle limit replaced by arena-size cap `st_cap` (2× full + 8 MiB); bench: full restyles 2→1 over 1310 hovers. R1. |
+| S1 | Limit `_age` to dirty subtrees | VERIFIED_DONE | Same as F12.4 `_age` half: incremental restyle no longer ages the whole DOM. `cc4d68e`. |
+| S2 | Avoid periodic full restyle / arena reclaim | VERIFIED_DONE | Fixed 512-restyle limit replaced by arena-size cap `st_cap` (2× full + 8 MiB); bench: full restyles 2→1 over 1310 hovers. `cc4d68e`. |
 | S3 | Avoid double layout when scrollbar appears | TODO | `src/page/page.cst:2060-2085`. |
 | S4 | Track moved images instead of list scan | TODO | `src/ui/browser.cst:1103`. |
 | S5 | Reusable hit buffer | TODO | `src/paint/paint.cst:184`; `src/page/page.cst:2168`. |
-| S6 | Background tiles click/viewport clamp; modulo position | VERIFIED_DONE | Same as F15.2. R1. |
+| S6 | Background tiles click/viewport clamp; modulo position | VERIFIED_DONE | Same as F15.2. `cc4d68e`. |
 | S7 | SVG cache key includes subtree revision | TODO | `src/ui/page_view.cst:1529`. |
 | S8 | Schedule relayout after webfont arrives | TODO | `src/loader/webfont.cst:240-274`; `src/page/page.cst:1097`. |
 | S9 | Viewport-based lazy image deferral | TODO | `src/page/page.cst:604`. |
@@ -203,9 +203,9 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 | S15 | Inline-style parse cache | TODO | `src/css/style.cst:1424`; `src/css/sheet.cst:1507`. |
 | S16 | Hash-map `var()` expansion/cache | TODO | `src/css/style.cst:976-1067`. |
 | S17 | Non-quadratic match sort | TODO | `src/css/style.cst:721-731`. |
-| S18 | Do not silently drop visible tiles | VERIFIED_DONE | Same as F15.3. R1. |
-| S19 | Grow qSA buffer, remove 16384 cap | TODO | `src/motor/rt/dom.cst:990`; same as F9.2. |
-| S20 | Hoist `dl.count` in `_paint` | VERIFIED_DONE | `ncmd` hoisted out of `_paint` loop. R1. |
+| S18 | Do not silently drop visible tiles | VERIFIED_DONE | Same as F15.3. `cc4d68e`. |
+| S19 | Grow qSA buffer, remove 16384 cap | VERIFIED_DONE | Same as F9.2. F9-ids. |
+| S20 | Hoist `dl.count` in `_paint` | VERIFIED_DONE | `ncmd` hoisted out of `_paint` loop. `cc4d68e`. |
 | S21 | Remove duplicate `_sheets_now` | VERIFIED_DONE | `6f93b96`; `src/page/page.cst:1472`. |
 | S22 | CSSOM parsed declaration list | TODO | `src/motor/rt/dom.cst:921`; same as F18.3. |
 | S23 | Cache `document.all`/`title`/`styleSheets` | TODO | `src/motor/prelude.js:433,449`; `src/motor/api_shadow.js:24,94`. |

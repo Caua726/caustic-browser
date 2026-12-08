@@ -128,8 +128,96 @@ fn h_matches(node as i64, s as i64, sl as i64) as i64 {
     style.scope_node = x;
     return style.selector_matches(x, sel);
 }
+// getElementById asked again of a tree that has not changed since: an index of its ids, made the
+// second time it is asked between two changes, holding the first element in tree order with each.
+// A script that changes the tree between every two asks walks it as it did, and makes no index.
+let is *i64 as _ids with mut = cast(*i64, 0);
+let is i64 as _ids_cap with mut = 0;
+let is i64 as _ids_root with mut = 0;
+let is i64 as _ids_gen with mut = 0 - 1;
+let is i64 as _asked_root with mut = 0;
+let is i64 as _asked_gen with mut = 0 - 1;
+let is i64 as _ids_made with mut = 0;
+let is i64 as _ids_used with mut = 0;
+fn ids_made() as i64 { return _ids_made; }
+fn ids_used() as i64 { return _ids_used; }
+fn _id_hash(s as *u8, n as i64) as i64 {
+    let is i64 as h with mut = 2166136261;
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        h = ((h ^ cast(i64, s[i])) * 16777619) & 4294967295;
+        i = i + 1;
+    }
+    return h;
+}
+fn _id_is(x as *dom.Node, s as *u8, sl as i64) as i64 {
+    let is *dom.Attr as a = dom.find_attr(x, "id", 2);
+    return cast(i64, a != null && a.value_len == sl && mem.memcmp(a.value, s, sl) == 0);
+}
+fn _ids_find(s as *u8, sl as i64) as i64 {
+    let is i64 as mask = _ids_cap - 1;
+    let is i64 as i with mut = _id_hash(s, sl) & mask;
+    while (_ids[i] != 0) {
+        if (_id_is(cast(*dom.Node, _ids[i]), s, sl) == 1) { return _ids[i]; }
+        i = (i + 1) & mask;
+    }
+    return 0;
+}
+fn _ids_make(r as *dom.Node) as i64 {
+    let is i64 as count with mut = 0;
+    let is *dom.Node as x with mut = _next(r, r);
+    while (x != null) {
+        if (x.kind == dom.ELEMENT && dom.find_attr(x, "id", 2) != null) { count = count + 1; }
+        x = _next(r, x);
+    }
+    let is i64 as cap with mut = 64;
+    while (cap < count * 2 + 16) { cap = cap * 2; }
+    if (cap != _ids_cap) {
+        let is *u8 as p = mem.core.mmap_anon(cap * 8);
+        let is i64 as v = cast(i64, p);
+        if (v == 0 || v == 0 - 1) { return 0; }
+        if (_ids_cap > 0) { mem.core.munmap(cast(*u8, _ids), _ids_cap * 8); }
+        _ids = cast(*i64, p);
+        _ids_cap = cap;
+    } else {
+        mem.core.memset(cast(*u8, _ids), 0, cap * 8);
+    }
+    let is i64 as mask = cap - 1;
+    x = _next(r, r);
+    while (x != null) {
+        if (x.kind == dom.ELEMENT) {
+            let is *dom.Attr as a = dom.find_attr(x, "id", 2);
+            if (a != null) {
+                let is i64 as i with mut = _id_hash(a.value, a.value_len) & mask;
+                let is i64 as dup with mut = 0;
+                while (_ids[i] != 0 && dup == 0) {
+                    if (_id_is(cast(*dom.Node, _ids[i]), a.value, a.value_len) == 1) { dup = 1; }
+                    else { i = (i + 1) & mask; }
+                }
+                if (dup == 0) { _ids[i] = cast(i64, x); }
+            }
+        }
+        x = _next(r, x);
+    }
+    _ids_made = _ids_made + 1;
+    return 1;
+}
 // An id is not a selector: it can hold anything, a colon or a dot.
 fn h_by_id(root as i64, s as i64, sl as i64) as i64 {
+    if (style.slow() == 0) {
+        if (root == _ids_root && dom.tree_gen == _ids_gen) {
+            _ids_used = _ids_used + 1;
+            return _ids_find(cast(*u8, s), sl);
+        }
+        if (root == _asked_root && dom.tree_gen == _asked_gen && _ids_make(cast(*dom.Node, root)) == 1) {
+            _ids_root = root;
+            _ids_gen = dom.tree_gen;
+            _ids_used = _ids_used + 1;
+            return _ids_find(cast(*u8, s), sl);
+        }
+        _asked_root = root;
+        _asked_gen = dom.tree_gen;
+    }
     let is *dom.Node as r = cast(*dom.Node, root);
     let is *dom.Node as x with mut = _next(r, r);
     while (x != null) {
@@ -141,6 +229,26 @@ fn h_by_id(root as i64, s as i64, sl as i64) as i64 {
     }
     return 0;
 }
+// Every match, in document order. With no room given (cap 0) there is no limit: they go into
+// a list of the host's own, grown as needed and kept for the next, and out is told where it is.
+// The list is read before anything else is asked of the host.
+let is *i64 as _found with mut = cast(*i64, 0);
+let is i64 as _found_cap with mut = 0;
+fn _found_room(n as i64) as i64 {
+    if (n < _found_cap) { return 1; }
+    let is i64 as cap with mut = _found_cap * 2;
+    if (cap < 1024) { cap = 1024; }
+    let is *u8 as p = mem.core.mmap_anon(cap * 8);
+    let is i64 as v = cast(i64, p);
+    if (v == 0 || v == 0 - 1) { return 0; }
+    if (_found_cap > 0) {
+        mem.core.memcpy(p, cast(*u8, _found), n * 8);
+        mem.core.munmap(cast(*u8, _found), _found_cap * 8);
+    }
+    _found = cast(*i64, p);
+    _found_cap = cap;
+    return 1;
+}
 fn h_query_all(root as i64, s as i64, sl as i64, out as i64, cap as i64) as i64 {
     let is *sheet.Selector as sel = _parsed(s, sl);
     if (sel == null) { return 0 - 1; }
@@ -148,6 +256,18 @@ fn h_query_all(root as i64, s as i64, sl as i64, out as i64, cap as i64) as i64 
     style.scope_node = r;
     let is *dom.Node as x with mut = _next(r, r);
     let is i64 as n with mut = 0;
+    if (cap == 0) {
+        while (x != null) {
+            if (x.kind == dom.ELEMENT && style.selector_matches(x, sel) == 1) {
+                if (_found_room(n) == 0) { break; }
+                _found[n] = cast(i64, x);
+                n = n + 1;
+            }
+            x = _next(r, x);
+        }
+        *cast(*i64, out) = cast(i64, _found);
+        return n;
+    }
     while (x != null && n < cap) {
         if (x.kind == dom.ELEMENT && style.selector_matches(x, sel) == 1) { *cast(*i64, out + n * 8) = cast(i64, x); n = n + 1; }
         x = _next(r, x);
