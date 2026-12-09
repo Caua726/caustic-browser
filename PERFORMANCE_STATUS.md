@@ -156,7 +156,7 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 | F16.1 | Nursery/young generation | TODO | UNCHANGED_SINCE_AUDIT: `alloc`/`gc_collect` `src/motor/rt/gc.cst:179,431`. |
 | F16.2 | Incremental marking + write barrier | TODO | UNCHANGED_SINCE_AUDIT. |
 | F16.3 | Word-aligned stack scan/stack maps | TODO | VERIFIED_PRESENT: `gc_stack_range` byte scan `src/motor/rt/gc.cst:287`. |
-| F16.4 | Sweep/segment policy (`madvise`) | TODO | VERIFIED_PRESENT: `gc_sweep_seg` zeroing `:108`; `seg_give` `:90`. |
+| F16.4 | Sweep/segment policy (`madvise`) | NOT_APPLICABLE | Evidence: `seg_give` (`src/motor/rt/gc.cst`) already returns segments with `madvise(MADV_DONTNEED)` (syscall 28, advice 4), not `munmap`, keeping `GC_KEEP_SEGS` dirty ones for reuse; sweeping is already lazy per size class (`gc_unswept`, swept when that size is next wanted), so zeroing dead cells is spread over allocation as the plan asks. F18-same. |
 | F16.5 | Max pause/histogram instrumentation | VERIFIED_DONE | `gc_collect` keeps microseconds per pause: `gc_us_total`, `gc_us_max`, and `gc_pauses` (<1, <4, <16, <64, ≥64 ms); `__gcInfo()` returns them after count/live/ms. `tests/check/gcpause.html`: 300k allocations → 3 collections, max 4.3 ms, histogram sums to the count. `233624f`. |
 
 ## F17 — regex budget
@@ -170,7 +170,7 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 
 | ID | Subtask | Status | Evidence / next step |
 |---|---|---|---|
-| F18.1 | In-place attribute capacity | TODO | UNCHANGED_SINCE_AUDIT: `dom.alloc` `src/dom/dom.cst:163`; `set_attr` copies `:347`. |
+| F18.1 | In-place attribute capacity | PARTIAL | Done: `h_set_attr` returns early when the attribute already holds the same bytes (no arena copy, no `_touch`; `<img src>` still re-runs `h_img`; MutationObserver records come from the runtime and still fire). `tests/check/samewrite.html`: 40 same-value writes not copied, elements styled 18→12, values and observer unchanged. Not done: reusing a value's memory in place — the inline-style cache (`inl_src`), `svg.signature` and display-list text all rely on a value never changing where it is; needs a per-attribute generation first. F18-same. |
 | F18.2 | Per-node buffers for id/class/style | TODO | UNCHANGED_SINCE_AUDIT. |
 | F18.3 | CSSOM parsed declaration list | TODO | UNCHANGED_SINCE_AUDIT: `style_write` `src/motor/rt/dom.cst:921`. |
 
@@ -179,7 +179,7 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 | ID | Subtask | Status | Evidence / next step |
 |---|---|---|---|
 | F19.1 | Retire page images | TODO | UNCHANGED_SINCE_AUDIT: `_page_load` ring `src/motor/host.cst:967`. |
-| F19.2 | Hash cache groups | VERIFIED_DONE | `cache_trim_in`: groups found by key hash (`_group`, 32768 slots), bytes summed per group, groups merge-sorted by newest time, the oldest marked until under the limit, their files unlinked in one more pass: 2 directory reads instead of 1 + 2 per script dropped (and O(files) lookup instead of O(files × groups)). `tests/cache_trim.sh` (300 scripts, 600 files, limit 300 kB): new 2 passes, old (`CAUSTIC_SLOW=1`) 301, identical files left, under the limit. `browser --trim-cache DIR BYTES`. F19-trim. |
+| F19.2 | Hash cache groups | VERIFIED_DONE | `cache_trim_in`: groups found by key hash (`_group`, 32768 slots), bytes summed per group, groups merge-sorted by newest time, the oldest marked until under the limit, their files unlinked in one more pass: 2 directory reads instead of 1 + 2 per script dropped (and O(files) lookup instead of O(files × groups)). `tests/cache_trim.sh` (300 scripts, 600 files, limit 300 kB): new 2 passes, old (`CAUSTIC_SLOW=1`) 301, identical files left, under the limit. `browser --trim-cache DIR BYTES`. `2ed65d8`. |
 | F19.3 | Remove `parses()` double translation | TODO | UNCHANGED_SINCE_AUDIT: `parses` `:1844`; `_run_scripts` `src/page/page.cst:1252`. |
 
 ## Secondary findings
@@ -213,7 +213,7 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 | S25 | WASM tier-up for hot functions | TODO | `src/motor/rt/wasm_exec.cst`, `wasm.cst`. |
 | S26 | Parallel/early compile; reuse stacks | TODO | `src/motor/host.cst:902-960,1669`; `src/page/page.cst:1287`. |
 | S27 | Per-call decoder state/pool | TODO | `src/loader/net.cst:530,628,754`. |
-| S28 | Hash-based cache trim | VERIFIED_DONE | Same change as F19.2. F19-trim. |
+| S28 | Hash-based cache trim | VERIFIED_DONE | Same change as F19.2. `2ed65d8`. |
 | S29 | Hash map for `_made_slot` | VERIFIED_DONE | `_made_slot` looks at most `MADE_NEAR` = 32 places from the key's hash instead of all 256 (worst case 8× fewer; with few textures the old scan from 0 was already short). `d8ad98e`. |
 | S30 | Larger/2-way `_laid` cache | VERIFIED_DONE | `_laid` is two-way: a pair of places per key, the least recently used given up (`used`, `_laid_clock`). List/pixel parity via all checks. `d8ad98e`. |
 
