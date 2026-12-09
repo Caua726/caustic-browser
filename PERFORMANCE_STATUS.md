@@ -52,7 +52,7 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 | ID | Subtask | Status | Evidence / next step |
 |---|---|---|---|
 | F4.1 | Tile display list with command ranges | TODO | VERIFIED_PRESENT: `paint.paint` walks all `src/paint/paint.cst:1477`; `_paint` iterates all `src/ui/page_view.cst:1793`. |
-| F4.2 | Spatial hit index | VERIFIED_DONE | `paint.hit` keeps an index of the hit list by 128px bands (`Ctx.hix_*`, made lazily per painting via `hits_gen`); fixed, transformed, negative or >64-band items stay in an always-asked list, merged last-first so paint order is kept. `tests/check/hits.html` (400 rows + fixed/rotated/clipped/tall): ~7k points at 3 scroll positions, identical node/box/text vs the full scan; items looked at 5,788,481 → 92,873. F4-hit. |
+| F4.2 | Spatial hit index | VERIFIED_DONE | `paint.hit` keeps an index of the hit list by 128px bands (`Ctx.hix_*`, made lazily per painting via `hits_gen`); fixed, transformed, negative or >64-band items stay in an always-asked list, merged last-first so paint order is kept. `tests/check/hits.html` (400 rows + fixed/rotated/clipped/tall): ~7k points at 3 scroll positions, identical node/box/text vs the full scan; items looked at 5,788,481 → 92,873. `b16acc7`. |
 | F4.3 | Viewport-cull list construction | TODO | Depends on F4.1/F5. |
 
 ## F5 — animation frame whole-document work
@@ -163,7 +163,7 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 
 | ID | Subtask | Status | Evidence / next step |
 |---|---|---|---|
-| F17.1 | Step budget with error/fallback | TODO | VERIFIED_PRESENT: `rx_run` `src/motor/rt/regex.cst:928`; only `RXS_MAX` `:911`, stack limit `:1496`; no step counter. |
+| F17.1 | Step budget with error/fallback | VERIFIED_DONE | `rx_steps` counts every return to an earlier choice in `rx_run`, reset per `rx_search` (across all start positions); past `RX_STEPS` = 50M the stack is released and `RangeError: Maximum regular expression backtracking exceeded` is thrown. `tests/check/regex.html`: `/(a+)+$/` on 40 a's + `!` stops in 3.3 s (unbounded before), 4 ordinary patterns match as Node. Motor suite 17/17 + media. F17-rx. |
 | F17.2 | Linear-time fallback engine | TODO | Optional; depends on F17.1. |
 
 ## F18 — DOM mutation memory
