@@ -192,13 +192,13 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 | S4 | Track moved images instead of list scan | VERIFIED_DONE | Same as F5.4. `4f2edeb`. |
 | S5 | Reusable hit buffer | VERIFIED_DONE | Same as F5.3. `4f2edeb`. |
 | S6 | Background tiles click/viewport clamp; modulo position | VERIFIED_DONE | Same as F15.2. `cc4d68e`. |
-| S7 | SVG cache key includes subtree revision | TODO | `src/ui/page_view.cst:1529`. |
+| S7 | SVG cache key includes subtree revision | VERIFIED_DONE | SVG texture key includes `svg.signature` (attributes by value pointer/length, text, the 12 style values render reads; `tree_gen` when a `<use>` is inside); `tests/check/svg.html`: fill changed → drawn again (old key: not, stale), unchanged repaint → not. S7-svg. |
 | S8 | Schedule relayout after webfont arrives | TODO | `src/loader/webfont.cst:240-274`; `src/page/page.cst:1097`. |
 | S9 | Viewport-based lazy image deferral | TODO | `src/page/page.cst:604`. |
-| S10 | URL hash map for image lookup | VERIFIED_DONE | Per-page open-addressed table of images by URL hash (`img_tab`, 1024 places for ≤512 images, `Loaded.h`); `tests/check/images.html` 301 pictures / 300 addresses: one `Loaded` per address, 331 places looked at for a full restyle+layout (a list walk was ~150 compares per lookup). S10-img. |
-| S11 | Node→watch map for `_img_watch` | VERIFIED_DONE | `<img>` keeps its watch (`Node.watch`, guarded by `watch_era == p.era`); 301 load events heard, same as `CAUSTIC_SLOW=1`. S10-img. |
+| S10 | URL hash map for image lookup | VERIFIED_DONE | Per-page open-addressed table of images by URL hash (`img_tab`, 1024 places for ≤512 images, `Loaded.h`); `tests/check/images.html` 301 pictures / 300 addresses: one `Loaded` per address, 331 places looked at for a full restyle+layout (a list walk was ~150 compares per lookup). `814e402`. |
+| S11 | Node→watch map for `_img_watch` | VERIFIED_DONE | `<img>` keeps its watch (`Node.watch`, guarded by `watch_era == p.era`); 301 load events heard, same as `CAUSTIC_SLOW=1`. `814e402`. |
 | S12 | Cache parsed `sizes` | TODO | `src/loader/img_source.cst`. |
-| S13 | iframe counter / reuse frames list | TODO | `src/page/page.cst:1899,2658`. |
+| S13 | iframe counter / reuse frames list | VERIFIED_DONE | `_has_iframe` answers per `dom.tree_gen` (`ifr_gen`/`ifr_has`); `_win_ready` and `_sync_frames` use it, `_sync_frames` skips its document walk with no frame; 10 layouts: scans 10→0; `tests/check/frame.html` still gets its frame. S7-svg. |
 | S14 | Cheaper event dispatch | TODO | `src/motor/rt/dom.cst:1449,1476,1526`. |
 | S15 | Inline-style parse cache | VERIFIED_DONE | Same as F12.3. `e667616`. |
 | S16 | Hash-map `var()` expansion/cache | VERIFIED_DONE | Long (≥24) custom-property chains get a hash index on their second lookup (4-slot cache keyed by chain head and era); `tests/check/vars.html` 600 vars: nearest wins, override, fallback; `build/bench_vars.html` 2000 vars × 3000 elements, full restyle+layout 138–202→76–103 ms (combined with F13.1/S17/F12.3). `e667616`. |
@@ -214,8 +214,8 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 | S26 | Parallel/early compile; reuse stacks | TODO | `src/motor/host.cst:902-960,1669`; `src/page/page.cst:1287`. |
 | S27 | Per-call decoder state/pool | TODO | `src/loader/net.cst:530,628,754`. |
 | S28 | Hash-based cache trim | TODO | `src/motor/host.cst:1024-1104`; same as F19.2. |
-| S29 | Hash map for `_made_slot` | TODO | `src/ui/page_view.cst:1397`. |
-| S30 | Larger/2-way `_laid` cache | TODO | `src/ui/page_view.cst:1323`. |
+| S29 | Hash map for `_made_slot` | VERIFIED_DONE | `_made_slot` looks at most `MADE_NEAR` = 32 places from the key's hash instead of all 256 (worst case 8× fewer; with few textures the old scan from 0 was already short). S7-svg. |
+| S30 | Larger/2-way `_laid` cache | VERIFIED_DONE | `_laid` is two-way: a pair of places per key, the least recently used given up (`used`, `_laid_clock`). List/pixel parity via all checks. S7-svg. |
 
 ## Found while implementing (not in the original audit)
 

@@ -173,7 +173,9 @@ struct Page {
     root   as *bx.Box;
     images as *Loaded;
     img_watch as *ImgWatch;
-    img_tab   as **Loaded;   // images by their URL's hash, IMG_TAB places, made with the first
+    img_tab   as **Loaded;
+    ifr_gen   as i64;        // the tree_gen ifr_has is the answer for, -1 for none yet
+    ifr_has   as i64;   // images by their URL's hash, IMG_TAB places, made with the first
     img_firing as i64;
     nimages as i64;
     era    as i64;      // this load's number, to know an answer for an older one
@@ -1378,7 +1380,7 @@ fn _win_ready(p as *Page) as i64 {
     // Something that never answers does not hold the page back for good.
     if (time.now_ms() - p.win_since >= 15000) { return 1; }
     if (p.sheets_out != 0 || p.scripts_out != 0 || p.images_out != 0) { return 0; }
-    if (p.frames == null && first_of(p, "iframe") != null) { return 0; }
+    if (p.frames == null && _has_iframe(p) == 1) { return 0; }
     let is *Frame as fr with mut = p.frames;
     while (fr != null) {
         if (fr.worker == 0 && fr.fired == 0) { return 0; }
@@ -2954,7 +2956,25 @@ fn _attr_px(a as *dom.Attr) as f64 {
 }
 // Frames as the document now has them, at the size layout gave them.
 let is i64 as sync_round with mut = 0;
+// Whether the document has an <iframe>, looked for once each time the tree changes: the window's
+// load asked it every turn and every layout went through the document for one.
+let is i64 as _ifr_scans with mut = 0;
+fn iframe_scans() as i64 { return _ifr_scans; }
+fn _has_iframe(p as *Page) as i64 {
+    if (style.slow() == 0 && p.ifr_gen == dom.tree_gen && p.ifr_gen != 0) { return p.ifr_has; }
+    _ifr_scans = _ifr_scans + 1;
+    let is *dom.Node as root = p.doc.node;
+    let is *dom.Node as n with mut = _next_element(root, root);
+    p.ifr_has = 0;
+    while (n != null) {
+        if (n.tag == tg.IFRAME && n.ns == dom.NS_HTML) { p.ifr_has = 1; n = cast(*dom.Node, 0); }
+        else { n = _next_element(root, n); }
+    }
+    p.ifr_gen = dom.tree_gen;
+    return p.ifr_has;
+}
 fn _sync_frames(p as *Page) as void {
+    if (p.frames == null && _has_iframe(p) == 0) { return; }
     sync_round = sync_round + 1;
     let is i64 as round = sync_round;
     let is *dom.Node as root = p.doc.node;

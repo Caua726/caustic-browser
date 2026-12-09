@@ -29,6 +29,7 @@ use "caustic-media/ui/anim.cst" as anim;
 use "../layout/measure.cst" as measure;
 use "../paint/display_list.cst" as dl;
 use "../paint/tile.cst" as tile;
+use "../css/style.cst" as style;
 use "../paint/pixels.cst" as pixels;
 use "../paint/svg.cst" as svg;
 use "std/mem.cst" as mem;
@@ -1319,8 +1320,10 @@ let is i64 as LAID with imut = 1024;
 
 struct _Laid {
     key as i64;
+    used as i64;
     run as txt.Run;
 }
+let is i64 as _laid_clock with mut = 0;
 
 let is [1024]_Laid as _laid with mut;
 
@@ -1331,8 +1334,18 @@ fn _laid_run(svc as *txt.Service, p as *painter.Painter, c as *dl.Cmd, text as *
     h = _mixf(h, draw2d.scale(p.canvas));
     h = _mix(h, dl.text_hash(c, text, n));
     if (h == 0) { h = 1; }
-    let is *_Laid as e = &_laid[(h >> 11) & (LAID - 1)];
-    if (e.key == h) { return &e.run; }
+    // Two places a key can be in, the one used longer ago given up for a new one: one place each
+    // let two runs a page draws over and over put each other out.
+    _laid_clock = _laid_clock + 1;
+    let is i64 as at with mut = (h >> 11) & (LAID - 1);
+    if (style.slow() == 0) { at = at & (0 - 2); }
+    let is *_Laid as e0 = &_laid[at];
+    let is *_Laid as e1 = &_laid[at ^ 1];
+    if (e0.key == h) { e0.used = _laid_clock; return &e0.run; }
+    if (e1.key == h && style.slow() == 0) { e1.used = _laid_clock; return &e1.run; }
+    let is *_Laid as e with mut = e0;
+    if (style.slow() == 0 && e1.used < e0.used) { e = e1; }
+    e.used = _laid_clock;
     e.key = 0;
     if (txt.lay_plain(svc, &e.run, text, n, st, pp) == 0) { return cast(*txt.Run, 0); }
     e.key = h;
@@ -1383,6 +1396,9 @@ fn _line(svc as *txt.Service, p as *painter.Painter, c as *dl.Cmd, x as f64, y a
 let is i64 as MAX_MADE with imut = 256;
 let is i64 as MAX_MADE_SIDE with imut = 2048;
 let is i64 as MADE_KEEP with imut = 4;
+let is i64 as MADE_NEAR with imut = 32;
+let is i64 as _made_looks with mut = 0;
+fn made_looks() as i64 { return _made_looks; }
 
 struct _Made {
     key  as i64;
@@ -1411,8 +1427,17 @@ fn _made_slot(svc as *txt.Service, key as i64, found as *i64) as i64 {
     *found = 0;
     let is i64 as empty with mut = 0 - 1;
     let is i64 as oldest with mut = 0 - 1;
-    let is i64 as i with mut = 0;
-    while (i < MAX_MADE) {
+    // Where the key would be: MADE_NEAR places from one its hash picks, not all of them.
+    let is i64 as home with mut = 0;
+    let is i64 as span with mut = MAX_MADE;
+    if (style.slow() == 0) {
+        home = (key ^ (key >> 17)) & (MAX_MADE - 1);
+        span = MADE_NEAR;
+    }
+    let is i64 as k with mut = 0;
+    while (k < span) {
+        let is i64 as i = (home + k) & (MAX_MADE - 1);
+        _made_looks = _made_looks + 1;
         if (_made[i].tex == 0) {
             if (empty < 0) { empty = i; }
         } else if (_made[i].key == key) {
@@ -1422,7 +1447,7 @@ fn _made_slot(svc as *txt.Service, key as i64, found as *i64) as i64 {
         } else if (_made[i].last + MADE_KEEP < _made_frame && (oldest < 0 || _made[i].last < _made[oldest].last)) {
             oldest = i;
         }
-        i = i + 1;
+        k = k + 1;
     }
     if (empty >= 0) { return empty; }
     if (oldest < 0) { return 0 - 1; }
@@ -1534,6 +1559,8 @@ fn _draw_ring(svc as *txt.Service, p as *painter.Painter, c as *dl.Cmd, x as f64
     _made_draw(p, slot, c, x, y);
 }
 
+let is i64 as _svg_renders with mut = 0;
+fn svg_renders() as i64 { return _svg_renders; }
 fn _draw_svg(svc as *txt.Service, p as *painter.Painter, c as *dl.Cmd, x as f64, y as f64) as void {
     if (c.w <= 0.0 || c.h <= 0.0) { return; }
     let is f64 as sc = draw2d.scale(p.canvas);
@@ -1542,12 +1569,15 @@ fn _draw_svg(svc as *txt.Service, p as *painter.Painter, c as *dl.Cmd, x as f64,
     let is i64 as key with mut = _mix(_key_box(c, wp, hp), 3);
     key = _mix(key, cast(i64, c.node));
     key = _mix(key, c.color);
+    // What it is made of now: a drawing whose attributes or styles changed is drawn again.
+    if (style.slow() == 0) { key = _mix(key, svg.signature(c.node)); }
     let is i64 as found with mut = 0;
     let is i64 as slot = _made_slot(svc, key, &found);
     if (slot < 0) { return; }
     if (found == 0) {
         let is *u8 as px = _made_pixels(wp, hp);
         if (px == null) { return; }
+        _svg_renders = _svg_renders + 1;
         svg.render(c.node, wp, hp, c.color, px);
         _made_store(svc, slot, key, px, wp, hp);
     }
