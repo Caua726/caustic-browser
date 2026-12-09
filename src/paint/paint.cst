@@ -179,6 +179,7 @@ fn _elem_of(b0 as *bx.Box) as *dom.Node {
 let is i64 as _hit_grows with mut = 0;
 fn hit_grows() as i64 { return _hit_grows; }
 fn free_hits(c as *bx.Ctx) as void {
+    free_hit_index(c);
     if (c.hcap > 0) { mem.core.munmap(cast(*u8, c.hbuf), c.hcap * sizeof(bx.HitItem)); }
     c.hbuf = cast(*bx.HitItem, 0);
     c.hcap = 0;
@@ -220,6 +221,7 @@ fn _hit_add(p as *Painter, b as *bx.Box, owner as *bx.Box, x as f64, y as f64, w
         c.hits = nh;
         c.caphits = nc;
     }
+    if (c.nhits == 0) { c.hits_gen = c.hits_gen + 1; }
     let is *bx.HitItem as e = cast(*bx.HitItem, cast(i64, c.hits) + c.nhits * sizeof(bx.HitItem));
     c.nhits = c.nhits + 1;
     e.x = x;
@@ -257,9 +259,178 @@ fn _in_corners(e as *bx.HitItem, px as f64, py as f64) as i64 {
 }
 
 // What was painted last at a point. (x, y) is in the page and (sx, sy) how far it is scrolled.
+// --- Finding what is at a point ---
+//
+// Looking through every item the page painted, last first, for each move of the pointer: a long
+// page made it thousands. Items are kept by bands of height they reach into; a point asks only
+// its band's, and those no band holds, in the same order, last first.
+let is f64 as BAND with imut = 128.0;
+let is i64 as BAND_MOST with imut = 64;
+let is i64 as _hit_looks with mut = 0;
+fn hit_looks() as i64 { return _hit_looks; }
+fn _hix_grow(p as *i64, cap as i64, n as i64, want as i64, ok as *i64) as *i64 {
+    if (want <= cap) { *ok = cap; return p; }
+    let is i64 as nc with mut = cap * 2;
+    if (nc < 1024) { nc = 1024; }
+    while (nc < want) { nc = nc * 2; }
+    let is *u8 as m = mem.core.mmap_anon(nc * 8);
+    let is i64 as mv = cast(i64, m);
+    if (mv == 0 || mv == 0 - 1) { *ok = 0 - 1; return p; }
+    if (n > 0) { mem.core.memcpy(m, cast(*u8, p), n * 8); }
+    if (cap > 0) { mem.core.munmap(cast(*u8, p), cap * 8); }
+    *ok = nc;
+    return cast(*i64, m);
+}
+fn _hix_band_of(e as *bx.HitItem, b0 as *i64, b1 as *i64) as i64 {
+    if (e.fixed == 1 || e.inv != null) { return 0; }
+    let is f64 as top with mut = e.y;
+    let is f64 as bot with mut = e.y + e.h;
+    if (e.cy0 > top) { top = e.cy0; }
+    if (e.cy1 < bot) { bot = e.cy1; }
+    if (bot <= top) { *b0 = 0; *b1 = 0 - 1; return 1; }
+    if (top < 0.0) { return 0; }
+    let is i64 as a = cast(i64, top / BAND);
+    let is i64 as z = cast(i64, bot / BAND);
+    if (z - a >= BAND_MOST) { return 0; }
+    *b0 = a;
+    *b1 = z;
+    return 1;
+}
+fn _hix_make(c as *bx.Ctx) as i64 {
+    let is i64 as nb with mut = 1;
+    let is i64 as entries with mut = 0;
+    let is i64 as others with mut = 0;
+    let is i64 as i with mut = 0;
+    let is i64 as b0 with mut = 0;
+    let is i64 as b1 with mut = 0;
+    while (i < c.nhits) {
+        let is *bx.HitItem as e = cast(*bx.HitItem, cast(i64, c.hits) + i * sizeof(bx.HitItem));
+        if (_hix_band_of(e, &b0, &b1) == 1) {
+            if (b1 >= b0) {
+                entries = entries + b1 - b0 + 1;
+                if (b1 + 1 > nb) { nb = b1 + 1; }
+            }
+        } else { others = others + 1; }
+        i = i + 1;
+    }
+    let is i64 as ok with mut = 0;
+    c.hix_at = _hix_grow(c.hix_at, c.hix_atcap, 0, nb + 1, &ok);
+    if (ok < 0) { return 0; }
+    c.hix_atcap = ok;
+    c.hix_e = _hix_grow(c.hix_e, c.hix_ecap, 0, entries + 1, &ok);
+    if (ok < 0) { return 0; }
+    c.hix_ecap = ok;
+    c.hix_o = _hix_grow(c.hix_o, c.hix_ocap, 0, others + 1, &ok);
+    if (ok < 0) { return 0; }
+    c.hix_ocap = ok;
+    // Counted per band, then where each band starts, then filled in the items' order.
+    let is i64 as k with mut = 0;
+    while (k <= nb) { c.hix_at[k] = 0; k = k + 1; }
+    i = 0;
+    while (i < c.nhits) {
+        let is *bx.HitItem as e = cast(*bx.HitItem, cast(i64, c.hits) + i * sizeof(bx.HitItem));
+        if (_hix_band_of(e, &b0, &b1) == 1) {
+            k = b0;
+            while (k <= b1) { c.hix_at[k + 1] = c.hix_at[k + 1] + 1; k = k + 1; }
+        }
+        i = i + 1;
+    }
+    k = 0;
+    while (k < nb) { c.hix_at[k + 1] = c.hix_at[k + 1] + c.hix_at[k]; k = k + 1; }
+    let is *i64 as fill = c.hix_o;
+    c.hix_on = 0;
+    // The bands' entries go in from where each starts; hix_o holds a band's next place until done.
+    let is *i64 as next = cast(*i64, mem.core.mmap_anon((nb + 1) * 8));
+    let is i64 as nv = cast(i64, next);
+    if (nv == 0 || nv == 0 - 1) { return 0; }
+    k = 0;
+    while (k < nb) { next[k] = c.hix_at[k]; k = k + 1; }
+    i = 0;
+    while (i < c.nhits) {
+        let is *bx.HitItem as e = cast(*bx.HitItem, cast(i64, c.hits) + i * sizeof(bx.HitItem));
+        if (_hix_band_of(e, &b0, &b1) == 1) {
+            k = b0;
+            while (k <= b1) {
+                c.hix_e[next[k]] = i;
+                next[k] = next[k] + 1;
+                k = k + 1;
+            }
+        } else {
+            fill[c.hix_on] = i;
+            c.hix_on = c.hix_on + 1;
+        }
+        i = i + 1;
+    }
+    mem.core.munmap(cast(*u8, next), (nb + 1) * 8);
+    c.hix_nb = nb;
+    c.hix_gen = c.hits_gen;
+    c.hix_n = c.nhits;
+    return 1;
+}
+fn free_hit_index(c as *bx.Ctx) as void {
+    if (c.hix_atcap > 0) { mem.core.munmap(cast(*u8, c.hix_at), c.hix_atcap * 8); }
+    if (c.hix_ecap > 0) { mem.core.munmap(cast(*u8, c.hix_e), c.hix_ecap * 8); }
+    if (c.hix_ocap > 0) { mem.core.munmap(cast(*u8, c.hix_o), c.hix_ocap * 8); }
+    c.hix_atcap = 0;
+    c.hix_ecap = 0;
+    c.hix_ocap = 0;
+    c.hix_gen = 0;
+}
+// Whether item i holds the point.
+fn _hit_one(c as *bx.Ctx, i as i64, x as f64, y as f64, sx as f64, sy as f64) as i64 {
+    _hit_looks = _hit_looks + 1;
+    let is *bx.HitItem as e = cast(*bx.HitItem, cast(i64, c.hits) + i * sizeof(bx.HitItem));
+    let is f64 as px0 with mut = x;
+    let is f64 as py0 with mut = y;
+    if (e.fixed == 1) {
+        px0 = x - sx;
+        py0 = y - sy;
+    }
+    let is f64 as px with mut = px0;
+    let is f64 as py with mut = py0;
+    if (e.inv != null) {
+        let is *[6]f64 as m = e.inv;
+        px = (*m)[0] * px0 + (*m)[2] * py0 + (*m)[4];
+        py = (*m)[1] * px0 + (*m)[3] * py0 + (*m)[5];
+    }
+    return cast(i64, px >= e.x && py >= e.y && px < e.x + e.w && py < e.y + e.h &&
+                     px >= e.cx0 && py >= e.cy0 && px < e.cx1 && py < e.cy1 && _in_corners(e, px, py) == 1);
+}
 fn hit(c as *bx.Ctx, x as f64, y as f64, sx as f64, sy as f64, node as **dom.Node, box as **bx.Box, text as *i64) as void {
+    if (c.nhits > 64 && style.slow() == 0 && y >= 0.0) {
+        if (c.hix_gen != c.hits_gen || c.hix_n != c.nhits) { _hix_make(c); }
+        if (c.hix_gen == c.hits_gen && c.hix_n == c.nhits) {
+            let is i64 as band = cast(i64, y / BAND);
+            let is i64 as a with mut = 0 - 1;
+            let is i64 as ae with mut = 0 - 1;
+            if (band < c.hix_nb) {
+                a = c.hix_at[band + 1] - 1;
+                ae = c.hix_at[band];
+            }
+            let is i64 as o with mut = c.hix_on - 1;
+            while (a >= ae || o >= 0) {
+                let is i64 as i with mut = 0;
+                if (a >= ae && (o < 0 || c.hix_e[a] > c.hix_o[o])) {
+                    i = c.hix_e[a];
+                    a = a - 1;
+                } else {
+                    i = c.hix_o[o];
+                    o = o - 1;
+                }
+                if (_hit_one(c, i, x, y, sx, sy) == 1) {
+                    let is *bx.HitItem as e = cast(*bx.HitItem, cast(i64, c.hits) + i * sizeof(bx.HitItem));
+                    *node = e.node;
+                    *box = e.box;
+                    *text = e.text;
+                    return;
+                }
+            }
+            return;
+        }
+    }
     let is i64 as i with mut = c.nhits - 1;
     while (i >= 0) {
+        _hit_looks = _hit_looks + 1;
         let is *bx.HitItem as e = cast(*bx.HitItem, cast(i64, c.hits) + i * sizeof(bx.HitItem));
         let is f64 as px0 with mut = x;
         let is f64 as py0 with mut = y;

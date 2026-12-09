@@ -52,7 +52,7 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 | ID | Subtask | Status | Evidence / next step |
 |---|---|---|---|
 | F4.1 | Tile display list with command ranges | TODO | VERIFIED_PRESENT: `paint.paint` walks all `src/paint/paint.cst:1477`; `_paint` iterates all `src/ui/page_view.cst:1793`. |
-| F4.2 | Spatial hit index | TODO | VERIFIED_PRESENT: `hit` scans backwards `src/paint/paint.cst:229`; `_hit_add` `:178`. |
+| F4.2 | Spatial hit index | VERIFIED_DONE | `paint.hit` keeps an index of the hit list by 128px bands (`Ctx.hix_*`, made lazily per painting via `hits_gen`); fixed, transformed, negative or >64-band items stay in an always-asked list, merged last-first so paint order is kept. `tests/check/hits.html` (400 rows + fixed/rotated/clipped/tall): ~7k points at 3 scroll positions, identical node/box/text vs the full scan; items looked at 5,788,481 → 92,873. F4-hit. |
 | F4.3 | Viewport-cull list construction | TODO | Depends on F4.1/F5. |
 
 ## F5 — animation frame whole-document work
@@ -78,10 +78,10 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 
 | ID | Subtask | Status | Evidence / next step |
 |---|---|---|---|
-| F7.1 | Decode on fetcher worker | VERIFIED_DONE | `fetcher.get_image`: the worker decodes (`Job.dimg`), the page takes it in `_image_arrived` (`dimg_kept`; untaken freed in `fetcher.free`); SVG still read on the page thread. The decoders keep global tables, so every decode/encode holds `image.lock` (canvas encoders too). `tests/check/decode.html` (2 PNG, 1 JPEG): right sizes and first pixel, page-thread decodes 3→0 (`CAUSTIC_SLOW=1` A/B). F7-dec. |
+| F7.1 | Decode on fetcher worker | VERIFIED_DONE | `fetcher.get_image`: the worker decodes (`Job.dimg`), the page takes it in `_image_arrived` (`dimg_kept`; untaken freed in `fetcher.free`); SVG still read on the page thread. The decoders keep global tables, so every decode/encode holds `image.lock` (canvas encoders too). `tests/check/decode.html` (2 PNG, 1 JPEG): right sizes and first pixel, page-thread decodes 3→0 (`CAUSTIC_SLOW=1` A/B). `859c1a9`. |
 | F7.2 | Downscale to layout size | TODO | UNCHANGED_SINCE_AUDIT: full `w*h*4` allocation. |
 | F7.3 | Free pixels after upload | TODO | UNCHANGED_SINCE_AUDIT: pixels kept page lifetime. |
-| F7.4 | No `data:` decode inside layout | VERIFIED_DONE | A `data:` picture first met by layout or paint is noted (`p.data_due`) and decoded by `data_step` from `_follow_view` (frames too), which marks the page; `tests/check/datapaint.html` (a `::before` background): decoded after paint, then painted. `_load_images` (before layout) still decodes what it finds. F7-dec. |
+| F7.4 | No `data:` decode inside layout | VERIFIED_DONE | A `data:` picture first met by layout or paint is noted (`p.data_due`) and decoded by `data_step` from `_follow_view` (frames too), which marks the page; `tests/check/datapaint.html` (a `::before` background): decoded after paint, then painted. `_load_images` (before layout) still decodes what it finds. `859c1a9`. |
 
 ## F8 — geometry reads
 
