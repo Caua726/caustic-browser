@@ -792,6 +792,8 @@ fn proto_for_tag(node as i64) as i64 {
     return P_UNKNOWN;
 }
 // How many times the tree has changed: nodes in or out, attributes. Not text.
+// __unheard(): host events not sent, nobody listening for their type.
+fn n_unheard(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { return box_i(unheard); }
 fn n_tree_gen(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     return box_i(call(hc(H_TREE_GEN)));
 }
@@ -1169,6 +1171,38 @@ fn capture_of(c as i64) as i64 {
     if (is_obj(c) == 1 && rt_truthy(get_slow(c, lit("capture"), NOIC())) == 1) { return TRUEV; }
     return FALSEV;
 }
+// The types anything has listened for, so an event of a type nobody listens for, as most mouse
+// moves are, is not made and sent up through every ancestor for nothing.
+let is [64]i64 as heard with mut;
+let is i64 as heard_n with mut = 0;
+let is i64 as heard_all with mut = 0;
+fn heard_add(ty as i64) as void {
+    let is i64 as i with mut = 0;
+    while (i < heard_n) { if (heard[i] == ty) { return; } i = i + 1; }
+    if (heard_n == 64) { heard_all = 1; return; }
+    heard[heard_n] = ty;
+    heard_n = heard_n + 1;
+}
+// Whether an event of this type could reach anything: a listener for it, or an on-name property
+// somewhere, which only exists if its name was ever made.
+let is i64 as unheard with mut = 0;
+fn anyone_hears(ty as i64) as i64 {
+    if (heard_all == 1) { return 1; }
+    let is i64 as i with mut = 0;
+    while (i < heard_n) { if (heard[i] == ty) { return 1; } i = i + 1; }
+    if (interned_has(str_concat(lit("on"), ty)) == 1) { return 1; }
+    return 0;
+}
+// "on" and a type, made once for the last type asked.
+let is i64 as on_ty with mut = 0;
+let is i64 as on_key with mut = 0;
+fn on_name(ty as i64) as i64 {
+    if (ty != on_ty || on_ty == 0) {
+        on_key = intern(str_concat(lit("on"), ty));
+        on_ty = ty;
+    }
+    return on_key;
+}
 // A listener: type, function, capture.
 fn n_listen(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     if (b == NULLV || b == UNDEF) { return UNDEF; }
@@ -1182,6 +1216,7 @@ fn n_listen(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 
     let is i64 as cap = capture_of(c);
     let is *Arr as la = cast(*Arr, l);
     let is i64 as ty = intern(to_str(a));
+    heard_add(ty);
     let is i64 as j with mut = 0;
     while (j < la.len) {
         if (la.data[j] == ty && la.data[j + 1] == b && la.data[j + 2] == cap) { return UNDEF; }
@@ -1492,7 +1527,7 @@ fn listeners_run(w as i64, evt as i64, ty as i64, phase as i64, capture as i64) 
     let is *Obj as o = cast(*Obj, w);
     if (phase >= 2 && capture == 0) {
         // el.onclick and its kin, when something set one.
-        let is i64 as hi = shape_find(o.shape, intern(str_concat(lit("on"), ty)));
+        let is i64 as hi = shape_find(o.shape, on_name(ty));
         if (hi >= 0 && is_ptr(o.slots[hi]) == 1 && kind_of(o.slots[hi]) == K_FN) {
             set_slow(evt, S_currentTarget, w, NOIC());
             set_slow(evt, S_phase, box_i(phase), NOIC());
@@ -1730,6 +1765,7 @@ fn dom_init() as void {
     def_n(g, "__injectText", fn_ptr(n_inject_text));
     def_n(g, "__markAll", fn_ptr(n_mark_all));
     def_n(g, "__treeGen", fn_ptr(n_tree_gen));
+    def_n(g, "__unheard", fn_ptr(n_unheard));
     def_n(g, "__tagProtos", fn_ptr(n_tag_protos));
     def_n(P_ELEMENT, "matches", fn_ptr(n_matches)); def_n(P_ELEMENT, "webkitMatchesSelector", fn_ptr(n_matches));
     def_n(g, "__navSet", fn_ptr(n_nav_set));
@@ -1901,8 +1937,14 @@ fn js_dispatch(node as i64, tp as i64, tn as i64, info as *i64) as i64 {
         flush();
         return 0;
     }
+    let is i64 as ety = intern(str_new(tp, tn));
+    if (anyone_hears(ety) == 0) {
+        unheard = unheard + 1;
+        ex.leave(&f);
+        return 0;
+    }
     let is i64 as w = wrap(node);
-    let is i64 as evt = event_new(str_new(tp, tn), w);
+    let is i64 as evt = event_new(ety, w);
     if (cast(i64, info) != 0) {
         let is *Obj as eo = cast(*Obj, evt);
         obj_add(eo, lit("clientX"), box_i(info[0])); obj_add(eo, lit("clientY"), box_i(info[1]));
