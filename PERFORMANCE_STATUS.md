@@ -78,10 +78,10 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 
 | ID | Subtask | Status | Evidence / next step |
 |---|---|---|---|
-| F7.1 | Decode on fetcher worker | TODO | UNCHANGED_SINCE_AUDIT: `_image_arrived` `src/page/page.cst:2008`; `image.decode` `src/loader/image.cst:82`. |
+| F7.1 | Decode on fetcher worker | VERIFIED_DONE | `fetcher.get_image`: the worker decodes (`Job.dimg`), the page takes it in `_image_arrived` (`dimg_kept`; untaken freed in `fetcher.free`); SVG still read on the page thread. The decoders keep global tables, so every decode/encode holds `image.lock` (canvas encoders too). `tests/check/decode.html` (2 PNG, 1 JPEG): right sizes and first pixel, page-thread decodes 3→0 (`CAUSTIC_SLOW=1` A/B). F7-dec. |
 | F7.2 | Downscale to layout size | TODO | UNCHANGED_SINCE_AUDIT: full `w*h*4` allocation. |
 | F7.3 | Free pixels after upload | TODO | UNCHANGED_SINCE_AUDIT: pixels kept page lifetime. |
-| F7.4 | No `data:` decode inside layout | TODO | UNCHANGED_SINCE_AUDIT: `_fetch_image` `:529`, `build._image_at` `src/layout/build.cst:701`. |
+| F7.4 | No `data:` decode inside layout | VERIFIED_DONE | A `data:` picture first met by layout or paint is noted (`p.data_due`) and decoded by `data_step` from `_follow_view` (frames too), which marks the page; `tests/check/datapaint.html` (a `::before` background): decoded after paint, then painted. `_load_images` (before layout) still decodes what it finds. F7-dec. |
 
 ## F8 — geometry reads
 
@@ -188,13 +188,13 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 |---|---|---|---|
 | S1 | Limit `_age` to dirty subtrees | VERIFIED_DONE | Same as F12.4 `_age` half: incremental restyle no longer ages the whole DOM. `cc4d68e`. |
 | S2 | Avoid periodic full restyle / arena reclaim | VERIFIED_DONE | Fixed 512-restyle limit replaced by arena-size cap `st_cap` (2× full + 8 MiB); bench: full restyles 2→1 over 1310 hovers. `cc4d68e`. |
-| S3 | Avoid double layout when scrollbar appears | NOT_APPLICABLE | Evidence: `_settle_bar` (`src/page/page.cst`) already predicts from history — `bar_on` persists across layouts and navigations (never reset), so a second layout happens only when the bar really appears or goes. Remaining cost is inherent (the width changes). S9-lazy. |
+| S3 | Avoid double layout when scrollbar appears | NOT_APPLICABLE | Evidence: `_settle_bar` (`src/page/page.cst`) already predicts from history — `bar_on` persists across layouts and navigations (never reset), so a second layout happens only when the bar really appears or goes. Remaining cost is inherent (the width changes). `1b6e21f`. |
 | S4 | Track moved images instead of list scan | VERIFIED_DONE | Same as F5.4. `4f2edeb`. |
 | S5 | Reusable hit buffer | VERIFIED_DONE | Same as F5.3. `4f2edeb`. |
 | S6 | Background tiles click/viewport clamp; modulo position | VERIFIED_DONE | Same as F15.2. `cc4d68e`. |
 | S7 | SVG cache key includes subtree revision | VERIFIED_DONE | SVG texture key includes `svg.signature` (attributes by value pointer/length, text, the 12 style values render reads; `tree_gen` when a `<use>` is inside); `tests/check/svg.html`: fill changed → drawn again (old key: not, stale), unchanged repaint → not. `d8ad98e`. |
-| S8 | Schedule relayout after webfont arrives | NOT_APPLICABLE | Evidence: every non-document arrival, fonts included, sets `d.pictures_due` (`src/ui/browser.cst` after `pg.arrived`), and `_show_pictures` lays the page out; `_kept_boxes` refuses kept boxes when `fonts_seen` changed. A relayout after a font is scheduled. S9-lazy. |
-| S9 | Viewport-based lazy image deferral | VERIFIED_DONE | Visible `<img loading=lazy>` wait in `p.lazy` (`Node.lazy_era`), not fetched by layout either (`_image_box`); `_follow_view` → `pg.lazy_near` asks for those within a window height of what shows; `tests/check/lazy.html`: far one not asked until scrolled near, then shown; eager one asked at once. S9-lazy. |
+| S8 | Schedule relayout after webfont arrives | NOT_APPLICABLE | Evidence: every non-document arrival, fonts included, sets `d.pictures_due` (`src/ui/browser.cst` after `pg.arrived`), and `_show_pictures` lays the page out; `_kept_boxes` refuses kept boxes when `fonts_seen` changed. A relayout after a font is scheduled. `1b6e21f`. |
+| S9 | Viewport-based lazy image deferral | VERIFIED_DONE | Visible `<img loading=lazy>` wait in `p.lazy` (`Node.lazy_era`), not fetched by layout either (`_image_box`); `_follow_view` → `pg.lazy_near` asks for those within a window height of what shows; `tests/check/lazy.html`: far one not asked until scrolled near, then shown; eager one asked at once. `1b6e21f`. |
 | S10 | URL hash map for image lookup | VERIFIED_DONE | Per-page open-addressed table of images by URL hash (`img_tab`, 1024 places for ≤512 images, `Loaded.h`); `tests/check/images.html` 301 pictures / 300 addresses: one `Loaded` per address, 331 places looked at for a full restyle+layout (a list walk was ~150 compares per lookup). `814e402`. |
 | S11 | Node→watch map for `_img_watch` | VERIFIED_DONE | `<img>` keeps its watch (`Node.watch`, guarded by `watch_era == p.era`); 301 load events heard, same as `CAUSTIC_SLOW=1`. `814e402`. |
 | S12 | Cache parsed `sizes` | TODO | `src/loader/img_source.cst`. |

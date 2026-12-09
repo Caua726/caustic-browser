@@ -66,6 +66,7 @@ struct SheetSlot {
 struct Loaded {
     url  as *u8;
     n    as i64;
+    due_next as *Loaded;
     h    as i64;     // its URL's hash
     ok   as i64;
     done as i64;     // the answer has come, whatever it was
@@ -174,6 +175,7 @@ struct Page {
     images as *Loaded;
     img_watch as *ImgWatch;
     img_tab   as **Loaded;
+    data_due  as *Loaded;    // data: pictures layout or paint met, to be decoded after them
     lazy      as **dom.Node; // <img loading=lazy> not asked for yet, far from what shows
     lazy_n    as i64;
     lazy_cap  as i64;
@@ -242,6 +244,7 @@ fn unload(p as *Page) as void {
     p.lazy = cast(**dom.Node, 0);
     p.lazy_n = 0;
     p.lazy_cap = 0;
+    p.data_due = cast(*Loaded, 0);
     p.lazy_sy = 0.0 - 1.0;
     p.img_watch = cast(*ImgWatch, 0);
     p.img_firing = 0;
@@ -575,6 +578,64 @@ fn _find(p as *Page, u as *u8, n as i64) as *Loaded {
     return cast(*Loaded, 0);
 }
 
+fn _is_data(u as *u8, n as i64) as i64 {
+    return cast(i64, n > 5 && u[0] == 100 && u[1] == 97 && u[2] == 116 && u[3] == 97 && u[4] == 58);
+}
+// A data: picture met while laying out or painting: decoding it there held both up, by as long
+// as the picture was big. It is noted, and decoded before the next of them.
+fn _data_later(p as *Page, u as *u8, n as i64) as void {
+    if (_find(p, u, n) != null || p.nimages >= MAX_IMAGES) { return; }
+    _in_layout = 1;
+    _fetch_image(p, u, n);
+    _in_layout = 0;
+}
+let is i64 as _in_layout with mut = 0;
+let is i64 as _data_late with mut = 0;
+fn data_late() as i64 { return _data_late; }
+fn data_waiting(p as *Page) as i64 {
+    if (p.data_due != null) { return 1; }
+    let is *Frame as fr with mut = p.frames;
+    while (fr != null) {
+        if (fr.worker == 0 && data_waiting(fr.pg) == 1) { return 1; }
+        fr = fr.next;
+    }
+    return 0;
+}
+fn data_step(p as *Page) as void {
+    let is *Frame as fr with mut = p.frames;
+    while (fr != null) {
+        if (fr.worker == 0) { data_step(fr.pg); }
+        fr = fr.next;
+    }
+    if (p.data_due == null) { return; }
+    let is *Loaded as l with mut = p.data_due;
+    p.data_due = cast(*Loaded, 0);
+    while (l != null) {
+        let is *Loaded as next = l.due_next;
+        _decode_data(l);
+        p.images_out = p.images_out - 1;
+        _data_late = _data_late + 1;
+        l = next;
+    }
+    p.dirty = 1;
+    _img_fire(p);
+}
+fn _decode_data(l as *Loaded) as void {
+    let is net.Resource as r with mut;
+    r.data = cast(*u8, 0);
+    r.len = 0;
+    r.cap = 0;
+    r.rhead = cast(*u8, 0);
+    r.rhead_n = 0;
+    r.rhead_cap = 0;
+    if (net.get_data(l.url, &r) == 0 && r.len > 0) {
+        l.ok = image.decode(r.data, r.len, &l.img);
+        if (l.ok == 0) { l.ok = svg_image.decode(r.data, r.len, &l.img); }
+    }
+    net.free(&r);
+    l.done = 1;
+}
+
 fn _fetch_image(p as *Page, u as *u8, n as i64) as void {
     if (_find(p, u, n) != null || p.nimages >= MAX_IMAGES) { return; }
     let is *Loaded as l = cast(*Loaded, arena.alloc(&p.docs_a, sizeof(Loaded)));
@@ -589,24 +650,20 @@ fn _fetch_image(p as *Page, u as *u8, n as i64) as void {
     while (p.img_tab[ti] != null) { ti = (ti + 1) & (IMG_TAB - 1); }
     p.img_tab[ti] = l;
     // A data: address is the picture itself, and is often far longer than an address may be.
-    if (n > 5 && u[0] == 100 && u[1] == 97 && u[2] == 116 && u[3] == 97 && u[4] == 58) {
-        let is net.Resource as r with mut;
-        r.data = cast(*u8, 0);
-        r.len = 0;
-        r.cap = 0;
-        r.rhead = cast(*u8, 0);
-        r.rhead_n = 0;
-        r.rhead_cap = 0;
-        if (net.get_data(l.url, &r) == 0 && r.len > 0) {
-            l.ok = image.decode(r.data, r.len, &l.img);
-            if (l.ok == 0) { l.ok = svg_image.decode(r.data, r.len, &l.img); }
+    if (_is_data(u, n) == 1) {
+        if (_in_layout == 1) {
+            l.due_next = p.data_due;
+            p.data_due = l;
+            p.images_out = p.images_out + 1;
+            return;
         }
-        net.free(&r);
-        l.done = 1;
+        _decode_data(l);
         return;
     }
     p.images_out = p.images_out + 1;
-    _asking(p, fetcher.D_IMAGE); fetcher.get(cast(*u8, p), p.era, TAG_IMAGE, cast(*u8, l), l.url, 0);
+    _asking(p, fetcher.D_IMAGE);
+    if (style.slow() == 1) { fetcher.get(cast(*u8, p), p.era, TAG_IMAGE, cast(*u8, l), l.url, 0); }
+    else { fetcher.get_image(cast(*u8, p), p.era, TAG_IMAGE, cast(*u8, l), l.url); }
 }
 
 // What layout calls to find an image, by the URL it has.
@@ -616,7 +673,8 @@ fn _image_for(user as *u8, u as *u8, n as i64) as *dl.Image {
     // Not asked for when the page loaded: a <picture> choosing another at this size, or the
     // src of one whose choice failed. The layout after it arrives will find it.
     if (l == null) {
-        _fetch_image(p, u, n);
+        if (style.slow() == 0 && _is_data(u, n) == 1) { _data_later(p, u, n); }
+        else { _fetch_image(p, u, n); }
         l = _find(p, u, n);
         if (l == null) { return cast(*dl.Image, 0); }
     }
@@ -973,6 +1031,7 @@ fn _start_document(p as *Page) as void {
     p.lazy = cast(**dom.Node, 0);
     p.lazy_n = 0;
     p.lazy_cap = 0;
+    p.data_due = cast(*Loaded, 0);
     p.lazy_sy = 0.0 - 1.0;
     p.img_watch = cast(*ImgWatch, 0);
     p.img_firing = 0;
@@ -2152,14 +2211,27 @@ fn _one_origin(a as *u8, b as *u8) as i64 {
     }
     return 1;
 }
+// Pictures that came over the network and were decoded on the page's thread.
+let is i64 as _ui_decodes with mut = 0;
+fn ui_decodes() as i64 { return _ui_decodes; }
 fn _image_arrived(p as *Page, j as *fetcher.Job) as void {
     p.images_out = p.images_out - 1;
     _net_note("net: image ", cast(*u8, &j.url), j.r.status);
     let is *Loaded as l = cast(*Loaded, j.data);
     l.away = cast(i64, _one_origin(cast(*u8, &p.url), l.url) == 0 || _one_origin(cast(*u8, &p.url), cast(*u8, &j.r.final)) == 0);
     if (j.ok == 1 && j.r.status >= 200 && j.r.status < 300 && j.r.len > 0) {
-        l.ok = image.decode(j.r.data, j.r.len, &l.img);
-        if (l.ok == 0) { l.ok = svg_image.decode(j.r.data, j.r.len, &l.img); }
+        // Decoded already on the thread that fetched it; a drawing is read here, where documents are.
+        if (j.dimg_ok == 1) {
+            l.img = j.dimg;
+            j.dimg_kept = 1;
+            l.ok = 1;
+        } else {
+            if (j.dimg_ok < 0) {
+                _ui_decodes = _ui_decodes + 1;
+                l.ok = image.decode(j.r.data, j.r.len, &l.img);
+            }
+            if (l.ok == 0) { l.ok = svg_image.decode(j.r.data, j.r.len, &l.img); }
+        }
     }
     l.done = 1;
     _img_fire(p);

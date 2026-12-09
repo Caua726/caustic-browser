@@ -11,6 +11,8 @@ use "std/mem.cst" as mem;
 use "std/sync.cst" as sync;
 use "std/thread.cst" as thread;
 use "./net.cst" as net;
+use "./image.cst" as image;
+use "../paint/display_list.cst" as dl;
 
 let is i64 as MAX_URL with imut = 8192;
 let is i64 as WORKERS with imut = 4;
@@ -31,6 +33,11 @@ struct Job {
     url   as [MAX_URL]u8;
     // A form's: copies, the page that sent it may be gone.
     is_font as i64;
+    // A picture's: decoded here, off the page's thread, for the page to take.
+    is_image  as i64;
+    dimg      as dl.Image;
+    dimg_ok   as i64;      // 1 decoded, 0 tried and not a picture this can read, -1 not tried
+    dimg_kept as i64;      // the page took it
     posting as i64;
     ctype   as [MAX_TYPE]u8;
     body    as *u8;
@@ -647,6 +654,9 @@ fn _worker(arg as i64) as i64 {
         } else {
             j.ok = cast(i64, net.get(f, u, &j.r) == 0);
             if (j.ok == 1 && j.is_font == 1) { net.unwrap_font(&j.r); }
+            if (j.ok == 1 && j.is_image == 1 && j.r.status >= 200 && j.r.status < 300 && j.r.len > 0) {
+                j.dimg_ok = image.decode(j.r.data, j.r.len, &j.dimg);
+            }
         }
         sync.mutex_lock(&_lock);
         if (_active == j) { _active = j.a_next; }
@@ -689,6 +699,7 @@ fn _make(owner as *u8, era as i64, tag as i64, data as *u8, u as *u8) as *Job {
     j.era = era;
     j.tag = tag;
     j.data = data;
+    j.dimg_ok = 0 - 1;
     _copy(cast(*u8, &j.url), MAX_URL, u);
     j.dest = next_dest;
     j.by_user = next_user;
@@ -722,6 +733,13 @@ fn _give(j as *Job, front as i64) as void {
 
 fn get(owner as *u8, era as i64, tag as i64, data as *u8, u as *u8, front as i64) as void {
     _give(_make(owner, era, tag, data, u), front);
+}
+
+// A picture: its bytes decoded on the fetching thread.
+fn get_image(owner as *u8, era as i64, tag as i64, data as *u8, u as *u8) as void {
+    let is *Job as j = _make(owner, era, tag, data, u);
+    j.is_image = 1;
+    _give(j, 0);
 }
 
 fn get_font(owner as *u8, era as i64, tag as i64, data as *u8, u as *u8) as void {
@@ -831,6 +849,8 @@ fn part_of(j as *Job, head as *i64, n as *i64, cap as *i64) as *u8 {
     return p;
 }
 fn free(j as *Job) as void {
+    // Decoded for a page that did not take it: gone, or moved on.
+    if (j.dimg_ok == 1 && j.dimg_kept == 0) { image.free(&j.dimg); }
     if (j.scap > 0) { mem.core.munmap(j.sbuf, j.scap); }
     if (j.xhead_cap > 0) { mem.core.munmap(j.xhead, j.xhead_cap); }
     net.free(&j.r);

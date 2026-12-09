@@ -1060,6 +1060,8 @@ fn _follow_view() as void {
     _view_size(d, &w, &h);
     // Lazy pictures that scrolling or a layout brought near.
     if (pg.lazy_waiting(d.pg) > 0) { pg.lazy_near(d.pg, pv.scroll_y(br.t, d.view), h); }
+    // data: pictures layout or paint met, decoded now that they are done.
+    if (pg.data_waiting(d.pg) == 1) { pg.data_step(d.pg); }
     if (w == d.view_w && h == d.view_h) {
         // What a person did changed the document or what a rule sees in it.
         if (d.pg.dirty == 1) { _restyle(d); }
@@ -3352,6 +3354,56 @@ fn _lazy_checks() as void {
     _expect("and shows its picture", cast(i32, fb != null && cast(i64, fb.img) != 0));
 }
 
+fn _decoded_shown(d as *Doc) as i64 {
+    if (cast(i64, d.pg) == 0 || d.pg.loaded == 0 || d.pg.root == null) { return 0; }
+    let is *dom.Node as c = _by_id(d.pg.doc.node, "c", 1);
+    if (c == null) { return 0; }
+    let is *bx.Box as bc = layout.box_of(d.pg.root, c);
+    return cast(i64, bc != null && cast(i64, bc.img) != 0);
+}
+// Pictures fetched are decoded on the fetching threads and arrive whole, of their own size.
+fn _decode_checks() as void {
+    let is *Doc as d = _doc(br.cur);
+    let is i64 as u0 = pg.ui_decodes();
+    open_address(cast(*u8, "tests/check/decode.html"), 23);
+    let is i64 as k with mut = 0;
+    while (k < 200 && (cast(i64, d.pg) == 0 || d.pg.loaded == 0 || pg.images_waiting(d.pg) > 0)) { _rounds(1); k = k + 1; }
+    // Laid out again for them a while after the last came.
+    k = 0;
+    while (k < 300 && _decoded_shown(d) == 0) { _rounds(1); k = k + 1; }
+    _expect("the decode fixture loads", cast(i32, cast(i64, d.pg) != 0 && d.pg.loaded == 1));
+    if (cast(i64, d.pg) == 0 || d.pg.loaded == 0 || d.pg.root == null) { return; }
+    let is *dom.Node as a = _by_id(d.pg.doc.node, "a", 1);
+    let is *dom.Node as b = _by_id(d.pg.doc.node, "b", 1);
+    let is *dom.Node as c = _by_id(d.pg.doc.node, "c", 1);
+    if (a == null || b == null || c == null) { return; }
+    let is *bx.Box as ba = layout.box_of(d.pg.root, a);
+    let is *bx.Box as bb = layout.box_of(d.pg.root, b);
+    let is *bx.Box as bc = layout.box_of(d.pg.root, c);
+    _expect("three pictures arrive decoded", cast(i32, ba != null && bb != null && bc != null && cast(i64, ba.img) != 0 && cast(i64, bb.img) != 0 && cast(i64, bc.img) != 0));
+    if (ba == null || bb == null || bc == null || cast(i64, ba.img) == 0 || cast(i64, bb.img) == 0 || cast(i64, bc.img) == 0) { return; }
+    _expect("each its own size", cast(i32, ba.img.width == 8 && ba.img.height == 6 && bb.img.width == 5 && bb.img.height == 9 && bc.img.width == 7));
+    _expect("the first pixel as it is in the file", cast(i32, ba.img.pixels[0] == 255 && ba.img.pixels[1] == 0 && ba.img.pixels[3] == 255));
+    _perf("decode: pictures decoded on the page's thread", pg.ui_decodes() - u0);
+    // A data: picture only a pseudo-element's background names: met first by paint, decoded after.
+    let is i64 as dl0 = pg.data_late();
+    open_address(cast(*u8, "tests/check/datapaint.html"), 27);
+    _rounds(30);
+    _follow_view();
+    _rounds(3);
+    let is i64 as imgs with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < dl.count(&d.list)) {
+        let is *dl.Cmd as cm = dl.at(&d.list, i);
+        if (cm.kind == dl.IMAGE && cm.img.width == 6 && cm.img.height == 4) { imgs = imgs + 1; }
+        i = i + 1;
+    }
+    _perf("decode: data: pictures decoded after layout or paint", pg.data_late() - dl0);
+    _expect("a data: picture paint met is decoded after it, not in it", cast(i32, pg.data_late() > dl0));
+    _expect("and then painted", cast(i32, imgs >= 1));
+    _expect("none of them on the page's thread", cast(i32, pg.ui_decodes() == u0));
+}
+
 fn _links(n as *dom.Node, out as **dom.Node, k0 as i64, cap as i64) as i64 {
     let is i64 as k with mut = k0;
     let is *dom.Node as c with mut = n.first;
@@ -3480,6 +3532,7 @@ fn check() as i64 {
     _image_checks();
     _svg_checks();
     _lazy_checks();
+    _decode_checks();
 
     close_tab(0);
     _rounds(5);

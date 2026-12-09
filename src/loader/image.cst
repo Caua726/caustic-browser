@@ -10,6 +10,7 @@ use "caustic-image/core/image.cst" as cimg;
 use "caustic-image/core/pixfmt.cst" as pf;
 use "../paint/display_list.cst" as dl;
 use "std/mem.cst" as mem;
+use "std/sync.cst" as sync;
 
 // More frames than this comes to, in memory, and it is shown still: its frames are kept
 // whole, and a long one at a large size is a lot of them.
@@ -78,8 +79,23 @@ fn _delay_of(a as *gif.GifAnim, i as i64) as i64 {
     return cs * 10;
 }
 
+// The decoders keep their tables in memory of their own, one set for everyone: one decoding, or
+// encoding, at a time, whichever thread it is on. The fetcher's threads decode what they fetch.
+let is sync.Mutex as _codec with mut;
+let is i64 as _decodes with mut = 0;
+fn decodes() as i64 { return _decodes; }
+fn lock() as void { sync.mutex_lock(&_codec); }
+fn unlock() as void { sync.mutex_unlock(&_codec); }
+
 // len bytes into im. 1, or 0 when they are not an image this can read.
 fn decode(data as *u8, len as i64, im as *dl.Image) as i64 {
+    lock();
+    _decodes = _decodes + 1;
+    let is i64 as r = _decode(data, len, im);
+    unlock();
+    return r;
+}
+fn _decode(data as *u8, len as i64, im as *dl.Image) as i64 {
     if (_decode_moving(data, len, im) == 1) { return 1; }
     _still(im);
     let is cimg.Image as src with mut;
