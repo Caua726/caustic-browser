@@ -91,7 +91,8 @@ if(G.HTMLStyleElement)acc(HTMLStyleElement.prototype,"sheet",function(){return s
 if(G.HTMLLinkElement)acc(HTMLLinkElement.prototype,"sheet",function(){return sheetOf(this)});
 var SSL=G.StyleSheetList=function StyleSheetList(){throw new TypeError("Illegal constructor")};
 Object.defineProperty(SSL.prototype,Symbol.toStringTag,{value:"StyleSheetList",configurable:true});
-acc(doc,"styleSheets",function(){var a=[];Array.prototype.forEach.call(doc.querySelectorAll("style,link"),function(e){var s=sheetOf(e);if(s&&!e.hasAttribute("data-adopted"))a.push(s)});var l=Object.create(SSL.prototype);a.forEach(function(s,i){l[i]=s});l.length=a.length;l.item=function(i){return a[i]||null};l[Symbol.iterator]=function(){return a[Symbol.iterator]()};return l});
+var ssl=null,sslGen=-1;
+acc(doc,"styleSheets",function(){var g=__treeGen();if(ssl&&g===sslGen)return ssl;sslGen=g;var a=[];Array.prototype.forEach.call(doc.querySelectorAll("style,link"),function(e){var s=sheetOf(e);if(s&&!e.hasAttribute("data-adopted"))a.push(s)});var l=Object.create(SSL.prototype);a.forEach(function(s,i){l[i]=s});l.length=a.length;l.item=function(i){return a[i]||null};l[Symbol.iterator]=function(){return a[Symbol.iterator]()};ssl=l;return l});
 var adopted=new WeakMap;
 var applyAdopted=function(r,a){
   var live=a.list.filter(function(s){return !s._o.disabled});

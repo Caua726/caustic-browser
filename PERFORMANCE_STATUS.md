@@ -156,7 +156,7 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 | F16.1 | Nursery/young generation | TODO | UNCHANGED_SINCE_AUDIT: `alloc`/`gc_collect` `src/motor/rt/gc.cst:179,431`. |
 | F16.2 | Incremental marking + write barrier | TODO | UNCHANGED_SINCE_AUDIT. |
 | F16.3 | Word-aligned stack scan/stack maps | TODO | VERIFIED_PRESENT: `gc_stack_range` byte scan `src/motor/rt/gc.cst:287`. |
-| F16.4 | Sweep/segment policy (`madvise`) | NOT_APPLICABLE | Evidence: `seg_give` (`src/motor/rt/gc.cst`) already returns segments with `madvise(MADV_DONTNEED)` (syscall 28, advice 4), not `munmap`, keeping `GC_KEEP_SEGS` dirty ones for reuse; sweeping is already lazy per size class (`gc_unswept`, swept when that size is next wanted), so zeroing dead cells is spread over allocation as the plan asks. F18-same. |
+| F16.4 | Sweep/segment policy (`madvise`) | NOT_APPLICABLE | Evidence: `seg_give` (`src/motor/rt/gc.cst`) already returns segments with `madvise(MADV_DONTNEED)` (syscall 28, advice 4), not `munmap`, keeping `GC_KEEP_SEGS` dirty ones for reuse; sweeping is already lazy per size class (`gc_unswept`, swept when that size is next wanted), so zeroing dead cells is spread over allocation as the plan asks. `0d927ce`. |
 | F16.5 | Max pause/histogram instrumentation | VERIFIED_DONE | `gc_collect` keeps microseconds per pause: `gc_us_total`, `gc_us_max`, and `gc_pauses` (<1, <4, <16, <64, ≥64 ms); `__gcInfo()` returns them after count/live/ms. `tests/check/gcpause.html`: 300k allocations → 3 collections, max 4.3 ms, histogram sums to the count. `233624f`. |
 
 ## F17 — regex budget
@@ -170,7 +170,7 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 
 | ID | Subtask | Status | Evidence / next step |
 |---|---|---|---|
-| F18.1 | In-place attribute capacity | PARTIAL | Done: `h_set_attr` returns early when the attribute already holds the same bytes (no arena copy, no `_touch`; `<img src>` still re-runs `h_img`; MutationObserver records come from the runtime and still fire). `tests/check/samewrite.html`: 40 same-value writes not copied, elements styled 18→12, values and observer unchanged. Not done: reusing a value's memory in place — the inline-style cache (`inl_src`), `svg.signature` and display-list text all rely on a value never changing where it is; needs a per-attribute generation first. F18-same. |
+| F18.1 | In-place attribute capacity | PARTIAL | Done: `h_set_attr` returns early when the attribute already holds the same bytes (no arena copy, no `_touch`; `<img src>` still re-runs `h_img`; MutationObserver records come from the runtime and still fire). `tests/check/samewrite.html`: 40 same-value writes not copied, elements styled 18→12, values and observer unchanged. Not done: reusing a value's memory in place — the inline-style cache (`inl_src`), `svg.signature` and display-list text all rely on a value never changing where it is; needs a per-attribute generation first. `0d927ce`. |
 | F18.2 | Per-node buffers for id/class/style | TODO | UNCHANGED_SINCE_AUDIT. |
 | F18.3 | CSSOM parsed declaration list | TODO | UNCHANGED_SINCE_AUDIT: `style_write` `src/motor/rt/dom.cst:921`. |
 
@@ -208,7 +208,7 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 | S20 | Hoist `dl.count` in `_paint` | VERIFIED_DONE | `ncmd` hoisted out of `_paint` loop. `cc4d68e`. |
 | S21 | Remove duplicate `_sheets_now` | VERIFIED_DONE | `6f93b96`; `src/page/page.cst:1472`. |
 | S22 | CSSOM parsed declaration list | TODO | `src/motor/rt/dom.cst:921`; same as F18.3. |
-| S23 | Cache `document.all`/`title`/`styleSheets` | TODO | `src/motor/prelude.js:433,449`; `src/motor/api_shadow.js:24,94`. |
+| S23 | Cache `document.all`/`title`/`styleSheets` | VERIFIED_DONE | `__treeGen()` (native, `dom.tree_gen`: nodes in/out, attributes) lets the prelude keep `document.all`'s list, the `<title>` element (its text still read each time) and the `document.styleSheets` object (now the same object while nothing changes, as in Chromium). `tests/check/docall.html`: 11 results identical to Chromium headless; 300 reads of all three: 2 ms cached vs 51 ms when each read follows a change (the old cost). Motor suite 17/17 + media. S23-dl. |
 | S24 | Canvas present without full copy/upload | TODO | `src/paint/canvas2d.cst:183-231`; `src/ui/page_view.cst:1549`. |
 | S25 | WASM tier-up for hot functions | TODO | `src/motor/rt/wasm_exec.cst`, `wasm.cst`. |
 | S26 | Parallel/early compile; reuse stacks | TODO | `src/motor/host.cst:902-960,1669`; `src/page/page.cst:1287`. |
