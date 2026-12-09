@@ -157,7 +157,7 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 | F16.2 | Incremental marking + write barrier | TODO | UNCHANGED_SINCE_AUDIT. |
 | F16.3 | Word-aligned stack scan/stack maps | TODO | VERIFIED_PRESENT: `gc_stack_range` byte scan `src/motor/rt/gc.cst:287`. |
 | F16.4 | Sweep/segment policy (`madvise`) | TODO | VERIFIED_PRESENT: `gc_sweep_seg` zeroing `:108`; `seg_give` `:90`. |
-| F16.5 | Max pause/histogram instrumentation | VERIFIED_DONE | `gc_collect` keeps microseconds per pause: `gc_us_total`, `gc_us_max`, and `gc_pauses` (<1, <4, <16, <64, ≥64 ms); `__gcInfo()` returns them after count/live/ms. `tests/check/gcpause.html`: 300k allocations → 3 collections, max 4.3 ms, histogram sums to the count. F16-gc. |
+| F16.5 | Max pause/histogram instrumentation | VERIFIED_DONE | `gc_collect` keeps microseconds per pause: `gc_us_total`, `gc_us_max`, and `gc_pauses` (<1, <4, <16, <64, ≥64 ms); `__gcInfo()` returns them after count/live/ms. `tests/check/gcpause.html`: 300k allocations → 3 collections, max 4.3 ms, histogram sums to the count. `233624f`. |
 
 ## F17 — regex budget
 
@@ -197,7 +197,7 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 | S9 | Viewport-based lazy image deferral | VERIFIED_DONE | Visible `<img loading=lazy>` wait in `p.lazy` (`Node.lazy_era`), not fetched by layout either (`_image_box`); `_follow_view` → `pg.lazy_near` asks for those within a window height of what shows; `tests/check/lazy.html`: far one not asked until scrolled near, then shown; eager one asked at once. `1b6e21f`. |
 | S10 | URL hash map for image lookup | VERIFIED_DONE | Per-page open-addressed table of images by URL hash (`img_tab`, 1024 places for ≤512 images, `Loaded.h`); `tests/check/images.html` 301 pictures / 300 addresses: one `Loaded` per address, 331 places looked at for a full restyle+layout (a list walk was ~150 compares per lookup). `814e402`. |
 | S11 | Node→watch map for `_img_watch` | VERIFIED_DONE | `<img>` keeps its watch (`Node.watch`, guarded by `watch_era == p.era`); 301 load events heard, same as `CAUSTIC_SLOW=1`. `814e402`. |
-| S12 | Cache parsed `sizes` | TODO | `src/loader/img_source.cst`. |
+| S12 | Cache parsed `sizes` | VERIFIED_DONE | `_slot` keeps what `sizes` came to in a 256-slot table keyed by its text's FNV hash, length and window size (`SizesKept`); media conditions only depend on the window. `tests/check/sizes.html` (200 pictures sharing one `sizes`): 5 layouts read it 1000 → 0 times; display list same as slow path. S12-sz. |
 | S13 | iframe counter / reuse frames list | VERIFIED_DONE | `_has_iframe` answers per `dom.tree_gen` (`ifr_gen`/`ifr_has`); `_win_ready` and `_sync_frames` use it, `_sync_frames` skips its document walk with no frame; 10 layouts: scans 10→0; `tests/check/frame.html` still gets its frame. `d8ad98e`. |
 | S14 | Cheaper event dispatch | TODO | `src/motor/rt/dom.cst:1449,1476,1526`. |
 | S15 | Inline-style parse cache | VERIFIED_DONE | Same as F12.3. `e667616`. |
