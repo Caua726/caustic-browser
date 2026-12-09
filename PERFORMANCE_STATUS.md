@@ -179,7 +179,7 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 | ID | Subtask | Status | Evidence / next step |
 |---|---|---|---|
 | F19.1 | Retire page images | TODO | UNCHANGED_SINCE_AUDIT: `_page_load` ring `src/motor/host.cst:967`. |
-| F19.2 | Hash cache groups | TODO | UNCHANGED_SINCE_AUDIT: `_for_each_cached` `:1024`; `_cache_trim` `:1073`. |
+| F19.2 | Hash cache groups | VERIFIED_DONE | `cache_trim_in`: groups found by key hash (`_group`, 32768 slots), bytes summed per group, groups merge-sorted by newest time, the oldest marked until under the limit, their files unlinked in one more pass: 2 directory reads instead of 1 + 2 per script dropped (and O(files) lookup instead of O(files × groups)). `tests/cache_trim.sh` (300 scripts, 600 files, limit 300 kB): new 2 passes, old (`CAUSTIC_SLOW=1`) 301, identical files left, under the limit. `browser --trim-cache DIR BYTES`. F19-trim. |
 | F19.3 | Remove `parses()` double translation | TODO | UNCHANGED_SINCE_AUDIT: `parses` `:1844`; `_run_scripts` `src/page/page.cst:1252`. |
 
 ## Secondary findings
@@ -197,7 +197,7 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 | S9 | Viewport-based lazy image deferral | VERIFIED_DONE | Visible `<img loading=lazy>` wait in `p.lazy` (`Node.lazy_era`), not fetched by layout either (`_image_box`); `_follow_view` → `pg.lazy_near` asks for those within a window height of what shows; `tests/check/lazy.html`: far one not asked until scrolled near, then shown; eager one asked at once. `1b6e21f`. |
 | S10 | URL hash map for image lookup | VERIFIED_DONE | Per-page open-addressed table of images by URL hash (`img_tab`, 1024 places for ≤512 images, `Loaded.h`); `tests/check/images.html` 301 pictures / 300 addresses: one `Loaded` per address, 331 places looked at for a full restyle+layout (a list walk was ~150 compares per lookup). `814e402`. |
 | S11 | Node→watch map for `_img_watch` | VERIFIED_DONE | `<img>` keeps its watch (`Node.watch`, guarded by `watch_era == p.era`); 301 load events heard, same as `CAUSTIC_SLOW=1`. `814e402`. |
-| S12 | Cache parsed `sizes` | VERIFIED_DONE | `_slot` keeps what `sizes` came to in a 256-slot table keyed by its text's FNV hash, length and window size (`SizesKept`); media conditions only depend on the window. `tests/check/sizes.html` (200 pictures sharing one `sizes`): 5 layouts read it 1000 → 0 times; display list same as slow path. S12-sz. |
+| S12 | Cache parsed `sizes` | VERIFIED_DONE | `_slot` keeps what `sizes` came to in a 256-slot table keyed by its text's FNV hash, length and window size (`SizesKept`); media conditions only depend on the window. `tests/check/sizes.html` (200 pictures sharing one `sizes`): 5 layouts read it 1000 → 0 times; display list same as slow path. `55ba60b`. |
 | S13 | iframe counter / reuse frames list | VERIFIED_DONE | `_has_iframe` answers per `dom.tree_gen` (`ifr_gen`/`ifr_has`); `_win_ready` and `_sync_frames` use it, `_sync_frames` skips its document walk with no frame; 10 layouts: scans 10→0; `tests/check/frame.html` still gets its frame. `d8ad98e`. |
 | S14 | Cheaper event dispatch | TODO | `src/motor/rt/dom.cst:1449,1476,1526`. |
 | S15 | Inline-style parse cache | VERIFIED_DONE | Same as F12.3. `e667616`. |
@@ -213,7 +213,7 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 | S25 | WASM tier-up for hot functions | TODO | `src/motor/rt/wasm_exec.cst`, `wasm.cst`. |
 | S26 | Parallel/early compile; reuse stacks | TODO | `src/motor/host.cst:902-960,1669`; `src/page/page.cst:1287`. |
 | S27 | Per-call decoder state/pool | TODO | `src/loader/net.cst:530,628,754`. |
-| S28 | Hash-based cache trim | TODO | `src/motor/host.cst:1024-1104`; same as F19.2. |
+| S28 | Hash-based cache trim | VERIFIED_DONE | Same change as F19.2. F19-trim. |
 | S29 | Hash map for `_made_slot` | VERIFIED_DONE | `_made_slot` looks at most `MADE_NEAR` = 32 places from the key's hash instead of all 256 (worst case 8× fewer; with few textures the old scan from 0 was already short). `d8ad98e`. |
 | S30 | Larger/2-way `_laid` cache | VERIFIED_DONE | `_laid` is two-way: a pair of places per key, the least recently used given up (`used`, `_laid_clock`). List/pixel parity via all checks. `d8ad98e`. |
 
