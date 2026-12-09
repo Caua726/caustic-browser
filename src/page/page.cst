@@ -174,6 +174,11 @@ struct Page {
     images as *Loaded;
     img_watch as *ImgWatch;
     img_tab   as **Loaded;
+    lazy      as **dom.Node; // <img loading=lazy> not asked for yet, far from what shows
+    lazy_n    as i64;
+    lazy_cap  as i64;
+    lazy_sy   as f64;        // where the page was scrolled when they were last looked at
+    lazy_root as *bx.Box;
     ifr_gen   as i64;        // the tree_gen ifr_has is the answer for, -1 for none yet
     ifr_has   as i64;   // images by their URL's hash, IMG_TAB places, made with the first
     img_firing as i64;
@@ -234,6 +239,10 @@ fn unload(p as *Page) as void {
     }
     p.images = cast(*Loaded, 0);
     p.img_tab = cast(**Loaded, 0);
+    p.lazy = cast(**dom.Node, 0);
+    p.lazy_n = 0;
+    p.lazy_cap = 0;
+    p.lazy_sy = 0.0 - 1.0;
     p.img_watch = cast(*ImgWatch, 0);
     p.img_firing = 0;
     p.nimages = 0;
@@ -660,13 +669,72 @@ fn _load_images(p as *Page) as void {
             let is *u8 as li = _value_url(st, pr.P_LIST_STYLE_IMAGE);
             if (li != null && st.v.i[pr.P_DISPLAY] == pr.K_LIST_ITEM) { _fetch_image(p, li, url.len_of(li)); }
         }
-        // A hidden <img> is fetched all the same, as scripts wait on it; a lazy one only when shown.
+        // A hidden <img> is fetched all the same, as scripts wait on it; a lazy one only when shown,
+        // and when near what the window shows.
         if (x.ns == dom.NS_HTML && x.tag == tg.IMG) {
-            if ((st != null && st.v.i[pr.P_DISPLAY] != pr.K_NONE) || dom.find_attr(x, "loading", 7) == null) { _img_watch(p, x); }
+            if ((st != null && st.v.i[pr.P_DISPLAY] != pr.K_NONE) || dom.find_attr(x, "loading", 7) == null) {
+                if (style.slow() == 0 && _is_lazy(x) == 1 && (x.watch_era != p.era || x.watch == null)) { _lazy_add(p, x); }
+                else { _img_watch(p, x); }
+            }
         }
         x = _next_element(root, x);
     }
 }
+fn _is_lazy(x as *dom.Node) as i64 {
+    let is *dom.Attr as a = dom.find_attr(x, "loading", 7);
+    return cast(i64, a != null && decl.eq(a.value, a.value_len, "lazy") == 1);
+}
+fn _lazy_add(p as *Page, x as *dom.Node) as void {
+    if (x.lazy_era == p.era) { return; }
+    if (p.lazy_n == p.lazy_cap) {
+        let is i64 as cap with mut = p.lazy_cap * 2;
+        if (cap < 64) { cap = 64; }
+        let is **dom.Node as nl = cast(**dom.Node, arena.alloc(&p.docs_a, cap * 8));
+        let is i64 as i with mut = 0;
+        while (i < p.lazy_n) { nl[i] = p.lazy[i]; i = i + 1; }
+        p.lazy = nl;
+        p.lazy_cap = cap;
+    }
+    p.lazy[p.lazy_n] = x;
+    p.lazy_n = p.lazy_n + 1;
+    x.lazy_era = p.era;
+    p.lazy_sy = 0.0 - 1.0;
+}
+fn lazy_waiting(p as *Page) as i64 { return p.lazy_n; }
+// The lazy pictures within a window's height of what shows, scrolled to sy in a window vh high,
+// are asked for now. Nothing to do unless there are some and the page moved or was laid out.
+fn lazy_near(p as *Page, sy as f64, vh as f64) as void {
+    if (p.lazy_n == 0 || p.root == null || p.loaded == 0) { return; }
+    if (sy == p.lazy_sy && p.root == p.lazy_root) { return; }
+    p.lazy_sy = sy;
+    p.lazy_root = p.root;
+    let is i64 as asked with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < p.lazy_n) {
+        let is *dom.Node as x = p.lazy[i];
+        let is *bx.Box as b = layout.box_of(p.root, x);
+        let is i64 as near with mut = 0;
+        if (b != null) {
+            let is f64 as h = b.p[bx.TOP] + b.b[bx.TOP] + b.h + b.p[bx.BOTTOM] + b.b[bx.BOTTOM];
+            near = cast(i64, b.ay < sy + vh * 2.0 && b.ay + h > sy - vh);
+        }
+        if (near == 1) {
+            x.lazy_era = 0;
+            _img_watch(p, x);
+            asked = 1;
+            p.lazy_n = p.lazy_n - 1;
+            p.lazy[i] = p.lazy[p.lazy_n];
+        } else {
+            i = i + 1;
+        }
+    }
+    // What was asked for may have come at once, as a data: address does: laid out again to show.
+    if (asked == 1) {
+        p.dirty = 1;
+        _img_fire(p);
+    }
+}
+
 // What this <img> shows now, asked for if nobody has yet.
 fn _img_watch(p as *Page, x as *dom.Node) as *ImgWatch {
     let is *ImgWatch as w with mut = cast(*ImgWatch, 0);
@@ -902,6 +970,10 @@ fn _start_document(p as *Page) as void {
     p.started = 1;
     p.images = cast(*Loaded, 0);
     p.img_tab = cast(**Loaded, 0);
+    p.lazy = cast(**dom.Node, 0);
+    p.lazy_n = 0;
+    p.lazy_cap = 0;
+    p.lazy_sy = 0.0 - 1.0;
     p.img_watch = cast(*ImgWatch, 0);
     p.img_firing = 0;
     p.nimages = 0;
