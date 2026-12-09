@@ -157,13 +157,13 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 | F16.2 | Incremental marking + write barrier | TODO | UNCHANGED_SINCE_AUDIT. |
 | F16.3 | Word-aligned stack scan/stack maps | TODO | VERIFIED_PRESENT: `gc_stack_range` byte scan `src/motor/rt/gc.cst:287`. |
 | F16.4 | Sweep/segment policy (`madvise`) | TODO | VERIFIED_PRESENT: `gc_sweep_seg` zeroing `:108`; `seg_give` `:90`. |
-| F16.5 | Max pause/histogram instrumentation | TODO | VERIFIED_PRESENT: only cumulative `gc_ms_total` `:453`. |
+| F16.5 | Max pause/histogram instrumentation | VERIFIED_DONE | `gc_collect` keeps microseconds per pause: `gc_us_total`, `gc_us_max`, and `gc_pauses` (<1, <4, <16, <64, ≥64 ms); `__gcInfo()` returns them after count/live/ms. `tests/check/gcpause.html`: 300k allocations → 3 collections, max 4.3 ms, histogram sums to the count. F16-gc. |
 
 ## F17 — regex budget
 
 | ID | Subtask | Status | Evidence / next step |
 |---|---|---|---|
-| F17.1 | Step budget with error/fallback | VERIFIED_DONE | `rx_steps` counts every return to an earlier choice in `rx_run`, reset per `rx_search` (across all start positions); past `RX_STEPS` = 50M the stack is released and `RangeError: Maximum regular expression backtracking exceeded` is thrown. `tests/check/regex.html`: `/(a+)+$/` on 40 a's + `!` stops in 3.3 s (unbounded before), 4 ordinary patterns match as Node. Motor suite 17/17 + media. F17-rx. |
+| F17.1 | Step budget with error/fallback | VERIFIED_DONE | `rx_steps` counts every return to an earlier choice in `rx_run`, reset per `rx_search` (across all start positions); past `RX_STEPS` = 50M the stack is released and `RangeError: Maximum regular expression backtracking exceeded` is thrown. `tests/check/regex.html`: `/(a+)+$/` on 40 a's + `!` stops in 3.3 s (unbounded before), 4 ordinary patterns match as Node. Motor suite 17/17 + media. `f6f35f4`. |
 | F17.2 | Linear-time fallback engine | TODO | Optional; depends on F17.1. |
 
 ## F18 — DOM mutation memory

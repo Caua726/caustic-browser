@@ -35,6 +35,11 @@ let is i64 as gc_limit with mut = 33554432;
 let is i64 as gc_count with mut = 0;
 let is i64 as gc_live with mut = 0;
 let is i64 as gc_ms_total with mut = 0;
+// What each collection held the page up for, in microseconds: the longest, all of them added,
+// and how many fell under 1, 4, 16, 64 ms and above.
+let is i64 as gc_us_total with mut = 0;
+let is i64 as gc_us_max with mut = 0;
+let is [5]i64 as gc_pauses with mut;
 let is i64 as gc_stack_top with mut = 0;
 let is i64 as gc_busy with mut = 0;
 let is i64 as byte_p with mut = 0;
@@ -450,12 +455,23 @@ fn gc_collect() as void {
     if (gc_limit < GC_MIN) { gc_limit = GC_MIN; }
     let is [2]i64 as t1;
     syscall(228, 1, &t1);
-    gc_ms_total = gc_ms_total + (t1[0] - t0[0]) * 1000 + (t1[1] - t0[1]) / 1000000;
+    let is i64 as us = (t1[0] - t0[0]) * 1000000 + (t1[1] - t0[1]) / 1000;
+    gc_us_total = gc_us_total + us;
+    gc_ms_total = gc_us_total / 1000;
+    if (us > gc_us_max) { gc_us_max = us; }
+    let is i64 as bk with mut = 4;
+    if (us < 1000) { bk = 0; } else if (us < 4000) { bk = 1; } else if (us < 16000) { bk = 2; } else if (us < 64000) { bk = 3; }
+    gc_pauses[bk] = gc_pauses[bk] + 1;
     gc_busy = 0;
 }
 fn n_gc_info(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     if (a == TRUEV) { gc_collect(); }
-    let is i64 as r = arr_new(3);
+    // count, bytes alive, ms in all; then the longest pause in microseconds and how many pauses
+    // were under 1, 4, 16, 64 ms and longer.
+    let is i64 as r = arr_new(9);
     arr_push(r, box_i(gc_count)); arr_push(r, box_i(gc_live)); arr_push(r, box_i(gc_ms_total));
+    arr_push(r, box_i(gc_us_max));
+    let is i64 as k with mut = 0;
+    while (k < 5) { arr_push(r, box_i(gc_pauses[k])); k = k + 1; }
     return r;
 }
