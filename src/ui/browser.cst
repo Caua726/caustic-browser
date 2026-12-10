@@ -3966,6 +3966,86 @@ fn _navleak_checks() as void {
     _expect("pages gone through give back what their scripts ran in", cast(i32, style.slow() == 1 || (mg < 60 && vg < 8388608 && jshost.retired() >= 50)));
 }
 
+// A frame that only turns something has the matrix written into the list as it was, and the list
+// and what is hit where are what painting it all again would make.
+fn _patch_one(d as *Doc, other as *dl.List, at as i64, what as *u8) as i64 {
+    let is f64 as sy = pv.scroll_y(br.t, d.view);
+    pg.tick_at = at;
+    pg.tick(d.pg, &d.list, sy);
+    let is layout.Hit as h1 with mut;
+    let is [64]i64 as seen with mut;
+    let is i64 as q with mut = 0;
+    while (q < 32) {
+        pg.hit_at(d.pg, 90.0 + cast(f64, (q % 8) * 20), 30.0 + cast(f64, (q / 8) * 25), 0.0, sy, &h1);
+        seen[q] = cast(i64, h1.node);
+        q = q + 1;
+    }
+    // What this frame's list says, before painting again lets go of the memory it points into.
+    let is [256]i64 as hashes with mut;
+    q = 0;
+    while (q < dl.count(&d.list) && q < 256) { hashes[q] = dl._hash(dl.at(&d.list, q)); q = q + 1; }
+    style.set_slow(1);
+    pg.tick(d.pg, other, sy);
+    let is i64 as same with mut = cast(i64, dl.count(&d.list) == dl.count(other) && dl.count(other) <= 256);
+    q = 0;
+    while (q < dl.count(other) && same == 1) {
+        if (dl._hash(dl.at(other, q)) != hashes[q]) { same = 0; }
+        q = q + 1;
+    }
+    q = 0;
+    while (q < 32) {
+        pg.hit_at(d.pg, 90.0 + cast(f64, (q % 8) * 20), 30.0 + cast(f64, (q / 8) * 25), 0.0, sy, &h1);
+        if (seen[q] != cast(i64, h1.node)) { same = 0; }
+        q = q + 1;
+    }
+    style.set_slow(0);
+    // Painted again into the tab's list, for the next frame to be written into.
+    pg.tick(d.pg, &d.list, sy);
+    pg.list_made();
+    pg.tick_at = 0;
+    if (same == 0) { _expect(what, 0); }
+    return same;
+}
+fn _patch_checks() as void {
+    let is *Doc as d = _doc(br.cur);
+    open_address(cast(*u8, "tests/check/patch.html"), 24);
+    let is i64 as k with mut = 0;
+    while (k < 400 && _shows_done(d, "patch.html") == 0) { _rounds(1); k = k + 1; }
+    _rounds(5);
+    let is dl.List as other;
+    dl.init(&other);
+    let is i64 as base = time.now_ms();
+    let is i64 as f0 = pg.patched_frames();
+    let is i64 as ok with mut = 1;
+    let is i64 as i with mut = 0;
+    while (i < 6) {
+        ok = ok & _patch_one(d, &other, base + 100 + i * 173, "a turning frame written in place is what painting makes");
+        i = i + 1;
+    }
+    let is i64 as f1 = pg.patched_frames();
+    _perf("patch: frames written in place of six", f1 - f0);
+    _expect("frames that only turn something are written in place", cast(i32, style.slow() == 1 || f1 - f0 == 6));
+    // Something fading as well: painted, as it has to be.
+    let is *dom.Node as c = _by_id(d.pg.doc.node, "c", 1);
+    if (c != null) {
+        dom.set_attr(&d.pg.doc, c, "class", 5, "fading", 6);
+        c.sd = c.sd | 1;
+        let is *dom.Node as up with mut = c.parent;
+        while (up != null) { up.sd = up.sd | 2; up = up.parent; }
+        _restyle(d);
+        _rounds(3);
+        _expect("the fixture fades something now", cast(i32, anim.runs_n(&d.pg.motion) == 2));
+    }
+    i = 0;
+    while (i < 3) {
+        ok = ok & _patch_one(d, &other, base + 2000 + i * 211, "a frame that fades as well is what painting makes");
+        i = i + 1;
+    }
+    _expect("a frame that changes more than a transform is painted", cast(i32, pg.patched_frames() == f1));
+    _expect("and the lists and hits match painting it all", cast(i32, ok == 1));
+    dl.free(&other);
+}
+
 fn _links(n as *dom.Node, out as **dom.Node, k0 as i64, cap as i64) as i64 {
     let is i64 as k with mut = k0;
     let is *dom.Node as c with mut = n.first;
@@ -4111,6 +4191,7 @@ fn check() as i64 {
     _shrink_checks();
     _canvas_dirty_checks();
     _navleak_checks();
+    _patch_checks();
 
     close_tab(0);
     _rounds(5);

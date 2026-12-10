@@ -61,6 +61,10 @@ struct Run {
 }
 
 struct Anim {
+    // What the last tick wrote: only transforms, of these boxes (tb_n -1: more than there is room for).
+    t_only as i64;
+    tb    as [16]*bx.Box;
+    tb_n  as i64;
     e     as *style.Engine;
     trans as *Trans;
     n     as i64;
@@ -473,6 +477,36 @@ fn _floor(x as f64) as f64 {
     return t;
 }
 
+fn _tb_add(a as *Anim, b as *bx.Box, pseudo as i64) as void {
+    if (b == null || pseudo != 0 || a.tb_n < 0) { a.t_only = 0; return; }
+    let is i64 as i with mut = 0;
+    while (i < a.tb_n) { if (a.tb[i] == b) { return; } i = i + 1; }
+    if (a.tb_n == 16) { a.t_only = 0; a.tb_n = 0 - 1; return; }
+    a.tb[a.tb_n] = b;
+    a.tb_n = a.tb_n + 1;
+}
+// Whether all that keyframes animate is transform.
+fn _kf_transform_only(kf as *sh.Keyframes) as i64 {
+    let is *sh.Frame as f with mut = kf.first;
+    while (f != null) {
+        let is i64 as i with mut = 0;
+        while (i < f.decls.n) {
+            let is i64 as p = f.decls.d[i].prop;
+            if (p != pr.P_TRANSFORM && _animatable(p) == 1) { return 0; }
+            i = i + 1;
+        }
+        f = f.next;
+    }
+    return 1;
+}
+// The boxes the last tick changed the transform of, and nothing else: how many, or -1 when it
+// changed something else.
+fn transformed(a as *Anim) as i64 {
+    if (a.t_only == 0 || a.tb_n < 0) { return 0 - 1; }
+    return a.tb_n;
+}
+fn transformed_box(a as *Anim, i as i64) as *bx.Box { return a.tb[i]; }
+
 fn _run_tick(a as *Anim, r as *Run) as void {
     let is f64 as el = cast(f64, a.now - r.t0) - r.delay;
     if (el < 0.0) {
@@ -780,11 +814,15 @@ fn tick(a as *Anim, now as i64) as void {
     if (a.holding == 0) { arena.free(&a.frame); }
     a.full = 0;
     a.empty = 1;
+    a.t_only = 1;
+    a.tb_n = 0;
     // Everything is written before anything is measured: a style may still hold a value
     // from the frame just freed until its own transition gets to it.
     let is i64 as i with mut = 0;
     while (i < a.n) {
         let is *Trans as t = &a.trans[i];
+        if (t.prop != pr.P_TRANSFORM) { a.t_only = 0; }
+        _tb_add(a, t.box, t.pseudo);
         let is f64 as u with mut = 0.0;
         if (now >= t.t0 + t.dur) { u = 1.0; }
         else if (now > t.t0) { u = v.ease_at(&t.ease, cast(f64, now - t.t0) / cast(f64, t.dur)); }
@@ -801,7 +839,11 @@ fn tick(a as *Anim, now as i64) as void {
     let is *Run as r with mut = a.runs;
     while (r != null) {
         let is i64 as was_done = r.done;
-        if (was_done == 0) { _run_tick(a, r); }
+        if (was_done == 0) {
+            if (_kf_transform_only(r.kf) == 0) { a.t_only = 0; }
+            _tb_add(a, r.box, r.pseudo);
+            _run_tick(a, r);
+        }
         r = r.next;
     }
     let is i64 as w with mut = 0;

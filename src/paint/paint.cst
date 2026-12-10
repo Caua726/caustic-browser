@@ -43,7 +43,20 @@ struct Painter {
     owner as *bx.Box;  // the box whose lines are being painted
     inv   as *[6]f64;  // back out of the transform everything now is under
     total as *f64;     // and that transform, null for none
+    mv_cur as i64;     // the outermost transform's place in c.mv, -1 when it has none
 }
+
+// A transform the last painting wrote with nothing around it transformed or clipped: its matrix,
+// what is hit under it is tested through inv, and nothing under it is transformed again.
+struct MovedRec {
+    b      as *bx.Box;
+    at     as i64;      // its MOVED in the list
+    mx     as *f64;
+    total  as *f64;
+    inv    as *f64;
+    nested as i64;
+}
+let is i64 as MV_MOST with imut = 32;
 
 struct StackItem {
     b    as *bx.Box;
@@ -1393,6 +1406,7 @@ struct _Clip {
 }
 
 struct _Moved {
+    mv_cur as i64;
     inv   as *[6]f64;
     total as *f64;
     clip  as _Clip;
@@ -1548,6 +1562,40 @@ fn box_matrix(e as *style.Engine, b as *bx.Box, out as *f64) as void {
     tr.mul(out, cast(*f64, &back), out);
 }
 
+fn _mv_at(c as *bx.Ctx, i as i64) as *MovedRec { return cast(*MovedRec, cast(i64, c.mv) + i * sizeof(MovedRec)); }
+
+// A frame that changed only b's transform, written into the list the last painting made instead
+// of painting it all again: 1, or 0 when that cannot be done and it has to be painted.
+let is i64 as _patched with mut = 0;
+fn patched() as i64 { return _patched; }
+fn patch_moved(c as *bx.Ctx, l as *dl.List, b as *bx.Box) as i64 {
+    if (style.slow() == 1 || cast(i64, c.mvl) != cast(i64, l) || _has_transform(b) == 0) { return 0; }
+    let is i64 as i with mut = 0;
+    while (i < c.mvn) {
+        let is *MovedRec as r = _mv_at(c, i);
+        if (r.b == b) {
+            if (r.nested == 1 || r.at >= dl.count(l)) { return 0; }
+            let is *dl.Cmd as cm = dl.at(l, r.at);
+            if (cm.kind != dl.MOVED || cast(i64, cm.m) != cast(i64, r.mx)) { return 0; }
+            let is [6]f64 as m with mut;
+            box_matrix(c.e, b, cast(*f64, &m));
+            let is [6]f64 as iv with mut;
+            if (tr.invert(cast(*f64, &m), cast(*f64, &iv)) == 0) { return 0; }
+            let is i64 as k with mut = 0;
+            while (k < 6) {
+                r.mx[k] = m[k];
+                r.total[k] = m[k];
+                r.inv[k] = iv[k];
+                k = k + 1;
+            }
+            _patched = _patched + 1;
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
 // A rectangle under a matrix: the box around where its corners land.
 fn _map_box(mx as *f64, x0 as f64, y0 as f64, x1 as f64, y1 as f64, out as *_Clip) as void {
     let is f64 as ax = mx[0] * x0;
@@ -1570,6 +1618,10 @@ fn _moved_on(p as *Painter, b as *bx.Box, saved as *_Moved) as void {
     _matrix(p, b, mx);
     let is *dl.Cmd as c = dl.moved(p.l, b.ax, b.ay, bx.border_w(b), bx.border_h(b), mx);
     if (c != null) { c.fixed = p.fixed; }
+    let is i64 as outer = cast(i64, p.total == null);
+    let is i64 as unclipped = cast(i64, p.cx1 - p.cx0 >= 1000000000.0);
+    saved.mv_cur = p.mv_cur;
+    if (outer == 0 && p.mv_cur >= 0) { _mv_at(p.c, p.mv_cur).nested = 1; }
     saved.inv = p.inv;
     saved.total = p.total;
     saved.clip.x0 = p.cx0;
@@ -1590,6 +1642,21 @@ fn _moved_on(p as *Painter, b as *bx.Box, saved as *_Moved) as void {
         return;
     }
     p.inv = cast(*[6]f64, inv);
+    if (outer == 1) {
+        p.mv_cur = 0 - 1;
+        if (unclipped == 1 && c != null && p.c.mvn < MV_MOST && style.slow() == 0) {
+            if (cast(i64, p.c.mv) == 0) { p.c.mv = arena.alloc(p.c.a, MV_MOST * sizeof(MovedRec)); }
+            let is *MovedRec as r = _mv_at(p.c, p.c.mvn);
+            r.b = b;
+            r.at = dl.count(p.l) - 1;
+            r.mx = mx;
+            r.total = total;
+            r.inv = inv;
+            r.nested = 0;
+            p.mv_cur = p.c.mvn;
+            p.c.mvn = p.c.mvn + 1;
+        }
+    }
     // A clip from outside it holds in the coordinates of the page, and from here the hit
     // is tested in its own. The box around it is near enough, and far enough at a turn.
     if (p.cx1 - p.cx0 < 1000000000.0) {
@@ -1606,6 +1673,7 @@ fn _moved_on(p as *Painter, b as *bx.Box, saved as *_Moved) as void {
 
 fn _moved_off(p as *Painter, saved as *_Moved) as void {
     dl.unmoved(p.l);
+    p.mv_cur = saved.mv_cur;
     p.inv = saved.inv;
     p.total = saved.total;
     p.cx0 = saved.clip.x0;
@@ -1724,7 +1792,11 @@ fn paint(c as *bx.Ctx, root as *bx.Box, l as *dl.List, w as f64, h as f64, tmp a
     pn.owner = root;
     pn.inv = cast(*[6]f64, 0);
     pn.total = cast(*f64, 0);
+    pn.mv_cur = 0 - 1;
     c.nhits = 0;
+    c.mvn = 0;
+    c.mv = cast(*u8, 0);
+    c.mvl = cast(*u8, l);
     dl.clear(l);
     _canvas(&pn, root, w, h);
     _context(&pn, root, 1.0);
