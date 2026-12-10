@@ -8,6 +8,7 @@
 // the last page's pictures are not what they are waiting for.
 
 use "std/mem.cst" as mem;
+use "std/env.cst" as env;
 use "std/sync.cst" as sync;
 use "std/thread.cst" as thread;
 use "./net.cst" as net;
@@ -47,6 +48,7 @@ struct Job {
     referer as [MAX_URL]u8;
     // Who is asking and for what, for the request's headers.
     dest    as i64;
+    kept_mode as i64;
     by_user as i64;
     from    as [MAX_URL]u8;
     head    as [HEAD_MAX]u8;
@@ -99,6 +101,9 @@ let is i64 as MODE_MEDIA with imut = 3;
 let is i64 as next_media with mut = 0;
 let is i64 as MODE_SAME_ORIGIN with imut = 2;
 let is i64 as next_dest with mut = 0;
+// For the next request alone: 1 going back or forward to it (an answer kept past its age will do),
+// 2 loading it again (nothing kept will).
+let is i64 as next_kept_mode with mut = 0;
 let is i64 as next_user with mut = 0;
 let is *u8 as next_from with mut = cast(*u8, 0);
 
@@ -591,6 +596,143 @@ fn _script_request(f as *u8, j as *Job) as void {
 }
 
 let is sync.Mutex as _lock with mut;
+
+// --- Answers kept for as long as they say they stay good (Cache-Control: max-age) ---
+//
+// Only a plain GET that came from where it was asked, whole and 200, with nothing that makes it
+// vary or sets a cookie (net._freshness). Up to KEPT_MOST bytes, the one used longest ago going
+// first; past its age it is asked for again.
+struct Kept {
+    used   as i64;
+    url    as *u8;
+    un     as i64;
+    data   as *u8;
+    len    as i64;
+    until  as i64;
+    last   as i64;
+    ctype  as [128]u8;
+    xfo    as [32]u8;
+    fa     as [256]u8;
+}
+let is i64 as KEPT_N with imut = 256;
+let is i64 as KEPT_MOST with imut = 67108864;
+let is i64 as KEPT_ONE with imut = 8388608;
+let is [256]Kept as _kept with mut;
+let is i64 as _kept_bytes with mut = 0;
+let is i64 as _kept_clock with mut = 0;
+let is i64 as _kept_hits with mut = 0;
+let is i64 as _kept_off with mut = 0 - 1;
+let is sync.Mutex as _kept_lock with mut;
+fn kept_hits() as i64 { return _kept_hits; }
+fn _now_ms() as i64 {
+    let is [2]i64 as ts with mut;
+    syscall(228, 1, &ts);
+    return ts[0] * 1000 + ts[1] / 1000000;
+}
+fn _kept_on() as i64 {
+    if (_kept_off < 0) { _kept_off = cast(i64, env.getenv("CAUSTIC_SLOW") != null || env.getenv("CAUSTIC_NO_CACHE") != null); }
+    return cast(i64, _kept_off == 0);
+}
+fn _ulen(u as *u8) as i64 {
+    let is i64 as n with mut = 0;
+    while (u[n] != 0) { n = n + 1; }
+    return n;
+}
+fn _kept_drop(k as *Kept) as void {
+    mem.core.munmap(k.url, k.un + 1);
+    mem.core.munmap(k.data, k.len + 1);
+    _kept_bytes = _kept_bytes - k.len;
+    k.used = 0;
+}
+fn _kept_take(j as *Job) as i64 {
+    if (_kept_on() == 0 || j.kept_mode == 2) { return 0; }
+    let is *u8 as u = cast(*u8, &j.url);
+    let is i64 as un = _ulen(u);
+    let is i64 as now = _now_ms();
+    let is i64 as got with mut = 0;
+    sync.mutex_lock(&_kept_lock);
+    let is i64 as i with mut = 0;
+    while (i < KEPT_N && got == 0) {
+        let is *Kept as k = &_kept[i];
+        if (k.used == 1 && k.un == un && _same_bytes(k.url, u, un) == 1) {
+            if (k.until <= now && j.kept_mode != 1) { }
+            else {
+                net._init(&j.r, u);
+                let is *u8 as d = mem.core.mmap_anon(k.len + 1);
+                let is i64 as dv = cast(i64, d);
+                if (dv != 0 && dv != 0 - 1) {
+                    mem.core.memcpy(d, k.data, k.len);
+                    j.r.data = d;
+                    j.r.len = k.len;
+                    j.r.cap = k.len + 1;
+                    j.r.status = 200;
+                    _copy(cast(*u8, &j.r.ctype), 128, cast(*u8, &k.ctype));
+                    _copy(cast(*u8, &j.r.xfo), 32, cast(*u8, &k.xfo));
+                    _copy(cast(*u8, &j.r.fa), 256, cast(*u8, &k.fa));
+                    _copy(cast(*u8, &j.r.final), net.MAX_URL, u);
+                    _kept_clock = _kept_clock + 1;
+                    k.last = _kept_clock;
+                    _kept_hits = _kept_hits + 1;
+                    got = 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    sync.mutex_unlock(&_kept_lock);
+    return got;
+}
+fn _kept_put(j as *Job) as void {
+    if (_kept_on() == 0 || j.r.fresh_s < 0 || j.r.len <= 0 || j.r.len > KEPT_ONE) { return; }
+    // Kept past its age only as a document, for going back to it.
+    if (j.r.fresh_s == 0 && j.dest != D_DOCUMENT) { return; }
+    let is *u8 as u = cast(*u8, &j.url);
+    let is i64 as un = _ulen(u);
+    // Only what came from where it was asked: a redirect has its own say about being kept.
+    if (_same_c(u, cast(*u8, &j.r.final)) == 0) { return; }
+    sync.mutex_lock(&_kept_lock);
+    let is i64 as i with mut = 0;
+    while (i < KEPT_N) {
+        let is *Kept as k = &_kept[i];
+        if (k.used == 1 && k.un == un && _same_bytes(k.url, u, un) == 1) { _kept_drop(k); }
+        i = i + 1;
+    }
+    let is *Kept as slot with mut = cast(*Kept, 0);
+    while (slot == null) {
+        let is *Kept as oldest with mut = cast(*Kept, 0);
+        i = 0;
+        while (i < KEPT_N) {
+            let is *Kept as k = &_kept[i];
+            if (k.used == 0) { if (slot == null) { slot = k; } }
+            else if (oldest == null || k.last < oldest.last) { oldest = k; }
+            i = i + 1;
+        }
+        if (slot != null && _kept_bytes + j.r.len > KEPT_MOST && oldest != null) { _kept_drop(oldest); slot = cast(*Kept, 0); }
+        else if (slot == null && oldest != null) { _kept_drop(oldest); }
+        else if (slot == null) { sync.mutex_unlock(&_kept_lock); return; }
+    }
+    let is *u8 as cu = mem.core.mmap_anon(un + 1);
+    let is *u8 as cd = mem.core.mmap_anon(j.r.len + 1);
+    if (cast(i64, cu) == 0 || cast(i64, cu) == 0 - 1 || cast(i64, cd) == 0 || cast(i64, cd) == 0 - 1) {
+        sync.mutex_unlock(&_kept_lock);
+        return;
+    }
+    mem.core.memcpy(cu, u, un);
+    mem.core.memcpy(cd, j.r.data, j.r.len);
+    slot.url = cu;
+    slot.un = un;
+    slot.data = cd;
+    slot.len = j.r.len;
+    slot.until = _now_ms() + j.r.fresh_s * 1000;
+    _kept_clock = _kept_clock + 1;
+    slot.last = _kept_clock;
+    _copy(cast(*u8, &slot.ctype), 128, cast(*u8, &j.r.ctype));
+    _copy(cast(*u8, &slot.xfo), 32, cast(*u8, &j.r.xfo));
+    _copy(cast(*u8, &slot.fa), 256, cast(*u8, &j.r.fa));
+    slot.used = 1;
+    _kept_bytes = _kept_bytes + j.r.len;
+    sync.mutex_unlock(&_kept_lock);
+}
 let is *Job as _head with mut = cast(*Job, 0);
 let is *Job as _tail with mut = cast(*Job, 0);
 let is *Job as _done with mut = cast(*Job, 0);
@@ -652,7 +794,12 @@ fn _worker(arg as i64) as i64 {
             if (j.has_ref == 1) { referer = cast(*u8, &j.referer); }
             j.ok = cast(i64, net.post(f, u, cast(*u8, &j.ctype), j.body, j.body_n, cast(*u8, &j.origin), referer, &j.r) == 0);
         } else {
-            j.ok = cast(i64, net.get(f, u, &j.r) == 0);
+            // Kept from an earlier answer that said it stays good this long: not asked again.
+            if (_kept_take(j) == 1) { j.ok = 1; }
+            else {
+                j.ok = cast(i64, net.get(f, u, &j.r) == 0);
+                if (j.ok == 1) { _kept_put(j); }
+            }
             if (j.ok == 1 && j.is_font == 1) { net.unwrap_font(&j.r); }
             if (j.ok == 1 && j.is_image == 1 && j.r.status >= 200 && j.r.status < 300 && j.r.len > 0) {
                 j.dimg_ok = image.decode(j.r.data, j.r.len, &j.dimg);
@@ -703,6 +850,8 @@ fn _make(owner as *u8, era as i64, tag as i64, data as *u8, u as *u8) as *Job {
     j.dimg_ok = 0 - 1;
     _copy(cast(*u8, &j.url), MAX_URL, u);
     j.dest = next_dest;
+    j.kept_mode = next_kept_mode;
+    next_kept_mode = 0;
     j.by_user = next_user;
     if (cast(i64, next_from) != 0) { _copy(cast(*u8, &j.from), MAX_URL, next_from); }
     next_dest = 0;
