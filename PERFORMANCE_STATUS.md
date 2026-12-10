@@ -44,8 +44,8 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 | ID | Subtask | Status | Evidence / next step |
 |---|---|---|---|
 | F3.1 | Per-document `saw_has` | VERIFIED_DONE | `Engine.has_has` per document, set in `_index`; `has.html` then `state.html` proves a `:has()` page no longer forces full restyle on the next. `cc4d68e`. |
-| F3.2 | Targeted `:has` invalidation/memoization | TODO | VERIFIED_PRESENT: `_has_one`/`_one_below` `src/css/style.cst:412-445`, `_match_simple` `:462`. |
-| F3.3 | Container-query cache and one stable round | VERIFIED_DONE | `_container_holds` notes each (query, container) answer once per full styling (`_cq_*`, 4096, reset in `style_document`; container pages always restyle fully). After a layout, the round loop restyles and lays out again only if `note_containers` saw a size change AND `style.cq_same()` finds an answer that differs (the only layout input styles read; no cq units exist). Oscillating cases keep the 3-round bound. `tests/check/cq.html` (width queries + a named container; content added 5 times): layouts 9 → 5; list same as the slow path. F3-cq. |
+| F3.2 | Targeted `:has` invalidation/memoization | PARTIAL | Memoization done (see F13.2). Not done: targeted invalidation — a page with any `:has()` still restyles fully on every change (`_has_has` in `_style_again`); needs reverse `:has` dependency tracking (which ancestors' answers a changed subtree can flip). F13-has. |
+| F3.3 | Container-query cache and one stable round | VERIFIED_DONE | `_container_holds` notes each (query, container) answer once per full styling (`_cq_*`, 4096, reset in `style_document`; container pages always restyle fully). After a layout, the round loop restyles and lays out again only if `note_containers` saw a size change AND `style.cq_same()` finds an answer that differs (the only layout input styles read; no cq units exist). Oscillating cases keep the 3-round bound. `tests/check/cq.html` (width queries + a named container; content added 5 times): layouts 9 → 5; list same as the slow path. `08f343f`. |
 
 ## F4 — whole-document list and hit list
 
@@ -129,7 +129,7 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 | ID | Subtask | Status | Evidence / next step |
 |---|---|---|---|
 | F13.1 | Sibling position cache | VERIFIED_DONE | `_position` reads the previous sibling's cached place (`Node.nth_pos/nth_tpos`, parent `kids`, keyed by `dom.tree_gen`); `tests/check/nth.html` 300 items: sibling walks 1200→1 (`CAUSTIC_SLOW=1` A/B), odd/even/last right before and after inserting first. Last-of-type still walks. `e667616`. |
-| F13.2 | `:has` memoization/bottom-up | TODO | UNCHANGED_SINCE_AUDIT: `_has_one` `:426`. |
+| F13.2 | `:has` memoization/bottom-up | VERIFIED_DONE | `_one_below` (descendant `:has()`) keeps each (element, relative selector) answer for the rest of the styling pass (direct-mapped 16384, stamped with `_pass`, only while `_styling` — set inside `style_document`/`style_touched`, so `matches()`/qSA outside styling never read it). `tests/check/hasdeep.html` (150-deep chain under `div:has(.x)`, plus `:has(> )`, `:has(+ )`): subtrees looked under 11,326 → 151; list identical to the slow restyle. F13-has. |
 | F13.3 | Attribute/state buckets | VERIFIED_DONE | `_index` puts a rule whose rightmost compound names no id/class/type but an attribute into `abuckets` (256, by the attribute name without case, `_ahash`); `_try_attrs` tries the buckets of the element's own attributes (all of them in slow mode, as the universal list did). Operators/flags still checked by `_match_from`; cascade order comes from `_cascades_before` (seq), not from the order found. State-only compounds stay in `e.dynamic`. `tests/check/attrs.html` (500 `[data-aN]` + `[x i]`, `[hidden]`, `[title~=]`, 2000 elements): full restyle tries 1,022,415 → 15,674; display list identical to the slow restyle. `12ea8ea`. |
 
 ## F14 — text

@@ -699,16 +699,37 @@ fn _any_in_list(n as *dom.Node, l0 as *sh.Selector) as i64 {
     return 0;
 }
 
+// What :has() found under an element, kept for the rest of a styling, when nothing can change:
+// div:has(.x) asked of every div of a deep page went through each one's whole subtree.
+let is i64 as HAS_MEMO with imut = 16384;
+let is [16384]i64 as _hm_n with mut;
+let is [16384]i64 as _hm_s with mut;
+let is [16384]i64 as _hm_pass with mut;
+let is [16384]i64 as _hm_ans with mut;
+let is i64 as _styling with mut = 0;
+let is i64 as _below_walks with mut = 0;
+fn below_walks() as i64 { return _below_walks; }
 fn _one_below(n as *dom.Node, s as *sh.Selector, depth as i64) as i64 {
     if (depth > MAX_DEPTH) { return 0; }
+    let is i64 as memo = cast(i64, _styling == 1 && slow() == 0);
+    let is i64 as at = (((cast(i64, n) >> 4) * 40503) ^ (cast(i64, s) >> 4)) & (HAS_MEMO - 1);
+    if (memo == 1 && _hm_pass[at] == _pass && _hm_n[at] == cast(i64, n) && _hm_s[at] == cast(i64, s)) { return _hm_ans[at]; }
+    _below_walks = _below_walks + 1;
+    let is i64 as found with mut = 0;
     let is *dom.Node as c with mut = n.first;
-    while (c != null) {
+    while (c != null && found == 0) {
         if (c.kind == dom.ELEMENT) {
-            if (_match_from(c, s.right) == 1 || _one_below(c, s, depth + 1) == 1) { return 1; }
+            if (_match_from(c, s.right) == 1 || _one_below(c, s, depth + 1) == 1) { found = 1; }
         }
         c = c.next;
     }
-    return 0;
+    if (memo == 1) {
+        _hm_n[at] = cast(i64, n);
+        _hm_s[at] = cast(i64, s);
+        _hm_pass[at] = _pass;
+        _hm_ans[at] = found;
+    }
+    return found;
 }
 
 // A relative selector from n. One with more compounds after its combinator is only looked
@@ -2001,11 +2022,13 @@ fn style_document(e as *Engine, d as *dom.Document, vw as f64, vh as f64) as voi
     e.era = _eras;
     shadow.slots_refresh(d);
     _clear(d.node.first, e.era_was, 0);
+    _styling = 1;
     let is *dom.Node as c with mut = d.node.first;
     while (c != null) {
         if (c.kind == dom.ELEMENT) { _walk(e, c, cast(*Style, 0), 0); }
         c = c.next;
     }
+    _styling = 0;
 }
 
 // Styles from before: a part of the tree that has become display: none must not keep
@@ -2042,11 +2065,13 @@ fn style_touched(e as *Engine, d as *dom.Document) as void {
     shadow.slots_refresh(d);
     // Only what is styled again needs its style from before, and that is kept on the way down.
     if (slow() == 1) { _age(d.node.first, e.era, 0); }
+    _styling = 1;
     let is *dom.Node as c with mut = d.node.first;
     while (c != null) {
         if (c.kind == dom.ELEMENT && c.sd != 0) { _walk_touched(e, c, cast(*Style, 0), 0); }
         c = c.next;
     }
+    _styling = 0;
     d.node.sd = 0;
 }
 fn _age(first as *dom.Node, era as i64, depth as i64) as void {
