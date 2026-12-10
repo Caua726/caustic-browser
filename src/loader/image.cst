@@ -89,6 +89,9 @@ fn unlock() as void { sync.mutex_unlock(&_codec); }
 
 // len bytes into im. 1, or 0 when they are not an image this can read.
 fn decode(data as *u8, len as i64, im as *dl.Image) as i64 {
+    im.src = cast(*u8, 0);
+    im.src_n = 0;
+    im.src_tag = 0;
     lock();
     _decodes = _decodes + 1;
     let is i64 as r = _decode(data, len, im);
@@ -160,7 +163,51 @@ fn _decode(data as *u8, len as i64, im as *dl.Image) as i64 {
     return 1;
 }
 
+// A still picture that is big in memory and small in its file keeps its file, so that its pixels
+// can go once the card has them (let_go). What it takes in memory is what its file does.
+let is i64 as SRC_TAG with imut = 1592745521;
+let is i64 as KEEP_FROM with imut = 262144;
+let is i64 as _let_go with mut = 0;
+let is i64 as _made_again with mut = 0;
+fn let_go_bytes() as i64 { return _let_go; }
+fn made_again() as i64 { return _made_again; }
+fn keep_file(im as *dl.Image, data as *u8, len as i64) as void {
+    if (cast(i64, im.anim) != 0 || im.live != 0 || im.pixels == null) { return; }
+    let is i64 as bytes = im.width * im.height * 4;
+    if (bytes < KEEP_FROM || len * 2 > bytes) { return; }
+    let is *u8 as f = mem.core.mmap_anon(len);
+    let is i64 as fv = cast(i64, f);
+    if (fv == 0 || fv == 0 - 1) { return; }
+    mem.core.memcpy(f, data, len);
+    im.src = f;
+    im.src_n = len;
+    im.src_tag = SRC_TAG;
+}
+// Its pixels, once the card has them, are let go of when it keeps its file.
+fn let_go(im as *dl.Image) as void {
+    if (im.src_tag != SRC_TAG || im.pixels == null || cast(i64, im.anim) != 0 || im.live != 0) { return; }
+    mem.core.munmap(im.pixels, im.width * im.height * 4);
+    _let_go = _let_go + im.width * im.height * 4;
+    im.pixels = cast(*u8, 0);
+}
+// Its pixels, made again from its file if they were let go of.
+fn pixels_of(im as *dl.Image) as *u8 {
+    if (im.pixels != null || im.src_tag != SRC_TAG) { return im.pixels; }
+    let is dl.Image as t with mut;
+    t.anim = cast(*u8, 0);
+    t.live = 0;
+    if (decode(im.src, im.src_n, &t) == 1 && t.width == im.width && t.height == im.height && cast(i64, t.anim) == 0) {
+        im.pixels = t.pixels;
+        _made_again = _made_again + 1;
+    } else if (t.pixels != null && cast(i64, t.anim) == 0) {
+        mem.core.munmap(t.pixels, t.width * t.height * 4);
+    }
+    return im.pixels;
+}
 fn free(im as *dl.Image) as void {
+    if (im.src_tag == SRC_TAG && im.src != null) { mem.core.munmap(im.src, im.src_n); }
+    im.src_tag = 0;
+    im.src = cast(*u8, 0);
     if (cast(i64, im.anim) != 0) {
         gif.gif_anim_free(cast(*gif.GifAnim, im.anim));
         mem.core.munmap(im.anim, sizeof(gif.GifAnim));
