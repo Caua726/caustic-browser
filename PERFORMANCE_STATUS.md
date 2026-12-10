@@ -122,7 +122,7 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 | F12.1 | Pseudo-element gating/index | VERIFIED_DONE | Pseudo-element index `pbuckets`/`puniversal` + `_try_names`; check: pseudo tries 234→2 per full restyle. `cc4d68e`. |
 | F12.2 | Transition/animation document flags | VERIFIED_DONE | `_may_transition` gate in `_element_trans`; check: transition scans 15→0. `cc4d68e`. |
 | F12.3 | Inline-style parse cache | VERIFIED_DONE | Parsed style attribute kept on the node (`inl_*`) for the same bytes, base and style-arena era; `nth.html` hover reuses it, a changed attribute is parsed again. `e667616`. |
-| F12.4 | `_age`/`after_restyle` limited to dirty subtrees | PARTIAL | `_age` removed from incremental restyle (old style kept on the way down in `_walk_touched`; `styled_at`/`style.pass()` lets anim keep transitions of untouched elements, regression check "which goes on while something else is hovered"). `anim.after_restyle` still walks the whole document. `cc4d68e`. |
+| F12.4 | `_age`/`after_restyle` limited to dirty subtrees | VERIFIED_DONE | `_age` half: see `cc4d68e`. `anim.after_restyle` half: after a partial restyle, `after_restyle_part` looks only at the elements `style_touched` went over (`style.touched_*`), plus those with a run or a transition, in document order (`_in_order`), each only if the whole-document walk would reach it (`_reached`); shadow trees or >4096 elements fall back to the full walk. `tests/check/animpart.html` (3 runs, a hover transition, 400 elements): 4 elements looked at vs 409, same runs and transitions as the old walk. F12-an. |
 
 ## F13 — selector matching
 

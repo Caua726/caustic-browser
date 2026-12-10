@@ -513,33 +513,132 @@ fn _directed(r as *Run, whole as f64, frac as f64) as f64 {
 
 // --- After a restyle ---
 
+// What one element runs and what its change starts. The style it has, or none.
+let is i64 as _anim_visits with mut = 0;
+fn visits() as i64 { return _anim_visits; }
+fn runs_n(a as *Anim) as i64 {
+    let is i64 as k with mut = 0;
+    let is *Run as r with mut = a.runs;
+    while (r != null) { k = k + 1; r = r.next; }
+    return k;
+}
+fn trans_n(a as *Anim) as i64 { return a.n; }
+fn _one(a as *Anim, n as *dom.Node) as *style.Style {
+    _anim_visits = _anim_visits + 1;
+    let is *style.Style as ns = style.of(n);
+    let is *style.Style as os with mut = cast(*style.Style, n.old_style);
+    n.old_style = cast(*u8, 0);
+    // Not styled this time, it has the style it had: what is running on it goes on.
+    if (os == null && n.styled_at != style.pass()) { os = ns; }
+    if (ns != null) {
+        let is i64 as has_run = cast(i64, ns.v.i[pr.P_ANIMATION_NAME] != pr.K_NONE);
+        if (has_run == 0) { n.anim_name = cast(*u8, 0); }
+        _element_run(a, n, ns, 0);
+        _element_trans(a, n, 0, ns, os);
+        if (ns.before != null) {
+            _element_run(a, n, ns.before, 1);
+            if (os != null) { _element_trans(a, n, 1, ns.before, os.before); }
+        }
+        if (ns.after != null) {
+            _element_run(a, n, ns.after, 2);
+            if (os != null) { _element_trans(a, n, 2, ns.after, os.after); }
+        }
+    }
+    return ns;
+}
 fn _walk(a as *Anim, first as *dom.Node, depth as i64) as void {
     if (depth > MAX_DEPTH) { return; }
     let is *dom.Node as n with mut = first;
     while (n != null) {
         if (n.kind == dom.ELEMENT) {
-            let is *style.Style as ns = style.of(n);
-            let is *style.Style as os with mut = cast(*style.Style, n.old_style);
-            n.old_style = cast(*u8, 0);
-            // Not styled this time, it has the style it had: what is running on it goes on.
-            if (os == null && n.styled_at != style.pass()) { os = ns; }
-            if (ns != null) {
-                let is i64 as has_run = cast(i64, ns.v.i[pr.P_ANIMATION_NAME] != pr.K_NONE);
-                if (has_run == 0) { n.anim_name = cast(*u8, 0); }
-                _element_run(a, n, ns, 0);
-                _element_trans(a, n, 0, ns, os);
-                if (ns.before != null) {
-                    _element_run(a, n, ns.before, 1);
-                    if (os != null) { _element_trans(a, n, 1, ns.before, os.before); }
-                }
-                if (ns.after != null) {
-                    _element_run(a, n, ns.after, 2);
-                    if (os != null) { _element_trans(a, n, 2, ns.after, os.after); }
-                }
-                _walk(a, dom.flat_first(n), depth + 1);
-            }
+            if (_one(a, n) != null) { _walk(a, dom.flat_first(n), depth + 1); }
         }
         n = dom.flat_next(n);
+    }
+}
+// Whether the walk over everything would reach n: every element above it styled, up to the
+// document. -1 when a shadow tree is on the way, where the walk goes by what shows, not by parents.
+fn _reached(n as *dom.Node) as i64 {
+    if (n.shadow != null) { return 0 - 1; }
+    let is *dom.Node as p with mut = n.parent;
+    while (p != null && p.kind == dom.ELEMENT) {
+        if (p.shadow != null) { return 0 - 1; }
+        if (style.of(p) == null) { return 0; }
+        p = p.parent;
+    }
+    if (p == null) { return 0; }
+    if (p.kind == dom.DOCUMENT) { return 1; }
+    return 0 - 1;
+}
+let is [4096]*dom.Node as _cand with mut;
+let is i64 as _cand_n with mut = 0;
+fn _cand_add(n as *dom.Node) as i64 {
+    if (n.anim_seen == _round_mark) { return 1; }
+    if (_cand_n >= 4096) { return 0; }
+    n.anim_seen = _round_mark;
+    _cand[_cand_n] = n;
+    _cand_n = _cand_n + 1;
+    return 1;
+}
+let is i64 as _round_mark with mut = 0;
+// After a part was styled: only what it went over, and what already ran or moved, is looked at;
+// what the walk over everything would have found anywhere else is what it found the last time.
+// Falls back on that walk when the part is too big or a shadow tree is in the way.
+fn after_restyle_part(a as *Anim, d as *dom.Document, now as i64) as void {
+    if (style.slow() == 1 || style.touched_n() > 4096) { after_restyle(a, d, now); return; }
+    _round_mark = _round_mark + 1;
+    _cand_n = 0;
+    let is i64 as ok with mut = 1;
+    let is i64 as i with mut = 0;
+    while (i < style.touched_n() && ok == 1) { ok = _cand_add(style.touched_at(i)); i = i + 1; }
+    let is *Run as r with mut = a.runs;
+    while (r != null && ok == 1) { ok = _cand_add(r.node); r = r.next; }
+    i = 0;
+    while (i < a.n && ok == 1) { ok = _cand_add(a.trans[i].node); i = i + 1; }
+    i = 0;
+    while (i < _cand_n && ok == 1) {
+        if (_reached(_cand[i]) < 0) { ok = 0; }
+        i = i + 1;
+    }
+    if (ok == 0) { after_restyle(a, d, now); return; }
+    a.now = now;
+    a.round = a.round + 1;
+    a.runs = cast(*Run, 0);
+    // In the order the walk over everything meets them, so that runs list the same way.
+    _in_order(_cand_n);
+    i = 0;
+    while (i < _cand_n) {
+        if (_reached(_cand[i]) == 1) { _one(a, _cand[i]); }
+        i = i + 1;
+    }
+    _after_walk(a, now);
+}
+// Document order: by the path of positions from the root, compared from the top.
+fn _before(x as *dom.Node, y as *dom.Node) as i64 {
+    let is [256]*dom.Node as px;
+    let is [256]*dom.Node as py;
+    let is i64 as nx with mut = 0;
+    let is i64 as ny with mut = 0;
+    let is *dom.Node as t with mut = x;
+    while (t != null && nx < 256) { px[nx] = t; nx = nx + 1; t = t.parent; }
+    t = y;
+    while (t != null && ny < 256) { py[ny] = t; ny = ny + 1; t = t.parent; }
+    // Down from the common root to where they part.
+    while (nx > 0 && ny > 0 && px[nx - 1] == py[ny - 1]) { nx = nx - 1; ny = ny - 1; }
+    if (nx == 0) { return 1; }
+    if (ny == 0) { return 0; }
+    let is *dom.Node as s with mut = px[nx - 1].next;
+    while (s != null) { if (s == py[ny - 1]) { return 1; } s = s.next; }
+    return 0;
+}
+fn _in_order(n as i64) as void {
+    let is i64 as i with mut = 1;
+    while (i < n) {
+        let is *dom.Node as x = _cand[i];
+        let is i64 as j with mut = i - 1;
+        while (j >= 0 && _before(x, _cand[j]) == 1) { _cand[j + 1] = _cand[j]; j = j - 1; }
+        _cand[j + 1] = x;
+        i = i + 1;
     }
 }
 
@@ -551,6 +650,9 @@ fn after_restyle(a as *Anim, d as *dom.Document, now as i64) as void {
     a.round = a.round + 1;
     a.runs = cast(*Run, 0);
     _walk(a, d.node.first, 0);
+    _after_walk(a, now);
+}
+fn _after_walk(a as *Anim, now as i64) as void {
     // A transition whose element has gone, or has stopped asking for it.
     let is i64 as w with mut = 0;
     let is i64 as i with mut = 0;
