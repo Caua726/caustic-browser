@@ -31,6 +31,7 @@ use "../paint/display_list.cst" as dl;
 use "../paint/tile.cst" as tile;
 use "../css/style.cst" as style;
 use "../loader/image.cst" as image;
+use "../paint/shrink.cst" as shrink;
 use "../paint/pixels.cst" as pixels;
 use "../paint/svg.cst" as svg;
 use "std/mem.cst" as mem;
@@ -1615,6 +1616,8 @@ fn _mask_image(svc as *txt.Service, p as *painter.Painter, c as *dl.Cmd, x as f6
     draw2d.image(p.canvas, im.mask_tex, 1, x, y, c.w, c.h, 0.0, 0.0, 1.0, 1.0, _color(c));
 }
 
+let is i64 as _shrunk with mut = 0;
+fn shrunk() as i64 { return _shrunk; }
 fn _image(svc as *txt.Service, p as *painter.Painter, c as *dl.Cmd, x as f64, y as f64) as void {
     if (c.deco == 1) {
         _mask_image(svc, p, c, x, y);
@@ -1628,14 +1631,44 @@ fn _image(svc as *txt.Service, p as *painter.Painter, c as *dl.Cmd, x as f64, y 
             im.tex = 0;
         }
     }
+    // A still picture far bigger than its box goes to the card at twice the box's size; when the
+    // box grows past what that holds, it goes again, bigger.
+    let is i64 as still = cast(i64, im.live == 0 && cast(i64, im.anim) == 0 && style.slow() == 0);
+    let is f64 as sc = draw2d.scale(p.canvas);
+    if (still == 1 && im.tex > 0 && im.tex_w < im.width && cast(i64, svc) != 0 && cast(i64, svc.d) != 0 &&
+        (c.w * sc * 2.0 > cast(f64, im.tex_w) + 1.0 || c.h * sc * 2.0 > cast(f64, im.tex_h) + 1.0)) {
+        texture.destroy(svc.d, im.tex);
+        im.tex = 0;
+    }
     if (im.tex == 0 && cast(i64, svc) != 0 && cast(i64, svc.d) != 0) {
-        let is texture.Desc as td = texture.desc(im.width, im.height, texture.RGBA8, texture.SAMPLED);
+        let is i64 as tw with mut = im.width;
+        let is i64 as th with mut = im.height;
+        if (still == 1 && im.width > 0 && im.height > 0) {
+            let is f64 as rw = c.w * sc * 2.0 / cast(f64, im.width);
+            let is f64 as rh = c.h * sc * 2.0 / cast(f64, im.height);
+            let is f64 as r with mut = rw;
+            if (rh > r) { r = rh; }
+            if (r < 0.5) {
+                tw = cast(i64, cast(f64, im.width) * r) + 1;
+                th = cast(i64, cast(f64, im.height) * r) + 1;
+            }
+        }
+        let is texture.Desc as td = texture.desc(tw, th, texture.RGBA8, texture.SAMPLED);
         im.tex = texture.create(svc.d, &td);
-        im.tex_w = im.width;
-        im.tex_h = im.height;
+        im.tex_w = tw;
+        im.tex_h = th;
         im.rev_up = im.rev;
-        let is *u8 as px = image.pixels_of(im);
-        if (im.tex != 0 && px != null) {
+        let is *u8 as px with mut = image.pixels_of(im);
+        let is *u8 as small with mut = cast(*u8, 0);
+        if (px != null && (tw != im.width || th != im.height)) {
+            small = shrink.shrink(px, im.width, im.height, tw, th);
+            if (small != null) { _shrunk = _shrunk + 1; }
+        }
+        if (im.tex != 0 && small != null) {
+            texture.upload(svc.d, im.tex, small, tw * th * 4);
+            mem.core.munmap(small, tw * th * 4);
+            if (style.slow() == 0) { image.let_go(im); }
+        } else if (im.tex != 0 && px != null && tw == im.width && th == im.height) {
             texture.upload(svc.d, im.tex, px, im.width * im.height * 4);
             // On the card now: what it was decoded to can go, while its file is kept.
             if (style.slow() == 0) { image.let_go(im); }
