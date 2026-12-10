@@ -19,6 +19,7 @@ let is i64 as SK_CONT with imut = 3;
 let is i64 as SK_BYTES with imut = 4;
 struct Seg { kind as i64; size as i64; head as i64; marked as i64; nsegs as i64; next as i64; dirty as i64; }
 
+let is i64 as heap_raw with mut = 0;
 let is i64 as heap_lo with mut = 0;
 let is i64 as heap_hi with mut = 0;
 let is i64 as heap_next with mut = 0;
@@ -55,6 +56,7 @@ fn os_map(n as i64) as i64 {
 fn gc_init() as void {
     // Reserved, not committed: only what is touched costs anything.
     let is i64 as raw = syscall(9, 0, HEAP_SPAN + SEG, 3, 16418, -1, 0);
+    heap_raw = raw;
     heap_lo = (raw + SEG - 1) & (0 - SEG);
     heap_hi = heap_lo + HEAP_SPAN;
     let is i64 as nseg = HEAP_SPAN / SEG;
@@ -75,6 +77,33 @@ fn gc_init() as void {
     }
     mstack_cap = 262144;
     mstack = cast(*i64, os_map(mstack_cap * 16));
+}
+// The page this runtime ran is gone and nothing will call it again: its heap and the tables that
+// describe it, given back. The host unmaps the code after this returns.
+fn js_retire() as void {
+    if (heap_raw == 0) { return; }
+    let is i64 as nseg = HEAP_SPAN / SEG;
+    syscall(11, heap_raw, HEAP_SPAN + SEG);
+    // The tables beside it, each at the size it has now (what they grew from was given back then).
+    if (wrap_tab != 0) { syscall(11, wrap_tab, wrap_sz * 16); }
+    if (tr_tab != 0) { syscall(11, tr_tab, tr_size * 8); }
+    if (cast(i64, rt_x) != 0) { syscall(11, cast(i64, rt_x), rt_x_cap * 8); }
+    if (nm_tab != 0) { syscall(11, nm_tab, NM_SZ * NM_E); }
+    if (cast(i64, lz_tab) != 0) { syscall(11, cast(i64, lz_tab), LZ_MAX * 8); }
+    if (cast(i64, lz_count) != 0) { syscall(11, cast(i64, lz_count), LZ_MAX * 8); }
+    if (lz_names_tab != 0) { syscall(11, lz_names_tab, LZ_MAX * NM_E); }
+    if (cast(i64, in_tab) != 0) { syscall(11, cast(i64, in_tab), LZ_MAX * 8); }
+    if (cast(i64, in_ring) != 0) { syscall(11, cast(i64, in_ring), IN_RING); }
+    let is i64 as b with mut = 0;
+    while (b < in_nblocks) { syscall(11, in_blocks[b], IN_BLOCK * 8); b = b + 1; }
+    if (itab != 0) { syscall(11, itab, INTERN_SZ * 8); }
+    if (it_slots != 0) { syscall(11, it_slots, it_cap * 8); }
+    if (j_b != 0) { syscall(11, j_b, j_cap); }
+    syscall(11, cast(i64, segs), nseg * sizeof(Seg));
+    syscall(11, cast(i64, free_segs), nseg * 8);
+    syscall(11, cast(i64, cls_tab), MAX_SMALL / 16 + 2);
+    syscall(11, cast(i64, mstack), mstack_cap * 16);
+    heap_raw = 0;
 }
 fn seg_zero(p as i64, words as i64) as void with naked {
     // rep stosq, which this assembler has no name for.

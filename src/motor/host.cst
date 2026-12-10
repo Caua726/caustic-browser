@@ -1097,7 +1097,8 @@ fn _compile_here(bundle as *u8, text as *u8, n as i64, opt as *u8, out as *u8, l
 }
 
 // The pages' images, for an eval to be linked to the one that asked for it.
-struct LoadedPage { im as image.Image; path as [640]u8; room as [2]i64; }
+// used: a page runs it; dying: that page is gone, to be given back where nothing of it is running.
+struct LoadedPage { im as image.Image; path as [640]u8; room as [2]i64; fsize as i64; used as i64; dying as i64; }
 let is [64]LoadedPage as loaded with mut;
 let is i64 as loaded_n with mut = 0;
 // A page's image, from its file. Its bytes stay: the export table is read from them.
@@ -1110,8 +1111,17 @@ fn _page_load(path as *u8) as *LoadedPage {
     // one's name without touching what is mapped here.
     let is *u8 as f = cast(*u8, syscall(9, 0, size, 1, 2, fd, 0));
     syscall(3, fd);
-    let is *LoadedPage as lp = &loaded[loaded_n % 64];
+    // A place no page uses; failing that, the next round, as before.
+    let is *LoadedPage as lp with mut = &loaded[loaded_n % 64];
+    let is i64 as fi with mut = 0;
+    while (fi < 64 && _slow_retire() == 0) {
+        if (loaded[fi].used == 0) { lp = &loaded[fi]; fi = 64; }
+        fi = fi + 1;
+    }
     if (cast(i64, f) <= 0 || image.open_in(f, size, &lp.im, cast(*i64, &lp.room)) == 0) { return cast(*LoadedPage, 0); }
+    lp.fsize = size;
+    lp.used = 1;
+    lp.dying = 0;
     let is i64 as i with mut = 0;
     while (path[i] != 0) { lp.path[i] = path[i]; i = i + 1; }
     lp.path[i] = 0;
@@ -1127,10 +1137,56 @@ fn _page_of(addr as i64) as *LoadedPage {
     if (n > 64) { n = 64; }
     while (i < n) {
         let is *LoadedPage as lp = &loaded[i];
-        if (lp.im.base <= addr && (cast(i64, best) == 0 || lp.im.base > best.im.base)) { best = lp; }
+        if (lp.used == 1 && lp.im.base <= addr && (cast(i64, best) == 0 || lp.im.base > best.im.base)) { best = lp; }
         i = i + 1;
     }
     return best;
+}
+// A page's runtime, from what it gave for events: gone with the page. Given back later, by
+// retire_dying, where no script is running.
+let is i64 as _slow_ret with mut = 0 - 1;
+fn _slow_retire() as i64 {
+    if (_slow_ret < 0) { _slow_ret = cast(i64, env.getenv("CAUSTIC_SLOW") != null || env.getenv("CAUSTIC_KEEP_RUNTIMES") != null); }
+    return _slow_ret;
+}
+let is i64 as _retired with mut = 0;
+fn retired() as i64 { return _retired; }
+fn retire(disp as i64) as void {
+    if (disp == 0 || _slow_retire() == 1) { return; }
+    let is *LoadedPage as lp = _page_of(disp);
+    if (cast(i64, lp) == 0) { return; }
+    if (disp >= lp.im.base + lp.im.size) { return; }
+    lp.dying = 1;
+}
+fn retire_dying() as void {
+    let is i64 as i with mut = 0;
+    while (i < 64) {
+        let is *LoadedPage as lp = &loaded[i];
+        if (lp.used == 1 && lp.dying == 1) {
+            let is *u8 as fr = image.resolve(&lp.im, "js_retire");
+            if (cast(i64, fr) != 0) { call(fr); }
+            let is i64 as base = lp.im.base;
+            // What eval linked beside it went with it; its answers are no one's now.
+            let is i64 as k with mut = 0;
+            let is i64 as w with mut = 0;
+            while (k < evals_n) {
+                if (evals[k].page != base) { evals[w] = evals[k]; w = w + 1; }
+                k = k + 1;
+            }
+            evals_n = w;
+            if (_dbg_fn >= base && _dbg_fn < base + lp.im.size) { _dbg_fn = 0; }
+            let is i64 as gb = 1073741824;
+            let is i64 as span = (lp.im.size + 4095) & (0 - 4096);
+            syscall(11, base - gb, gb + span);
+            syscall(11, cast(i64, lp.im.file), lp.fsize);
+            lp.im.base = 0;
+            lp.im.size = 0;
+            lp.used = 0;
+            lp.dying = 0;
+            _retired = _retired + 1;
+        }
+        i = i + 1;
+    }
 }
 struct EvalDone { page as i64; hash as i64; strs as i64; roots as i64; names as i64; top as i64; }
 let is [1024]EvalDone as evals with mut;

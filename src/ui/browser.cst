@@ -777,6 +777,7 @@ fn _follow_script_submit() as void {
     fd.pg = root;
 }
 fn _service() as void {
+    jshost.retire_dying();
     _follow_script_focus();
     _follow_script_submit();
     if (jshost.nav_wanted == 1) {
@@ -3907,6 +3908,64 @@ fn _canvas_dirty_checks() as void {
     _expect("and what the window has is all of it, as the old way made it", cast(i32, canvas2d.shown_is_drawn(cv) == 1));
 }
 
+// /proc/self: how many mappings, and the resident kilobytes.
+fn _maps_count() as i64 {
+    let is i64 as fd = syscall(2, "/proc/self/maps", 0, 0);
+    if (fd < 0) { return 0; }
+    let is [65536]u8 as b;
+    let is i64 as lines with mut = 0;
+    let is i64 as r with mut = syscall(0, fd, &b, 65536);
+    while (r > 0) {
+        let is i64 as i with mut = 0;
+        while (i < r) { if (b[i] == 10) { lines = lines + 1; } i = i + 1; }
+        r = syscall(0, fd, &b, 65536);
+    }
+    syscall(3, fd);
+    return lines;
+}
+// Kilobytes: the first of /proc/self/statm (all of the address space) or the second (resident).
+fn _statm_kb(which as i64) as i64 {
+    let is i64 as fd = syscall(2, "/proc/self/statm", 0, 0);
+    if (fd < 0) { return 0; }
+    let is [128]u8 as b;
+    let is i64 as r = syscall(0, fd, &b, 127);
+    syscall(3, fd);
+    let is i64 as i with mut = 0;
+    if (which == 1) {
+        while (i < r && b[i] != 32) { i = i + 1; }
+        i = i + 1;
+    }
+    let is i64 as v with mut = 0;
+    while (i < r && b[i] >= 48 && b[i] <= 57) { v = v * 10 + cast(i64, b[i]) - 48; i = i + 1; }
+    return v * 4;
+}
+// Pages gone through one after another leave nothing of their scripts behind.
+fn _navleak_checks() as void {
+    let is *Doc as d = _doc(br.cur);
+    let is i64 as m0 with mut = 0;
+    let is i64 as r0 with mut = 0;
+    let is i64 as j with mut = 0;
+    while (j < 30) {
+        if (j == 5) { m0 = _maps_count(); r0 = _statm_kb(0); }
+        open_address(cast(*u8, "tests/check/navleak.html"), 24);
+        let is i64 as k with mut = 0;
+        while (k < 400 && (_shows_done(d, "navleak.html") == 0 || d.pg.scripts_ran == 0)) { _rounds(1); k = k + 1; }
+        _rounds(3);
+        open_address(cast(*u8, "tests/check/ids.html"), 20);
+        k = 0;
+        while (k < 400 && _shows_done(d, "ids.html") == 0) { _rounds(1); k = k + 1; }
+        _rounds(3);
+        j = j + 1;
+    }
+    let is i64 as mg = _maps_count() - m0;
+    let is i64 as vg = _statm_kb(0) - r0;
+    _perf("navleak: mappings gained over 25 visits", mg);
+    _perf("navleak: address space gained over 25 visits, MiB", vg / 1024);
+    _perf("navleak: page runtimes given back", jshost.retired());
+    // Each runtime reserves 64 GiB for its heap: kept, a few thousand pages use up the address space.
+    _expect("pages gone through give back what their scripts ran in", cast(i32, style.slow() == 1 || (mg < 60 && vg < 8388608 && jshost.retired() >= 50)));
+}
+
 fn _links(n as *dom.Node, out as **dom.Node, k0 as i64, cap as i64) as i64 {
     let is i64 as k with mut = k0;
     let is *dom.Node as c with mut = n.first;
@@ -4051,6 +4110,7 @@ fn check() as i64 {
     _let_go_checks();
     _shrink_checks();
     _canvas_dirty_checks();
+    _navleak_checks();
 
     close_tab(0);
     _rounds(5);
