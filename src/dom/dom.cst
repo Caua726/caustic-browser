@@ -9,6 +9,7 @@
 // and foster parenting take a node out of one place and put it before a sibling in
 // another, and neither should cost anything for the size of the family.
 
+use "std/env.cst" as env;
 use "std/mem.cst" as mem;
 use "std/io.cst" as io;
 
@@ -48,6 +49,10 @@ struct Attr {
     name_len  as i64;
     value     as *u8;
     value_len as i64;
+    // style, class, id: how many bytes value has room for, and how many times it was written
+    // where it is (what keeps a value by where it is has to know it changed).
+    cap       as i64;
+    era       as i64;
 }
 
 struct Node {
@@ -142,6 +147,7 @@ struct Node {
     // ELEMENT: its style attribute as last parsed, for which styling of all of it.
     inl_src  as *u8;
     inl_len  as i64;
+    inl_aera as i64;
     inl_era  as i64;
     inl_base as *u8;
     inl_d    as *u8;
@@ -348,6 +354,8 @@ fn add_attr(d as *Document, n as *Node, ns as i64, name as *u8, nlen as i64, val
     a.name_len = nlen;
     a.value = _copy(d, val, vlen);
     a.value_len = vlen;
+    a.cap = vlen;
+    a.era = 0;
     n.nattr = n.nattr + 1;
 }
 
@@ -382,8 +390,43 @@ fn set_attr(d as *Document, n as *Node, name as *u8, nlen as i64, val as *u8, vl
         add_attr(d, n, ATTR_PLAIN, name, nlen, val, vlen);
         return;
     }
+    // What scripts write over and over, written where it is when it fits, and given room to
+    // grow when it does not: a page changing a class or a style every frame no longer adds a
+    // copy to the document's memory each time.
+    if (_styling_only(name, nlen) == 1 && _in_place() == 1) {
+        a.era = a.era + 1;
+        if (vlen <= a.cap) {
+            if (vlen > 0) { mem.core.memcpy(a.value, val, vlen); }
+            a.value[vlen] = cast(u8, 0);
+            a.value_len = vlen;
+            _in_place_n = _in_place_n + 1;
+            return;
+        }
+        let is i64 as room = vlen + vlen / 2 + 16;
+        let is *u8 as p = alloc(d, room + 1);
+        if (vlen > 0) { mem.core.memcpy(p, val, vlen); }
+        p[vlen] = cast(u8, 0);
+        a.value = p;
+        a.value_len = vlen;
+        a.cap = room;
+        _attr_bytes = _attr_bytes + room + 1;
+        return;
+    }
     a.value = _copy(d, val, vlen);
     a.value_len = vlen;
+    a.cap = vlen;
+    a.era = a.era + 1;
+    _attr_bytes = _attr_bytes + vlen + 1;
+}
+// For --check: attribute values written where they were, and bytes taken for new ones.
+let is i64 as _in_place_n with mut = 0;
+let is i64 as _attr_bytes with mut = 0;
+fn in_place_n() as i64 { return _in_place_n; }
+fn attr_bytes() as i64 { return _attr_bytes; }
+let is i64 as _in_place_on with mut = 0 - 1;
+fn _in_place() as i64 {
+    if (_in_place_on < 0) { _in_place_on = cast(i64, env.getenv("CAUSTIC_SLOW") == null); }
+    return _in_place_on;
 }
 
 fn remove_attr(n as *Node, name as *u8, nlen as i64) as void {
