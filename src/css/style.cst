@@ -941,6 +941,56 @@ fn _in_scope(en as *Entry, n as *dom.Node) as i64 {
 
 // The container a query asks about, from n up: the nearest of its name. Its size comes
 // from the last layout, and one that has not been laid out holds no condition.
+// What container queries answered while styling, each (query, container) once: when a layout
+// changes a container's size but none of these answers, styling again would make the same
+// styles, and laying out again the same boxes.
+let is i64 as CQ_MOST with imut = 4096;
+let is [4096]i64 as _cq_c with mut;
+let is [4096]i64 as _cq_p with mut;
+let is [4096]i64 as _cq_ans with mut;
+let is [8192]i64 as _cq_slot with mut;
+let is i64 as _cq_n with mut = 0;
+let is i64 as _cq_over with mut = 0;
+fn cq_reset() as void {
+    if (_cq_n > 0) {
+        let is i64 as i with mut = 0;
+        while (i < 8192) { _cq_slot[i] = 0; i = i + 1; }
+    }
+    _cq_n = 0;
+    _cq_over = 0;
+}
+fn _cq_note(c as *sh.Container, p as *dom.Node, ans as i64) as void {
+    let is i64 as h = ((cast(i64, c) >> 4) * 31 + (cast(i64, p) >> 4)) & 8191;
+    let is i64 as at with mut = h;
+    while (_cq_slot[at] != 0) {
+        let is i64 as k = _cq_slot[at] - 1;
+        if (_cq_c[k] == cast(i64, c) && _cq_p[k] == cast(i64, p)) { return; }
+        at = (at + 1) & 8191;
+    }
+    if (_cq_n >= CQ_MOST) { _cq_over = 1; return; }
+    _cq_c[_cq_n] = cast(i64, c);
+    _cq_p[_cq_n] = cast(i64, p);
+    _cq_ans[_cq_n] = ans;
+    _cq_slot[at] = _cq_n + 1;
+    _cq_n = _cq_n + 1;
+}
+fn _cq_answer(c as *sh.Container, p as *dom.Node) as i64 {
+    if (p.cont_known == 0) { return 0; }
+    return sh.media_holds(&c.m, p.cont_w, p.cont_h);
+}
+// Whether every query answers now as it did while styling.
+let is i64 as _cq_kept with mut = 0;
+fn cq_kept() as i64 { return _cq_kept; }
+fn cq_same() as i64 {
+    if (_cq_over == 1) { return 0; }
+    let is i64 as i with mut = 0;
+    while (i < _cq_n) {
+        if (_cq_answer(cast(*sh.Container, _cq_c[i]), cast(*dom.Node, _cq_p[i])) != _cq_ans[i]) { return 0; }
+        i = i + 1;
+    }
+    _cq_kept = _cq_kept + 1;
+    return 1;
+}
 fn _container_holds(c0 as *sh.Container, n as *dom.Node) as i64 {
     let is *sh.Container as c with mut = c0;
     while (c != null) {
@@ -960,8 +1010,10 @@ fn _container_holds(c0 as *sh.Container, n as *dom.Node) as i64 {
             }
             if (found == 0) { p = p.parent; }
         }
-        if (found == 0 || p.cont_known == 0) { return 0; }
-        if (sh.media_holds(&c.m, p.cont_w, p.cont_h) == 0) { return 0; }
+        if (found == 0) { return 0; }
+        let is i64 as ans = _cq_answer(c, p);
+        _cq_note(c, p, ans);
+        if (ans == 0) { return 0; }
         c = c.parent;
     }
     return 1;
@@ -1936,6 +1988,7 @@ fn _walk(e as *Engine, n as *dom.Node, ps as *Style, depth as i64) as void {
 // element gets one only when a rule gives it content. Elements under a display: none
 // are skipped and keep null.
 fn style_document(e as *Engine, d as *dom.Document, vw as f64, vh as f64) as void {
+    cq_reset();
     e.reflow = 0;
     e.vw = vw;
     e.vh = vh;

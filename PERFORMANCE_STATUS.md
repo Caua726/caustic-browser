@@ -45,7 +45,7 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 |---|---|---|---|
 | F3.1 | Per-document `saw_has` | VERIFIED_DONE | `Engine.has_has` per document, set in `_index`; `has.html` then `state.html` proves a `:has()` page no longer forces full restyle on the next. `cc4d68e`. |
 | F3.2 | Targeted `:has` invalidation/memoization | TODO | VERIFIED_PRESENT: `_has_one`/`_one_below` `src/css/style.cst:412-445`, `_match_simple` `:462`. |
-| F3.3 | Container-query cache and one stable round | TODO | VERIFIED_PRESENT: `Engine.containers` `src/css/style.cst:95,163`; 3-round loop `src/page/page.cst:2110`. |
+| F3.3 | Container-query cache and one stable round | VERIFIED_DONE | `_container_holds` notes each (query, container) answer once per full styling (`_cq_*`, 4096, reset in `style_document`; container pages always restyle fully). After a layout, the round loop restyles and lays out again only if `note_containers` saw a size change AND `style.cq_same()` finds an answer that differs (the only layout input styles read; no cq units exist). Oscillating cases keep the 3-round bound. `tests/check/cq.html` (width queries + a named container; content added 5 times): layouts 9 → 5; list same as the slow path. F3-cq. |
 
 ## F4 — whole-document list and hit list
 
@@ -130,7 +130,7 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 |---|---|---|---|
 | F13.1 | Sibling position cache | VERIFIED_DONE | `_position` reads the previous sibling's cached place (`Node.nth_pos/nth_tpos`, parent `kids`, keyed by `dom.tree_gen`); `tests/check/nth.html` 300 items: sibling walks 1200→1 (`CAUSTIC_SLOW=1` A/B), odd/even/last right before and after inserting first. Last-of-type still walks. `e667616`. |
 | F13.2 | `:has` memoization/bottom-up | TODO | UNCHANGED_SINCE_AUDIT: `_has_one` `:426`. |
-| F13.3 | Attribute/state buckets | VERIFIED_DONE | `_index` puts a rule whose rightmost compound names no id/class/type but an attribute into `abuckets` (256, by the attribute name without case, `_ahash`); `_try_attrs` tries the buckets of the element's own attributes (all of them in slow mode, as the universal list did). Operators/flags still checked by `_match_from`; cascade order comes from `_cascades_before` (seq), not from the order found. State-only compounds stay in `e.dynamic`. `tests/check/attrs.html` (500 `[data-aN]` + `[x i]`, `[hidden]`, `[title~=]`, 2000 elements): full restyle tries 1,022,415 → 15,674; display list identical to the slow restyle. F13-ab. |
+| F13.3 | Attribute/state buckets | VERIFIED_DONE | `_index` puts a rule whose rightmost compound names no id/class/type but an attribute into `abuckets` (256, by the attribute name without case, `_ahash`); `_try_attrs` tries the buckets of the element's own attributes (all of them in slow mode, as the universal list did). Operators/flags still checked by `_match_from`; cascade order comes from `_cascades_before` (seq), not from the order found. State-only compounds stay in `e.dynamic`. `tests/check/attrs.html` (500 `[data-aN]` + `[x i]`, `[hidden]`, `[title~=]`, 2000 elements): full restyle tries 1,022,415 → 15,674; display list identical to the slow restyle. `12ea8ea`. |
 
 ## F14 — text
 
