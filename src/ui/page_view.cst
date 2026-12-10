@@ -148,6 +148,7 @@ let is i64 as _hint_for_theme with mut = 0;
 
 fn _destroy(t as *tree.Tree, w as i64, data as *u8) as void {
     let is *Data as d = cast(*Data, data);
+    _ix_drop(d);
     if (cast(i64, d.hint_own) > 0) { mem.core.munmap(d.hint_own, HINT_MAX); }
     d.hint_own = cast(*u8, 0);
 }
@@ -1845,6 +1846,215 @@ let is f64 as _show_x1 with mut = 0.0;
 let is f64 as _show_y1 with mut = 0.0;
 
 // Whether a box of the canvas, under moved transforms, touches that.
+// --- Where a list's commands are ---
+struct Ix {
+    ix_list as *dl.List;
+    ix_gen  as i64;
+    ix_n    as i64;
+    ix_nb   as i64;
+    ix_at   as *i64;     // ix_nb + 1: where each band's entries start
+    ix_atcap as i64;
+    ix_e    as *i64;
+    ix_ecap as i64;
+    ix_a    as *i64;     // looked at whatever is painted: structure, what moves, fixed, very tall
+    ix_an   as i64;
+    ix_acap as i64;
+    ix_o    as *i64;     // this painting's commands, in the list's order
+    ix_ocap as i64;
+}
+//
+// A painting looks only at the commands in the bands of the page it covers, and at those that
+// can be anywhere: CLIP, MOVED and their ends (so clips and transforms nest as they did), all that
+// a transform moves, what is fixed, TEXT (not culled at all), and what spans too many bands. The
+// bands are worked out with the bounds the loop below culls with, so what is left out is what
+// that loop would have passed over; the order is the list's.
+let is f64 as BAND with imut = 256.0;
+let is i64 as BAND_MOST with imut = 64;
+let is i64 as _ix_seen with mut = 0;
+let is i64 as _ix_made with mut = 0;
+fn ix_seen() as i64 { return _ix_seen; }
+fn ix_made() as i64 { return _ix_made; }
+fn _ix_grow(p as **i64, cap as *i64, want as i64) as i64 {
+    if (want <= *cap) { return 1; }
+    let is i64 as nc with mut = *cap * 2;
+    if (nc < want) { nc = want + 1024; }
+    let is *u8 as m = mem.core.mmap_anon(nc * 8);
+    let is i64 as mv = cast(i64, m);
+    if (mv == 0 || mv == 0 - 1) { return 0; }
+    if (*cap > 0) { mem.core.munmap(cast(*u8, *p), *cap * 8); }
+    *p = cast(*i64, m);
+    *cap = nc;
+    return 1;
+}
+// The band span of a command the loop culls, or 0 when it goes with those always looked at.
+fn _ix_span(c as *dl.Cmd, b0 as *i64, b1 as *i64) as i64 {
+    if (c.fixed == 1 || c.kind == dl.TEXT || c.kind == dl.CLIP || c.kind == dl.UNCLIP || c.kind == dl.MOVED || c.kind == dl.UNMOVED) { return 0; }
+    let is f64 as more with mut = 1.0;
+    let is f64 as cy with mut = c.y;
+    let is f64 as ch with mut = c.h;
+    if (c.kind == dl.RUN) { ch = c.size * 1.5; more = c.size * 0.5 + 1.0; }
+    if (c.kind == dl.SHADOW) { more = c.leading * 1.5 + 1.0; }
+    if (c.kind == dl.STROKE || c.kind == dl.LINE) { more = c.leading + 1.0; }
+    if (c.kind == dl.LINE && ch < 0.0) { cy = cy + ch; ch = 0.0 - ch; }
+    let is f64 as top = cy - more;
+    let is f64 as bot = cy + ch + more;
+    // Not a number, or not where bands are: looked at always.
+    if (!(top >= 0.0) || !(bot >= top) || bot > 1.0e12) { return 0; }
+    let is i64 as a = cast(i64, top / BAND);
+    let is i64 as z = cast(i64, bot / BAND);
+    if (z - a >= BAND_MOST) { return 0; }
+    *b0 = a;
+    *b1 = z;
+    return 1;
+}
+fn _ix_make(d as *Ix, l as *dl.List) as i64 {
+    let is i64 as n = dl.count(l);
+    let is i64 as nb with mut = 0;
+    let is i64 as an with mut = 0;
+    let is i64 as moved with mut = 0;
+    let is i64 as i with mut = 0;
+    let is i64 as b0 with mut = 0;
+    let is i64 as b1 with mut = 0;
+    // How many bands, and how many always.
+    while (i < n) {
+        let is *dl.Cmd as c = dl.at(l, i);
+        if (c.kind == dl.MOVED) { moved = moved + 1; }
+        if (moved == 0 && _ix_span(c, &b0, &b1) == 1) { if (b1 + 1 > nb) { nb = b1 + 1; } }
+        else { an = an + 1; }
+        if (c.kind == dl.UNMOVED && moved > 0) { moved = moved - 1; }
+        i = i + 1;
+    }
+    if (_ix_grow(&d.ix_at, &d.ix_atcap, nb + 2) == 0 || _ix_grow(&d.ix_a, &d.ix_acap, an + 1) == 0) { return 0; }
+    let is i64 as k with mut = 0;
+    while (k <= nb + 1) { d.ix_at[k] = 0; k = k + 1; }
+    // Counted per band, then where each starts, then filled in the list's order.
+    moved = 0;
+    i = 0;
+    let is i64 as total with mut = 0;
+    while (i < n) {
+        let is *dl.Cmd as c = dl.at(l, i);
+        if (c.kind == dl.MOVED) { moved = moved + 1; }
+        if (moved == 0 && _ix_span(c, &b0, &b1) == 1) {
+            k = b0;
+            while (k <= b1) { d.ix_at[k + 1] = d.ix_at[k + 1] + 1; total = total + 1; k = k + 1; }
+        }
+        if (c.kind == dl.UNMOVED && moved > 0) { moved = moved - 1; }
+        i = i + 1;
+    }
+    if (_ix_grow(&d.ix_e, &d.ix_ecap, total + 1) == 0) { return 0; }
+    k = 0;
+    while (k < nb) { d.ix_at[k + 1] = d.ix_at[k + 1] + d.ix_at[k]; k = k + 1; }
+    if (_ix_grow(&d.ix_o, &d.ix_ocap, nb + 1) == 0) { return 0; }
+    k = 0;
+    while (k < nb) { d.ix_o[k] = d.ix_at[k]; k = k + 1; }
+    moved = 0;
+    an = 0;
+    i = 0;
+    while (i < n) {
+        let is *dl.Cmd as c = dl.at(l, i);
+        if (c.kind == dl.MOVED) { moved = moved + 1; }
+        if (moved == 0 && _ix_span(c, &b0, &b1) == 1) {
+            k = b0;
+            while (k <= b1) { d.ix_e[d.ix_o[k]] = i; d.ix_o[k] = d.ix_o[k] + 1; k = k + 1; }
+        } else {
+            d.ix_a[an] = i;
+            an = an + 1;
+        }
+        if (c.kind == dl.UNMOVED && moved > 0) { moved = moved - 1; }
+        i = i + 1;
+    }
+    d.ix_nb = nb;
+    d.ix_an = an;
+    d.ix_list = l;
+    d.ix_gen = l.era;
+    d.ix_n = n;
+    _ix_made = _ix_made + 1;
+    return 1;
+}
+// Into d.ix_o, in the list's order, the commands that can show between page heights y0 and y1:
+// how many, or -1 for all of them.
+// A view's index, kept here: its widget data is the toolkit's 256 bytes, all taken.
+let is [64]*Data as _ix_view with mut;
+let is [64]*Ix as _ix_of with mut;
+fn _ix_find(dd as *Data) as *Ix {
+    let is i64 as i with mut = 0;
+    let is i64 as free with mut = 0 - 1;
+    while (i < 64) {
+        if (_ix_view[i] == dd) { return _ix_of[i]; }
+        if (cast(i64, _ix_view[i]) == 0 && free < 0) { free = i; }
+        i = i + 1;
+    }
+    if (free < 0) { return cast(*Ix, 0); }
+    let is *u8 as m = mem.core.mmap_anon(sizeof(Ix));
+    if (cast(i64, m) == 0 || cast(i64, m) == 0 - 1) { return cast(*Ix, 0); }
+    _ix_view[free] = dd;
+    _ix_of[free] = cast(*Ix, m);
+    return _ix_of[free];
+}
+fn _ix_drop(dd as *Data) as void {
+    let is i64 as i with mut = 0;
+    while (i < 64) {
+        if (_ix_view[i] == dd) {
+            let is *Ix as x = _ix_of[i];
+            if (x.ix_atcap > 0) { mem.core.munmap(cast(*u8, x.ix_at), x.ix_atcap * 8); }
+            if (x.ix_ecap > 0) { mem.core.munmap(cast(*u8, x.ix_e), x.ix_ecap * 8); }
+            if (x.ix_acap > 0) { mem.core.munmap(cast(*u8, x.ix_a), x.ix_acap * 8); }
+            if (x.ix_ocap > 0) { mem.core.munmap(cast(*u8, x.ix_o), x.ix_ocap * 8); }
+            mem.core.munmap(cast(*u8, x), sizeof(Ix));
+            _ix_view[i] = cast(*Data, 0);
+            _ix_of[i] = cast(*Ix, 0);
+        }
+        i = i + 1;
+    }
+}
+fn _ix_order(dd as *Data, l as *dl.List, y0 as f64, y1 as f64) as i64 {
+    let is *Ix as d = _ix_find(dd);
+    if (cast(i64, d) == 0) { return 0 - 1; }
+    if (d.ix_list != l || d.ix_gen != l.era || d.ix_n != dl.count(l)) {
+        if (_ix_make(d, l) == 0) { d.ix_list = cast(*dl.List, 0); return 0 - 1; }
+    }
+    if (!(y1 >= y0)) { return 0 - 1; }
+    let is i64 as a with mut = 0;
+    if (y0 > 0.0) { a = cast(i64, y0 / BAND); }
+    let is i64 as z with mut = 0 - 1;
+    if (y1 >= 0.0) { z = cast(i64, y1 / BAND); }
+    if (z >= d.ix_nb) { z = d.ix_nb - 1; }
+    if (z - a > 14) { return 0 - 1; }
+    // Up to sixteen lists in order, merged; a command in several bands is taken once.
+    let is [16]i64 as at with mut;
+    let is [16]i64 as end with mut;
+    let is [16]*i64 as from with mut;
+    let is i64 as nl with mut = 0;
+    from[0] = d.ix_a; at[0] = 0; end[0] = d.ix_an; nl = 1;
+    let is i64 as b with mut = a;
+    let is i64 as want with mut = d.ix_an;
+    while (b <= z) {
+        from[nl] = d.ix_e; at[nl] = d.ix_at[b]; end[nl] = d.ix_at[b + 1];
+        want = want + end[nl] - at[nl];
+        nl = nl + 1;
+        b = b + 1;
+    }
+    if (_ix_grow(&d.ix_o, &d.ix_ocap, want + 1) == 0) { return 0 - 1; }
+    let is i64 as m with mut = 0;
+    let is i64 as last with mut = 0 - 1;
+    while (1 == 1) {
+        let is i64 as best with mut = 0 - 1;
+        let is i64 as bv with mut = 0;
+        let is i64 as q with mut = 0;
+        while (q < nl) {
+            if (at[q] < end[q]) {
+                let is i64 as v = from[q][at[q]];
+                if (best < 0 || v < bv) { best = q; bv = v; }
+            }
+            q = q + 1;
+        }
+        if (best < 0) { break; }
+        at[best] = at[best] + 1;
+        if (bv != last) { d.ix_o[m] = bv; m = m + 1; last = bv; }
+    }
+    return m;
+}
+
 fn _shows(x0 as f64, y0 as f64, x1 as f64, y1 as f64, moved as i64) as i64 {
     if (moved == 0) { return cast(i64, x1 > _show_x0 && x0 < _show_x1 && y1 > _show_y0 && y0 < _show_y1); }
     if (moved > MAX_MOVED) { return 1; }
@@ -1962,10 +2172,19 @@ fn _paint(t as *tree.Tree, w as i64, data as *u8, p as *painter.Painter) as void
         if (cast(f64, ky1) / sc < _show_y1) { _show_y1 = cast(f64, ky1) / sc; }
     }
     let is i64 as i with mut = 0;
-    let is i64 as ncmd = dl.count(l);
+    let is i64 as ncmd with mut = dl.count(l);
     _made_frame = _made_frame + 1;
+    // The commands that can show here, from the index, or all of them.
+    let is *i64 as ord with mut = cast(*i64, 0);
+    if (style.slow() == 0) {
+        let is i64 as m = _ix_order(d, l, _show_y0 - (p.rect.y - d.sy), _show_y1 - (p.rect.y - d.sy));
+        if (m >= 0) { ord = _ix_find(d).ix_o; ncmd = m; }
+    }
+    _ix_seen = _ix_seen + ncmd;
     while (i < ncmd) {
-        let is *dl.Cmd as c = dl.at(l, i);
+        let is i64 as ci with mut = i;
+        if (cast(i64, ord) != 0) { ci = ord[i]; }
+        let is *dl.Cmd as c = dl.at(l, ci);
         i = i + 1;
         let is f64 as ox with mut = p.rect.x - d.sx;
         let is f64 as oy with mut = p.rect.y - d.sy;
@@ -1978,7 +2197,9 @@ fn _paint(t as *tree.Tree, w as i64, data as *u8, p as *painter.Painter) as void
             if (_shows(ox + c.x, oy + c.y, ox + c.x + c.w, oy + c.y + c.h, moved) == 0) {
                 let is i64 as depth with mut = 1;
                 while (depth > 0 && i < ncmd) {
-                    let is i64 as ik = dl.at(l, i).kind;
+                    let is i64 as ii with mut = i;
+                    if (cast(i64, ord) != 0) { ii = ord[i]; }
+                    let is i64 as ik = dl.at(l, ii).kind;
                     if (ik == dl.CLIP) { depth = depth + 1; }
                     if (ik == dl.UNCLIP) { depth = depth - 1; }
                     i = i + 1;
@@ -2081,7 +2302,7 @@ fn _paint(t as *tree.Tree, w as i64, data as *u8, p as *painter.Painter) as void
         if (cast(i64, svc) != 0) {
             if (c.kind == dl.TEXT) { _text(svc, p, c); }
             if (c.kind == dl.RUN) {
-                _highlight(d, p, i - 1, c, ox + c.x, oy + c.y);
+                _highlight(d, p, ci, c, ox + c.x, oy + c.y);
                 _line(svc, p, c, ox + c.x, oy + c.y);
             }
         }
