@@ -164,7 +164,7 @@ struct Page {
     gone_style as i64;
     paint_a  as arena.Arena;   // what a frame painted without a layout holds on to
     look_a   as arena.Arena;   // the styles of boxes kept through a change only paint sees
-    laid_tree  as i64;   // dom.tree_gen when its boxes were made
+    laid_tree  as i64;   // dom.box_gen when its boxes were made (tree_gen the old way)
     laid_fonts as i64;   // and the fonts measurement had seen
     st_cap     as i64;   // how big its styles may grow before all of them are made again
     motion   as anim.Anim;
@@ -2390,6 +2390,12 @@ fn _settle_bar(p as *Page, vw as f64, vh as f64) as void {
     }
 }
 
+// What the document's boxes are made from, as a count of its changes: all but those only styling
+// reads, or every change the old way.
+fn _boxes_from() as i64 {
+    if (style.slow() == 1) { return dom.tree_gen; }
+    return dom.box_gen;
+}
 fn relayout(p as *Page, vw as f64, vh as f64, l as *dl.List) as void {
     if (p.loaded == 0) { return; }
     let is i64 as resized = cast(i64, vw != p.engine.vw || vh != p.engine.vh);
@@ -2431,7 +2437,7 @@ fn relayout(p as *Page, vw as f64, vh as f64, l as *dl.List) as void {
         _settle_bar(p, vw, vh);
         _let_go_of_styles(p);
     }
-    p.laid_tree = dom.tree_gen;
+    p.laid_tree = _boxes_from();
     p.laid_fonts = layout.fonts_seen();
     if (env.getenv("CAUSTIC_BOXES") != null) { boxdump.boxes(p.root); }
     let is f64 as w with mut = vw;
@@ -2881,7 +2887,7 @@ fn refresh(p as *Page, l as *dl.List) as void {
     // Laid out when a script asked where something was, and nothing restyled or moved since:
     // those boxes are what this would lay out, and only want painting.
     if (p.unpainted != 0 && p.root != null && style.slow() == 0 && style.styled() == styled0 && n_style_full == full0 &&
-        p.laid_tree == dom.tree_gen && p.laid_fonts == layout.fonts_seen()) {
+        p.laid_tree == _boxes_from() && p.laid_fonts == layout.fonts_seen()) {
         p.unpainted = 0;
         n_measured_kept = n_measured_kept + 1;
         _paint_only(p, l);
@@ -2950,7 +2956,7 @@ fn _kept_boxes(p as *Page) as i64 {
     if (_force_layout < 0) { _force_layout = cast(i64, env.getenv("CAUSTIC_FORCE_LAYOUT") != null); }
     if (_force_layout == 1 || style.slow() == 1 || p.root == null) { return 0; }
     // What is in the document, and what text measures as, are what the boxes were made from.
-    if (p.laid_tree != dom.tree_gen || p.laid_fonts != layout.fonts_seen()) { return 0; }
+    if (p.laid_tree != _boxes_from() || p.laid_fonts != layout.fonts_seen()) { return 0; }
     // A style that asks how big its container is has its answer from a layout.
     if (p.engine.containers == 1) { return 0; }
     if (p.engine.viewport == 1 && (p.vw != p.engine.vw || p.vh != p.engine.vh)) { return 0; }
