@@ -49,6 +49,7 @@ struct Job {
     // Who is asking and for what, for the request's headers.
     dest    as i64;
     kept_mode as i64;
+    pre     as i64;     // only a connection to open: nothing comes back to anyone
     by_user as i64;
     from    as [MAX_URL]u8;
     head    as [HEAD_MAX]u8;
@@ -784,6 +785,19 @@ fn _worker(arg as i64) as i64 {
         }
         j.next = cast(*Job, 0);
         let is *u8 as u = cast(*u8, &j.url);
+        if (j.pre == 1) {
+            net.preconnect(u);
+            sync.mutex_lock(&_lock);
+            if (_active == j) { _active = j.a_next; }
+            else {
+                let is *Job as pw with mut = _active;
+                while (pw.a_next != j) { pw = pw.a_next; }
+                pw.a_next = j.a_next;
+            }
+            sync.mutex_unlock(&_lock);
+            free(j);
+            continue;
+        }
         if (j.script == 1) {
             if (j.r.stop == 0) { _script_request(f, j); }
         }
@@ -889,6 +903,15 @@ fn get(owner as *u8, era as i64, tag as i64, data as *u8, u as *u8, front as i64
 fn get_image(owner as *u8, era as i64, tag as i64, data as *u8, u as *u8) as void {
     let is *Job as j = _make(owner, era, tag, data, u);
     j.is_image = 1;
+    _give(j, 0);
+}
+
+// A connection to u's origin, opened ahead of what will be asked of it (<link rel=preconnect>).
+fn preconnect(u as *u8) as void {
+    let is *Job as j = cast(*Job, mem.core.mmap_anon(sizeof(Job)));
+    j.dimg_ok = 0 - 1;
+    j.pre = 1;
+    _copy(cast(*u8, &j.url), MAX_URL, u);
     _give(j, 0);
 }
 

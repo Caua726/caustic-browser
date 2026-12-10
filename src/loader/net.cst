@@ -20,6 +20,7 @@ use "caustic-media/text/sfnt/woff.cst" as woff;
 use "caustic-net/proto/cookie.cst" as cookie;
 use "caustic-net/tls/trust.cst" as trust;
 use "./h2.cst" as h2;
+use "caustic-net/client/connpool.cst" as pool;
 use "std/mem.cst" as mem;
 use "std/env.cst" as env;
 use "./file.cst" as file;
@@ -120,6 +121,11 @@ fn language() as *u8 {
 let is trust.TrustStore as _store with mut;
 let is cookie.Jar as _jar with mut;
 let is i64 as _ready with mut = 0;      // 1 the jar, 2 and a trust store
+// HTTP/1.1 connections kept open after an answer, for the next request to the same origin
+// (client/connpool.cst: six per host, twenty seconds idle; the retry on one that died is _follow's).
+let is pool.Pool as _pool with mut;
+let is i64 as _pool_on with mut = 0;
+fn pool_hits() as i64 { if (_pool_on == 0) { return 0; } return pool.pool_hits(&_pool); }
 
 fn _setup() as void {
     if (_ready != 0) { return; }
@@ -130,6 +136,50 @@ fn _setup() as void {
     if (ua_test != null && ua_test[0] != 0) { USER_AGENT = ua_test; }
     fetch.fetch_set_user_agent(USER_AGENT);
     if (trust.trust_init(&_store) > 0) { _ready = 2; }
+    if (env.getenv("CAUSTIC_SLOW") == null && env.getenv("CAUSTIC_NO_POOL") == null && pool.pool_init(&_pool, 64) == 0) { _pool_on = 1; }
+}
+
+// A connection to u's origin opened now, for what the page will ask of it: kept in the pool, or
+// as the origin's HTTP/2 connection. Nothing is sent.
+let is i64 as _preconnected with mut = 0;
+fn preconnected() as i64 { return _preconnected; }
+fn preconnect(u as *u8) as void {
+    _setup();
+    if (_pool_on == 0) { return; }
+    let is parsed.Url as pu = parsed.url_parse(u);
+    if (pu.ok != 0) { return; }
+    let is i64 as https = parsed.url_scheme_is(&pu, "https");
+    if (https == 0 && parsed.url_scheme_is(&pu, "http") == 0) { return; }
+    if (https == 1 && _ready != 2) { return; }
+    let is [256]u8 as host with mut;
+    if (parsed.url_host(&pu, cast(*u8, &host), 256) < 0) { return; }
+    let is i64 as port with mut = pu.port;
+    if (port <= 0) { if (https == 1) { port = 443; } else { port = 80; } }
+    let is i64 as deadline = conn.deadline_in(DEADLINE_MS);
+    if (https == 1) {
+        let is *conn.Conn as plain_c with mut = cast(*conn.Conn, 0);
+        let is i64 as reused with mut = 0;
+        let is i64 as ce with mut = 0;
+        let is i64 as te with mut = 0;
+        let is *h2.H2 as hc = h2.acquire(cast(*u8, &host), port, &_store, deadline, &plain_c, &reused, &ce, &te);
+        if (hc != null) { h2.release(hc); _preconnected = _preconnected + 1; return; }
+        if (cast(i64, plain_c) != 0) {
+            pool.pool_put(&_pool, plain_c, cast(*u8, &host), port, 1);
+            _preconnected = _preconnected + 1;
+            return;
+        }
+        // Known to speak only HTTP/1.1: its connection is made as fetch makes one.
+    }
+    let is *conn.Conn as raw = tp.dial_host(cast(*u8, &host), port);
+    if (cast(i64, raw) == 0) { return; }
+    tp.set_nodelay(raw);
+    let is *conn.Conn as c with mut = raw;
+    if (https == 1) {
+        c = tlsc.tls_client(raw, cast(*u8, &host), &_store);
+        if (cast(i64, c) == 0) { return; }
+    }
+    pool.pool_put(&_pool, c, cast(*u8, &host), port, https);
+    _preconnected = _preconnected + 1;
 }
 
 fn _init(r as *Resource, u as *u8) as void {
@@ -908,6 +958,7 @@ fn _exchange(f as *fetch.Fetch, u as *u8, ctype as *u8, body as *u8, n0 as i64, 
         return 0 - 1;
     }
     if (r.req_nojar == 0) { fetch.fetch_set_jar(f, &_jar); }
+    if (_pool_on == 1) { fetch.fetch_set_pool(f, &_pool); }
     f.req_accept = r.req_accept;
     f.req_extra = r.req_extra;
     let is i64 as rc with mut = 0;

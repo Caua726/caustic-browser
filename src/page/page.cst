@@ -1342,7 +1342,54 @@ fn _doc_arrived(p as *Page, j as *fetcher.Job) as void {
     _ask_sheets(p);
     _ask_scripts(p);
     if (style.slow() == 0 && p.sheets_out > 0 && p.vw > 0.0) { _preload_images(p); }
+    if (style.slow() == 0) { _preconnect(p); }
     _all_in(p);
+}
+
+// <link rel=preconnect>: a connection to another origin opened now, before anything is asked of
+// it. At most eight a page.
+fn _preconnect(p as *Page) as void {
+    let is *dom.Node as root = p.doc.node;
+    let is *dom.Node as x with mut = _next_element(root, root);
+    let is i64 as k with mut = 0;
+    while (x != null && k < 8) {
+        if (x.ns == dom.NS_HTML && x.tag == tg.LINK) {
+            let is *dom.Attr as rel = dom.find_attr(x, "rel", 3);
+            let is *dom.Attr as href = dom.find_attr(x, "href", 4);
+            if (rel != null && href != null && _has_word(rel.value, rel.value_len, "preconnect") == 1) {
+                let is [MAX_URL]u8 as abs with mut;
+                let is i64 as m = url.resolve(cast(*u8, &p.base), href.value, href.value_len, cast(*u8, &abs), MAX_URL);
+                if (m > 0 && _one_origin(cast(*u8, &p.url), cast(*u8, &abs)) == 0) {
+                    fetcher.preconnect(cast(*u8, &abs));
+                    k = k + 1;
+                }
+            }
+        }
+        x = _next_element(root, x);
+    }
+}
+// Whether the space-separated list s holds w, in any case.
+fn _has_word(s as *u8, n as i64, w as *u8) as i64 {
+    let is i64 as wn with mut = 0;
+    while (w[wn] != 0) { wn = wn + 1; }
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        while (i < n && (s[i] == 32 || s[i] == 9 || s[i] == 10 || s[i] == 12 || s[i] == 13)) { i = i + 1; }
+        let is i64 as st = i;
+        while (i < n && s[i] != 32 && s[i] != 9 && s[i] != 10 && s[i] != 12 && s[i] != 13) { i = i + 1; }
+        if (i - st == wn) {
+            let is i64 as k with mut = 0;
+            let is i64 as same with mut = 1;
+            while (k < wn) {
+                let is i64 as c with mut = cast(i64, s[st + k]);
+                if (c >= 65 && c <= 90) { c = c + 32; }
+                if (c != cast(i64, w[k])) { same = 0; }
+                k = k + 1;
+            }
+            if (same == 1) { return 1; }
+        }
+    }
+    return 0;
 }
 
 // While its sheets are on their way, the pictures it will ask for whatever they say: an <img> with
