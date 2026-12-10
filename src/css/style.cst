@@ -26,6 +26,7 @@ let is i64 as BUCKETS with imut = 4096;
 // Rules for ::before, ::after and ::placeholder have their own index, much smaller: looking for
 // those on every element should cost what there are of them, not what there are of the rest.
 let is i64 as PBUCKETS with imut = 256;
+let is i64 as ABUCKETS with imut = 256;
 let is i64 as NPSEUDO with imut = 4;
 let is i64 as MAX_MATCHES with imut = 4096;
 // Nothing bounds how deep a page can nest, and everything from here to painting recurses.
@@ -88,6 +89,9 @@ struct Engine {
     buckets  as [BUCKETS]*Entry;
     universal as *Entry;
     pbuckets as [PBUCKETS]*Entry;
+    // Rules whose rightmost part names no id, class or element but an attribute, by its name:
+    // [data-x], [hidden], [aria-*=...] were tried on every element.
+    abuckets as [ABUCKETS]*Entry;
     puniversal as [NPSEUDO]*Entry;
     npseudo  as i64;           // how many entries are in the pseudo-element index
     dynamic  as *Entry;
@@ -114,6 +118,32 @@ let is pr.Values as _initial with mut;
 let is i64 as _initial_ready with mut = 0;
 let is [MAX_MATCHES]*Entry as _matches with mut;
 
+// An attribute's name, as HTML compares them: without case.
+fn _ahash(s as *u8, n as i64) as i64 {
+    let is i64 as h with mut = 2166136261;
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        let is i64 as c with mut = cast(i64, s[i]);
+        if (c >= 65 && c <= 90) { c = c + 32; }
+        h = ((h ^ c) * 16777619) & 4294967295;
+        i = i + 1;
+    }
+    return h & (ABUCKETS - 1);
+}
+// The attribute buckets n's attributes lead to; all of them, as the universal list had them, when slow.
+fn _try_attrs(e as *Engine, n as *dom.Node, pseudo as i64, f as *_Found) as void {
+    if (slow() == 1) {
+        let is i64 as k with mut = 0;
+        while (k < ABUCKETS) { _try_list(e, n, pseudo, e.abuckets[k], f); k = k + 1; }
+        return;
+    }
+    let is i64 as i with mut = 0;
+    while (i < n.nattr) {
+        let is *dom.Attr as a = dom.attr_at(n, i);
+        _try_list(e, n, pseudo, e.abuckets[_ahash(a.name, a.name_len)], f);
+        i = i + 1;
+    }
+}
 fn _hash(s as *u8, n as i64) as i64 {
     let is i64 as h with mut = 2166136261;
     let is i64 as i with mut = 0;
@@ -134,6 +164,11 @@ fn init(e as *Engine, a as *arena.Arena, ia as *arena.Arena, base as *u8) as voi
         i = i + 1;
     }
     e.universal = cast(*Entry, 0);
+    i = 0;
+    while (i < ABUCKETS) {
+        e.abuckets[i] = cast(*Entry, 0);
+        i = i + 1;
+    }
     i = 0;
     while (i < PBUCKETS) {
         e.pbuckets[i] = cast(*Entry, 0);
@@ -308,6 +343,17 @@ fn _index(e as *Engine, x as *sh.Selector, r as *sh.Rule) as void {
         return;
     }
     if (best == null) {
+        // An attribute it has to have, when nothing more selective is named.
+        let is *sh.Simple as at with mut = x.right.first;
+        while (at != null && en.of_slot == 0 && en.of_part == 0 && en.of_host == 0) {
+            if (at.kind == sh.S_ATTR && at.n > 0) {
+                let is i64 as ah = _ahash(at.s, at.n);
+                en.next = e.abuckets[ah];
+                e.abuckets[ah] = en;
+                return;
+            }
+            at = at.next;
+        }
         en.next = e.universal;
         e.universal = en;
         return;
@@ -1016,6 +1062,7 @@ fn _collect(e as *Engine, n as *dom.Node, pseudo as i64) as i64 {
     if (slow() == 1) {
         // Every entry, the pseudo-elements' among them, as one index had them.
         _try_names(e, n, pseudo, &e.buckets[0], BUCKETS - 1, e.universal, &f);
+        _try_attrs(e, n, pseudo, &f);
         _try_names(e, n, pseudo, &e.pbuckets[0], PBUCKETS - 1, e.puniversal[1], &f);
         let is i64 as k with mut = 2;
         while (k < NPSEUDO) {
@@ -1024,6 +1071,7 @@ fn _collect(e as *Engine, n as *dom.Node, pseudo as i64) as i64 {
         }
     } else if (pseudo == sh.PSEUDO_NONE) {
         _try_names(e, n, pseudo, &e.buckets[0], BUCKETS - 1, e.universal, &f);
+        _try_attrs(e, n, pseudo, &f);
     } else if (e.npseudo > 0 && pseudo > sh.PSEUDO_NONE && pseudo < NPSEUDO) {
         _try_names(e, n, pseudo, &e.pbuckets[0], PBUCKETS - 1, e.puniversal[pseudo], &f);
     }

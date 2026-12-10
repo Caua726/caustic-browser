@@ -130,7 +130,7 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 |---|---|---|---|
 | F13.1 | Sibling position cache | VERIFIED_DONE | `_position` reads the previous sibling's cached place (`Node.nth_pos/nth_tpos`, parent `kids`, keyed by `dom.tree_gen`); `tests/check/nth.html` 300 items: sibling walks 1200→1 (`CAUSTIC_SLOW=1` A/B), odd/even/last right before and after inserting first. Last-of-type still walks. `e667616`. |
 | F13.2 | `:has` memoization/bottom-up | TODO | UNCHANGED_SINCE_AUDIT: `_has_one` `:426`. |
-| F13.3 | Attribute/state buckets | TODO | UNCHANGED_SINCE_AUDIT: `_index` `:173`; `_collect` `:702`. |
+| F13.3 | Attribute/state buckets | VERIFIED_DONE | `_index` puts a rule whose rightmost compound names no id/class/type but an attribute into `abuckets` (256, by the attribute name without case, `_ahash`); `_try_attrs` tries the buckets of the element's own attributes (all of them in slow mode, as the universal list did). Operators/flags still checked by `_match_from`; cascade order comes from `_cascades_before` (seq), not from the order found. State-only compounds stay in `e.dynamic`. `tests/check/attrs.html` (500 `[data-aN]` + `[x i]`, `[hidden]`, `[title~=]`, 2000 elements): full restyle tries 1,022,415 → 15,674; display list identical to the slow restyle. F13-ab. |
 
 ## F14 — text
 
@@ -180,7 +180,7 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 |---|---|---|---|
 | F19.1 | Retire page images | TODO | UNCHANGED_SINCE_AUDIT: `_page_load` ring `src/motor/host.cst:967`. |
 | F19.2 | Hash cache groups | VERIFIED_DONE | `cache_trim_in`: groups found by key hash (`_group`, 32768 slots), bytes summed per group, groups merge-sorted by newest time, the oldest marked until under the limit, their files unlinked in one more pass: 2 directory reads instead of 1 + 2 per script dropped (and O(files) lookup instead of O(files × groups)). `tests/cache_trim.sh` (300 scripts, 600 files, limit 300 kB): new 2 passes, old (`CAUSTIC_SLOW=1`) 301, identical files left, under the limit. `browser --trim-cache DIR BYTES`. `2ed65d8`. |
-| F19.3 | Remove `parses()` double translation | VERIFIED_DONE | `parses` keeps its verdict by the text's FNV hash and length (4096 slots, in the process), so a script seen before — page reloaded, shared library — is not translated just to see if it parses. Grouping and order unchanged (same verdicts). `tests/check/parsed.html` (3 scripts that parse, 1 that does not): first load 4 trial translations, loaded again 0 (`CAUSTIC_SLOW=1`: 4 and 4); the bad script still left out. Not done: the first load's double translation (would need the compiler to report which grouped script failed). F19-p. |
+| F19.3 | Remove `parses()` double translation | VERIFIED_DONE | `parses` keeps its verdict by the text's FNV hash and length (4096 slots, in the process), so a script seen before — page reloaded, shared library — is not translated just to see if it parses. Grouping and order unchanged (same verdicts). `tests/check/parsed.html` (3 scripts that parse, 1 that does not): first load 4 trial translations, loaded again 0 (`CAUSTIC_SLOW=1`: 4 and 4); the bad script still left out. Not done: the first load's double translation (would need the compiler to report which grouped script failed). `090e7b0`. |
 
 ## Secondary findings
 
@@ -212,7 +212,7 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 | S24 | Canvas present without full copy/upload | TODO | `src/paint/canvas2d.cst:183-231`; `src/ui/page_view.cst:1549`. |
 | S25 | WASM tier-up for hot functions | TODO | `src/motor/rt/wasm_exec.cst`, `wasm.cst`. |
 | S26 | Parallel/early compile; reuse stacks | TODO | `src/motor/host.cst:902-960,1669`; `src/page/page.cst:1287`. |
-| S27 | Per-call decoder state/pool | TODO | `src/loader/net.cst:530,628,754`. |
+| S27 | Per-call decoder state/pool | BLOCKED_EXTERNAL | The lock is required today: `caustic-compact/formats/inflate.cst` keeps 8 module-level mutable globals and `formats/zstd.cst` 23, shared by every caller, so two workers decoding at once would corrupt each other. Needed in caustic-compact (not edited here): a state struct per call, e.g. `stream.decode_with(st as *DecodeState, enc, src, n, out, limit)` with inflate/zstd tables inside `DecodeState`; then `caustic-net/client/decode.decode_body` takes it and `src/loader/net.cst` drops `fetch._decode_lock` around `decode_body` (lines ~530, 628, 754) using a state per worker. |
 | S28 | Hash-based cache trim | VERIFIED_DONE | Same change as F19.2. `2ed65d8`. |
 | S29 | Hash map for `_made_slot` | VERIFIED_DONE | `_made_slot` looks at most `MADE_NEAR` = 32 places from the key's hash instead of all 256 (worst case 8× fewer; with few textures the old scan from 0 was already short). `d8ad98e`. |
 | S30 | Larger/2-way `_laid` cache | VERIFIED_DONE | `_laid` is two-way: a pair of places per key, the least recently used given up (`used`, `_laid_clock`). List/pixel parity via all checks. `d8ad98e`. |
