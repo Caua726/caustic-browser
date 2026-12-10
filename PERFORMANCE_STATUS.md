@@ -44,7 +44,7 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 | ID | Subtask | Status | Evidence / next step |
 |---|---|---|---|
 | F3.1 | Per-document `saw_has` | VERIFIED_DONE | `Engine.has_has` per document, set in `_index`; `has.html` then `state.html` proves a `:has()` page no longer forces full restyle on the next. `cc4d68e`. |
-| F3.2 | Targeted `:has` invalidation/memoization | PARTIAL | Memoization done (see F13.2). Not done: targeted invalidation — a page with any `:has()` still restyles fully on every change (`_has_has` in `_style_again`); needs reverse `:has` dependency tracking (which ancestors' answers a changed subtree can flip). F13-has. |
+| F3.2 | Targeted `:has` invalidation/memoization | PARTIAL | Memoization done (see F13.2). Not done: targeted invalidation — a page with any `:has()` still restyles fully on every change (`_has_has` in `_style_again`); needs reverse `:has` dependency tracking (which ancestors' answers a changed subtree can flip). `d451bd7`. |
 | F3.3 | Container-query cache and one stable round | VERIFIED_DONE | `_container_holds` notes each (query, container) answer once per full styling (`_cq_*`, 4096, reset in `style_document`; container pages always restyle fully). After a layout, the round loop restyles and lays out again only if `note_containers` saw a size change AND `style.cq_same()` finds an answer that differs (the only layout input styles read; no cq units exist). Oscillating cases keep the 3-round bound. `tests/check/cq.html` (width queries + a named container; content added 5 times): layouts 9 → 5; list same as the slow path. `08f343f`. |
 
 ## F4 — whole-document list and hit list
@@ -129,7 +129,7 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 | ID | Subtask | Status | Evidence / next step |
 |---|---|---|---|
 | F13.1 | Sibling position cache | VERIFIED_DONE | `_position` reads the previous sibling's cached place (`Node.nth_pos/nth_tpos`, parent `kids`, keyed by `dom.tree_gen`); `tests/check/nth.html` 300 items: sibling walks 1200→1 (`CAUSTIC_SLOW=1` A/B), odd/even/last right before and after inserting first. Last-of-type still walks. `e667616`. |
-| F13.2 | `:has` memoization/bottom-up | VERIFIED_DONE | `_one_below` (descendant `:has()`) keeps each (element, relative selector) answer for the rest of the styling pass (direct-mapped 16384, stamped with `_pass`, only while `_styling` — set inside `style_document`/`style_touched`, so `matches()`/qSA outside styling never read it). `tests/check/hasdeep.html` (150-deep chain under `div:has(.x)`, plus `:has(> )`, `:has(+ )`): subtrees looked under 11,326 → 151; list identical to the slow restyle. F13-has. |
+| F13.2 | `:has` memoization/bottom-up | VERIFIED_DONE | `_one_below` (descendant `:has()`) keeps each (element, relative selector) answer for the rest of the styling pass (direct-mapped 16384, stamped with `_pass`, only while `_styling` — set inside `style_document`/`style_touched`, so `matches()`/qSA outside styling never read it). `tests/check/hasdeep.html` (150-deep chain under `div:has(.x)`, plus `:has(> )`, `:has(+ )`): subtrees looked under 11,326 → 151; list identical to the slow restyle. `d451bd7`. |
 | F13.3 | Attribute/state buckets | VERIFIED_DONE | `_index` puts a rule whose rightmost compound names no id/class/type but an attribute into `abuckets` (256, by the attribute name without case, `_ahash`); `_try_attrs` tries the buckets of the element's own attributes (all of them in slow mode, as the universal list did). Operators/flags still checked by `_match_from`; cascade order comes from `_cascades_before` (seq), not from the order found. State-only compounds stay in `e.dynamic`. `tests/check/attrs.html` (500 `[data-aN]` + `[x i]`, `[hidden]`, `[title~=]`, 2000 elements): full restyle tries 1,022,415 → 15,674; display list identical to the slow restyle. `12ea8ea`. |
 
 ## F14 — text
@@ -172,7 +172,7 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 |---|---|---|---|
 | F18.1 | In-place attribute capacity | PARTIAL | Done: `h_set_attr` returns early when the attribute already holds the same bytes (no arena copy, no `_touch`; `<img src>` still re-runs `h_img`; MutationObserver records come from the runtime and still fire). `tests/check/samewrite.html`: 40 same-value writes not copied, elements styled 18→12, values and observer unchanged. Not done: reusing a value's memory in place — the inline-style cache (`inl_src`), `svg.signature` and display-list text all rely on a value never changing where it is; needs a per-attribute generation first. `0d927ce`. |
 | F18.2 | Per-node buffers for id/class/style | TODO | UNCHANGED_SINCE_AUDIT. |
-| F18.3 | CSSOM parsed declaration list | TODO | UNCHANGED_SINCE_AUDIT: `style_write` `src/motor/rt/dom.cst:921`. |
+| F18.3 | CSSOM parsed declaration list | PARTIAL | Same change as S22. S22-css. |
 
 ## F19 — JIT images/cache/parses
 
@@ -207,7 +207,7 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 | S19 | Grow qSA buffer, remove 16384 cap | VERIFIED_DONE | Same as F9.2. `658d3d8`. |
 | S20 | Hoist `dl.count` in `_paint` | VERIFIED_DONE | `ncmd` hoisted out of `_paint` loop. `cc4d68e`. |
 | S21 | Remove duplicate `_sheets_now` | VERIFIED_DONE | `6f93b96`; `src/page/page.cst:1472`. |
-| S22 | CSSOM parsed declaration list | TODO | `src/motor/rt/dom.cst:921`; same as F18.3. |
+| S22 | CSSOM parsed declaration list | PARTIAL | Done in `style_write`: when the property is declared once, writing its current value returns without touching the attribute, and another value replaces it where it is (one concat, order kept as Chromium keeps it) instead of cutting it out and appending; duplicates keep the old path. `tests/check/cssom.html`: 7 values read back identical to Chromium headless; 1000 same-value writes → 0 attribute writes, 101 in place. Motor suite 17/17 + media. Not done: a parsed declaration list per element (the attribute text stays the source of truth; each write still reads it). S22-css. |
 | S23 | Cache `document.all`/`title`/`styleSheets` | VERIFIED_DONE | `__treeGen()` (native, `dom.tree_gen`: nodes in/out, attributes) lets the prelude keep `document.all`'s list, the `<title>` element (its text still read each time) and the `document.styleSheets` object (now the same object while nothing changes, as in Chromium). `tests/check/docall.html`: 11 results identical to Chromium headless; 300 reads of all three: 2 ms cached vs 51 ms when each read follows a change (the old cost). Motor suite 17/17 + media. `b701cae`. |
 | S24 | Canvas present without full copy/upload | TODO | `src/paint/canvas2d.cst:183-231`; `src/ui/page_view.cst:1549`. |
 | S25 | WASM tier-up for hot functions | TODO | `src/motor/rt/wasm_exec.cst`, `wasm.cst`. |
