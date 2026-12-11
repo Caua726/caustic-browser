@@ -11,6 +11,13 @@ for mode in fast slow; do
   echo "$mode: $r, first ran at $a ms"
   [ "$r" = 'data-r="abceDW"' ] || { echo "FAIL $mode: order"; fails=$((fails+1)); }
   if [ $mode = fast ] && [ "${a:-9999}" -ge 1200 ]; then echo "FAIL: the first waited for the slow one"; fails=$((fails+1)); fi
+  if [ $mode = fast ]; then
+    # defer after those in turn and before DOMContentLoaded; async when it comes, without holding
+    # any of them; load after all; neither writes into the document.
+    r=$(env -u WAYLAND_DISPLAY xvfb-run -a timeout 60 $BIN --run http://127.0.0.1:5219/two 2>/dev/null | grep -o 'data-r="[^"]*"')
+    echo "async and defer: $r"
+    [ "$r" = 'data-r="aqc1d12DkbW"' ] || { echo "FAIL async and defer"; fails=$((fails+1)); }
+  fi
   kill $SP; wait $SP 2>/dev/null
 done
 [ $fails = 0 ] && echo "order: all checks pass"

@@ -87,8 +87,8 @@ struct ImgWatch {
 struct RunUnit {
     text as *u8;
     n    as i64;
-    last as *ScriptSlot;     // the last script in it, and the number of the one after
-    idx_end as i64;
+    last as *ScriptSlot;     // the last script in it, when that may write into the document
+    seq  as i64;
     next as *RunUnit;
 }
 struct ScriptSlot {
@@ -98,6 +98,9 @@ struct ScriptSlot {
     module as i64;
     next   as *ScriptSlot;
     done as i64;         // its text is here, or never will be
+    idx  as i64;         // its number, for document.currentScript
+    when as i64;         // 0 in its turn, 1 when it comes (async), 2 after those in turn (defer)
+    unit as i64;         // the unit it is in, 0 none yet
     url  as *u8;         // where it is from; null when it is in the document
 }
 
@@ -129,9 +132,7 @@ struct Page {
     js_script as i64;
     units_first as *RunUnit;
     units_last  as *RunUnit;
-    // The first script no unit has yet, its number, and 1 when there is none left.
-    slot_next   as *ScriptSlot;
-    slot_idx    as i64;
+    // 1 when every script is in a unit.
     units_all   as i64;
     unit_now    as *RunUnit;  // the one running
     tree        as *tree.Parser;  // as it stands, until no script can write into the document
@@ -1067,8 +1068,6 @@ fn _start_document(p as *Page) as void {
     p.title[0] = cast(u8, 0);
     p.units_first = cast(*RunUnit, 0);
     p.units_last = cast(*RunUnit, 0);
-    p.slot_next = cast(*ScriptSlot, 0);
-    p.slot_idx = 0;
     p.units_all = 0;
     p.units_gone = 0;
     p.unit_now = cast(*RunUnit, 0);
@@ -1499,10 +1498,18 @@ fn _slot_of(p as *Page, x as *dom.Node, old as **ScriptSlot) as i64 {
         sl.n = 0;
         sl.module = 0;
         sl.done = 1;
+        sl.unit = 0;
         sl.url = cast(*u8, 0);
     }
     sl.node = x;
     sl.next = cast(*ScriptSlot, 0);
+    sl.idx = 0;
+    if (p.scripts_last != null) { sl.idx = p.scripts_last.idx + 1; }
+    sl.when = 0;
+    if (src != null && style.slow() == 0) {
+        if (dom.find_attr(x, "async", 5) != null) { sl.when = 1; }
+        else if (dom.find_attr(x, "defer", 5) != null) { sl.when = 2; }
+    }
     if (p.scripts_last == null) { p.scripts_first = sl; } else { p.scripts_last.next = sl; }
     p.scripts_last = sl;
     if (fresh == 0) { return 0; }
@@ -1529,6 +1536,10 @@ fn _modules_last(p as *Page) as void {
     ml.done = 1;
     ml.module = 0;
     ml.url = cast(*u8, 0);
+    ml.when = 2;
+    ml.unit = 0;
+    ml.idx = 0;
+    if (p.scripts_last != null) { ml.idx = p.scripts_last.idx + 1; }
     ml.next = cast(*ScriptSlot, 0);
     if (p.scripts_last == null) { p.scripts_first = ml; } else { p.scripts_last.next = ml; }
     p.scripts_last = ml;
@@ -1550,6 +1561,8 @@ fn _ask_scripts(p as *Page) as void {
 fn _doc_write(p as *Page, q as *i64) as i64 {
     let is *dom.Node as n = cast(*dom.Node, q[0]);
     if (p.tree == null || n == null || p.unit_now == null || p.unit_now.last == null || p.unit_now.last.node != n) { return 0; }
+    // One that is not in the parser's way cannot write into it.
+    if (p.unit_now.last.when != 0) { return 1; }
     if (p.write_node == null) {
         if (tree.cut(p.tree, n) == 0) { return 0; }
         p.write_node = n;
@@ -1603,8 +1616,12 @@ fn _write_end(p as *Page) as void {
     if (modules == 1) { _modules_last(p); }
     p.unit_now.next = cast(*RunUnit, 0);
     p.units_last = p.unit_now;
-    p.slot_next = me.next;
-    p.slot_idx = p.unit_now.idx_end;
+    // What was in a unit after it is in none.
+    let is *ScriptSlot as s with mut = p.scripts_first;
+    while (s != null) {
+        if (s.unit > p.unit_now.seq) { s.unit = 0; }
+        s = s.next;
+    }
     p.units_all = 0;
     p.write_node = cast(*dom.Node, 0);
 }
@@ -1628,7 +1645,8 @@ fn _script_arrived(p as *Page, j as *fetcher.Job) as void {
 fn _unit_add(p as *Page, text as *u8, n as i64) as void {
     let is *RunUnit as u = cast(*RunUnit, arena.alloc(&p.docs_a, sizeof(RunUnit)));
     u.text = text; u.n = n; u.next = cast(*RunUnit, 0);
-    u.last = cast(*ScriptSlot, 0); u.idx_end = 0;
+    u.last = cast(*ScriptSlot, 0); u.seq = 1;
+    if (p.units_last != null) { u.seq = p.units_last.seq + 1; }
     if (p.units_last == null) { p.units_first = u; } else { p.units_last.next = u; }
     p.units_last = u;
 }
@@ -1659,48 +1677,95 @@ fn _may_write(t as *u8, n as i64) as i64 {
     }
     return 0;
 }
-// Units of the scripts that are here and have nothing before them still on its way. 1 when it
-// made any.
+// Whether a script can go in a unit now: here, and nothing it waits for still on its way. state
+// is what is before it: 1 one in its turn not here, 2 one deferred not here, 3 both.
+fn _slot_ready(s as *ScriptSlot, state as i64) as i64 {
+    if (s.unit != 0 || s.done == 0) { return 0; }
+    if (s.when == 1) { return 1; }
+    if (s.when == 2) { return cast(i64, state == 0); }
+    return cast(i64, (state & 1) == 0);
+}
+fn _turns_here(p as *Page) as i64 {
+    let is *ScriptSlot as s with mut = p.scripts_first;
+    while (s != null) {
+        if (s.when == 0 && s.unit == 0 && s.done == 0) { return 0; }
+        s = s.next;
+    }
+    return 1;
+}
+fn _any_ready(p as *Page) as i64 {
+    let is *ScriptSlot as s with mut = p.scripts_first;
+    let is i64 as state with mut = cast(i64, _turns_here(p) == 0) * 2;
+    while (s != null) {
+        if (_slot_ready(s, state) == 1) { return 1; }
+        if (s.unit == 0 && s.done == 0) {
+            if (s.when == 0) { state = state | 1; }
+            if (s.when == 2) { state = state | 2; }
+        }
+        s = s.next;
+    }
+    return 0;
+}
+// Units of the scripts that can run: those in their turn, then those deferred once there are no
+// more of them to come, then what came by itself. 1 when it made any.
 fn _units_more(p as *Page) as i64 {
     let is i64 as total with mut = 0;
-    let is *ScriptSlot as s with mut = p.slot_next;
-    while (s != null && s.done == 1) { total = total + s.n + 96; s = s.next; }
-    let is *ScriptSlot as stop = s;
+    let is *ScriptSlot as s with mut = p.scripts_first;
+    while (s != null) { if (s.unit == 0 && s.done == 1) { total = total + s.n + 96; } s = s.next; }
     let is *RunUnit as was = p.units_last;
-    if (total > 0) {
-        let is *u8 as b = arena.alloc(&p.docs_a, total + 1);
-        let is i64 as start with mut = 0;
-        let is i64 as at with mut = 0;
-        s = p.slot_next;
-        while (s != stop) {
-            if (s.text != null) {
-                let is i64 as alone = cast(i64, s.n > BIG_SCRIPT || jshost.parses(s.text, s.n) == 0);
-                // One that may write into the document ends its unit: what is after it may change.
-                let is i64 as writes = _may_write(s.text, s.n);
-                if (alone == 1 && at > start) { _unit_add(p, cast(*u8, cast(i64, b) + start), at - start); p.units_last.idx_end = p.slot_idx; start = at; }
-                at = at + _unit_marker(cast(*u8, cast(i64, b) + at), p.slot_idx, 0);
-                mem.memcpy(cast(*u8, cast(i64, b) + at), s.text, s.n);
-                at = at + s.n;
-                mem.memcpy(cast(*u8, cast(i64, b) + at), "\n", 1);
-                at = at + 1;
-                if (alone == 1 || writes == 1) { _unit_add(p, cast(*u8, cast(i64, b) + start), at - start); p.units_last.last = s; p.units_last.idx_end = p.slot_idx + 1; start = at; }
+    let is *u8 as b = arena.alloc(&p.docs_a, total + 1);
+    let is i64 as start with mut = 0;
+    let is i64 as at with mut = 0;
+    let is i64 as pass with mut = 0;
+    while (pass < 3) {
+        let is i64 as when with mut = 0;
+        let is i64 as state with mut = 0;
+        if (pass == 1) { when = 2; state = cast(i64, _turns_here(p) == 0); }
+        if (pass == 2) { when = 1; }
+        s = p.scripts_first;
+        while (s != null) {
+            if (s.when == when && s.unit == 0) {
+                if (_slot_ready(s, state) == 0) { if (when == 0) { state = state | 1; } if (when == 2) { state = state | 2; } }
+                else if (s.text == null) { s.unit = 1; }
+                else {
+                    let is i64 as alone = cast(i64, s.n > BIG_SCRIPT || jshost.parses(s.text, s.n) == 0);
+                    // One that may write into the document ends its unit: what is after it may change.
+                    let is i64 as writes = _may_write(s.text, s.n);
+                    if (alone == 1 && at > start) { _unit_add(p, cast(*u8, cast(i64, b) + start), at - start); start = at; }
+                    at = at + _unit_marker(cast(*u8, cast(i64, b) + at), s.idx, 0);
+                    mem.memcpy(cast(*u8, cast(i64, b) + at), s.text, s.n);
+                    at = at + s.n;
+                    mem.memcpy(cast(*u8, cast(i64, b) + at), "\n", 1);
+                    at = at + 1;
+                    s.unit = 1;
+                    if (p.units_last != null) { s.unit = p.units_last.seq + 1; }
+                    if (alone == 1 || writes == 1) { _unit_add(p, cast(*u8, cast(i64, b) + start), at - start); p.units_last.last = s; start = at; }
+                }
             }
-            p.slot_idx = p.slot_idx + 1;
             s = s.next;
         }
-        if (at > start) { _unit_add(p, cast(*u8, cast(i64, b) + start), at - start); p.units_last.idx_end = p.slot_idx; }
+        pass = pass + 1;
     }
-    p.slot_next = stop;
-    if (stop == null) { p.units_all = 1; }
+    if (at > start) { _unit_add(p, cast(*u8, cast(i64, b) + start), at - start); }
+    p.units_all = 1;
+    s = p.scripts_first;
+    while (s != null) { if (s.unit == 0) { p.units_all = 0; } s = s.next; }
     return cast(i64, p.units_last != was);
+}
+// Whether all there is to wait for came by itself: the document is ready without it.
+fn _only_async(p as *Page) as i64 {
+    let is *ScriptSlot as s with mut = p.scripts_first;
+    while (s != null) {
+        if (s.unit == 0 && s.when != 1) { return 0; }
+        s = s.next;
+    }
+    return 1;
 }
 fn _run_scripts(p as *Page) as void {
     if (p.scripts_first == null) { return; }
     _js_mark_sheets(p);
     p.units_first = cast(*RunUnit, 0);
     p.units_last = cast(*RunUnit, 0);
-    p.slot_next = p.scripts_first;
-    p.slot_idx = 0;
     p.units_all = 0;
     p.units_gone = 0;
     p.unit_now = cast(*RunUnit, 0);
@@ -1717,7 +1782,7 @@ fn _all_in(p as *Page) as void {
     if (p.scripts_first == null) { p.scripts_ran = 1; }
     if (p.loaded == 0) { _sheets_in(p); }
     // As soon as the first is here: the rest run in their order as they come (__runScriptSlot).
-    if (p.scripts_ran == 0 && (p.scripts_out == 0 || (style.slow() == 0 && p.scripts_first.done == 1))) { p.scripts_wait = 1; }
+    if (p.scripts_ran == 0 && (p.scripts_out == 0 || (style.slow() == 0 && _any_ready(p) == 1))) { p.scripts_wait = 1; }
 }
 fn _scripts_go(p as *Page) as void {
     p.scripts_wait = 0;
@@ -3854,7 +3919,7 @@ fn _js_frame(user as *u8, op as i64, a as i64) as i64 {
             k = a;
             while (un != null && k > 0) { un = un.next; k = k - 1; }
         }
-        if (un == null && p.units_all == 0) { return 0 - 1; }
+        if (un == null && p.units_all == 0) { if (_only_async(p) == 1) { return 0 - 2; } return 0 - 1; }
         if (un == null) { p.units_gone = 1; _tree_done(p); return 0; }
         p.unit_now = un;
         slot_answer[0] = cast(i64, un.text);
