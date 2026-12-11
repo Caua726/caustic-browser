@@ -164,6 +164,9 @@ struct Page {
     gone_style as i64;
     paint_a  as arena.Arena;   // what a frame painted without a layout holds on to
     look_a   as arena.Arena;   // the styles of boxes kept through a change only paint sees
+    // And those of parts of them kept through a change to those parts (_kept_parts).
+    look_more as [8]arena.Arena;
+    look_n    as i64;
     laid_tree  as i64;   // dom.box_gen when its boxes were made (tree_gen the old way)
     laid_fonts as i64;   // and the fonts measurement had seen
     st_cap     as i64;   // how big its styles may grow before all of them are made again
@@ -270,7 +273,7 @@ fn unload(p as *Page) as void {
     _retire(&p.box_a);
     _retire(&p.tmp_a);
     _retire(&p.paint_a);
-    _retire(&p.look_a);
+    _retire_look(p);
     anim.free(&p.motion);
     p.loaded = 0;
     p.started = 0;
@@ -1026,6 +1029,7 @@ fn _start_document(p as *Page) as void {
     arena.init(&p.box_a);
     arena.init(&p.paint_a);
     arena.init(&p.look_a);
+    p.look_n = 0;
     p.laid_tree = 0 - 1;
     p.laid_fonts = 0 - 1;
     p.st_cap = 0;
@@ -2401,7 +2405,7 @@ fn relayout(p as *Page, vw as f64, vh as f64, l as *dl.List) as void {
     let is i64 as resized = cast(i64, vw != p.engine.vw || vh != p.engine.vh);
     if (resized == 1 && p.engine.viewport == 1) { _style_again(p, vw, vh); }
     _retire_boxes(p);
-    _retire(&p.look_a);
+    _retire_look(p);
     _retire_paint(p);
     p.c.hits = cast(*bx.HitItem, 0);
     p.c.nhits = 0;
@@ -2614,6 +2618,8 @@ fn _has_has(p as *Page) as i64 {
     if (style.slow() == 1) { return sh.saw_has; }
     return p.engine.has_has;
 }
+// 1 when the last styling was of a part: style.touched_at says what it styled.
+let is i64 as style_part_last with mut = 0;
 fn _style_again(p as *Page, vw as f64, vh as f64) as void {
     p.style_gen = p.style_gen + 1;
     let is i64 as t0 = _us_now();
@@ -2626,6 +2632,7 @@ fn _style_again(p as *Page, vw as f64, vh as f64) as void {
         (_has_has(p) == 0 || style.has_targeted(&p.engine, &p.doc) == 1)) {
         p.st_small = p.st_small + 1;
         style.style_touched(&p.engine, &p.doc);
+        style_part_last = 1;
         n_style_inc = n_style_inc + 1;
         st_us = st_us + _us_now() - t0;
         st_n = st_n + 1;
@@ -2635,6 +2642,7 @@ fn _style_again(p as *Page, vw as f64, vh as f64) as void {
     }
     p.doc.style_full = 0;
     p.st_small = 0;
+    style_part_last = 0;
     let is arena.Arena as old with mut = p.style_a;
     arena.init(&p.style_a);
     style.style_document(&p.engine, &p.doc, vw, vh);
@@ -2957,6 +2965,50 @@ fn _take_styles(a as *bx.Box, b as *bx.Box) as void {
 let is i64 as _force_layout with mut = 0 - 1;
 
 // 1 when the page's boxes still hold and have taken its new styles.
+fn _retire_look(p as *Page) as void {
+    _retire(&p.look_a);
+    let is i64 as i with mut = 0;
+    while (i < p.look_n) { _retire(&p.look_more[i]); i = i + 1; }
+    p.look_n = 0;
+}
+// After a styling of a part: boxes made again for each element styled whose parent was not, as
+// build makes them, and compared with those there; when all are the same, those take the new
+// styles and the rest keep theirs, which nothing changed. 0 when that cannot be said.
+let is i64 as n_kept_parts with mut = 0;
+let is i64 as n_part_boxes with mut = 0;
+fn kept_parts() as i64 { return n_kept_parts; }
+fn _kept_parts(p as *Page) as i64 {
+    if (style_part_last == 0 || style.slow() == 1 || style.touched_n() == 0 || style.touched_n() > 256 || p.look_n >= 8) { return 0; }
+    let is arena.Arena as a with mut;
+    arena.init(&a);
+    let is *arena.Arena as was = p.c.a;
+    p.c.a = &a;
+    let is i64 as ok with mut = 1;
+    let is i64 as made with mut = 0;
+    let is i64 as k with mut = 0;
+    while (k < style.touched_n() && ok == 1) {
+        let is *dom.Node as n = style.touched_at(k);
+        k = k + 1;
+        if (n.parent != null && n.parent.kind == dom.ELEMENT && style.styled_last(n.parent) == 1) { continue; }
+        let is *bx.Box as old = layout.box_of(p.root, n);
+        if (old == null || old.parent == null) { ok = 0; break; }
+        let is *bx.Box as fresh = layout.boxes_part(&p.c, n, old.parent);
+        if (fresh == null || _same_boxes(old, fresh, 0) == 0) { ok = 0; break; }
+        _take_styles(old, fresh);
+        made = made + 1;
+    }
+    p.c.a = was;
+    if (ok == 0 || made == 0) {
+        // What was taken already is in a, which then has to stay with the rest.
+        if (made > 0) { p.look_more[p.look_n] = a; p.look_n = p.look_n + 1; }
+        else { arena.free(&a); }
+        return 0;
+    }
+    p.look_more[p.look_n] = a;
+    p.look_n = p.look_n + 1;
+    n_part_boxes = n_part_boxes + made;
+    return 1;
+}
 fn _kept_boxes(p as *Page) as i64 {
     if (_force_layout < 0) { _force_layout = cast(i64, env.getenv("CAUSTIC_FORCE_LAYOUT") != null); }
     if (_force_layout == 1 || style.slow() == 1 || p.root == null) { return 0; }
@@ -2969,6 +3021,13 @@ fn _kept_boxes(p as *Page) as i64 {
     if (p.engine.reflow == 1) {
         n_kept_miss = n_kept_miss + 1;
         return 0;
+    }
+    if (_kept_parts(p) == 1) {
+        _let_go_of_styles(p);
+        anim.after_layout(&p.motion, p.root);
+        n_kept = n_kept + 1;
+        n_kept_parts = n_kept_parts + 1;
+        return 1;
     }
     let is arena.Arena as a with mut;
     arena.init(&a);
@@ -2983,7 +3042,7 @@ fn _kept_boxes(p as *Page) as i64 {
     }
     _take_styles(p.root, fresh);
     // The styles made for boxes that have none of their own are in a; the boxes now point there.
-    _retire(&p.look_a);
+    _retire_look(p);
     p.look_a = a;
     _let_go_of_styles(p);
     anim.after_layout(&p.motion, p.root);
