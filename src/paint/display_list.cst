@@ -111,20 +111,45 @@ struct Cmd {
     r2     as f64;    // RECT, STROKE: the other three corners, clockwise from radius
     r3     as f64;
     r4     as f64;
-    family as *u8;    // RUN only: as CSS writes it, null for the interface's
     italic as i64;    // RUN only
     deco   as i64;    // RUN: DECO_* bits. IMAGE: 1 to use it as a mask of color
     fixed  as i64;    // does not move when the page scrolls
-    img    as *Image; // IMAGE only
+    // IMAGE its picture, GRADIENT its paint, SVG its element, MOVED its six numbers, RUN its
+    // family (null for the interface's): one place for what only one kind has (img_of, ...).
+    ptr    as *u8;
     rw     as f64;    // RUN only: how wide layout measured it
     rh     as f64;    // RUN only: and how tall
     ls     as f64;    // RUN only: letter-spacing, added after every character
-    grad   as *GradPaint;   // GRADIENT only
-    node   as *u8;    // SVG only: its element
-    bw     as [4]f64; // RING only: top, right, bottom, left
-    bc     as [4]i64; // RING only: 0xAARRGGBB
-    m      as *f64;   // MOVED only: six numbers
     th     as i64;    // TEXT, RUN: its text's hash once worked out, 0 until then
+}
+
+// What only one kind of command has, or null for any other kind.
+fn img_of(c as *Cmd) as *Image { if (c.kind == IMAGE) { return cast(*Image, c.ptr); } return cast(*Image, 0); }
+fn grad_of(c as *Cmd) as *GradPaint { if (c.kind == GRADIENT) { return cast(*GradPaint, c.ptr); } return cast(*GradPaint, 0); }
+fn node_of(c as *Cmd) as *u8 { if (c.kind == SVG) { return c.ptr; } return cast(*u8, 0); }
+fn m_of(c as *Cmd) as *f64 { if (c.kind == MOVED) { return cast(*f64, c.ptr); } return cast(*f64, 0); }
+fn family_of(c as *Cmd) as *u8 { if (c.kind == RUN) { return c.ptr; } return cast(*u8, 0); }
+
+// A RING's four border widths (top, right, bottom, left) and colours (0xAARRGGBB) are kept in
+// fields only text has: rw, rh, ls, leading and weight, italic, deco, len. Every command was 64
+// bytes bigger for them.
+fn ring_w(c as *Cmd, k as i64) as f64 {
+    if (k == 0) { return c.rw; }
+    if (k == 1) { return c.rh; }
+    if (k == 2) { return c.ls; }
+    return c.leading;
+}
+fn ring_c(c as *Cmd, k as i64) as i64 {
+    if (k == 0) { return c.weight; }
+    if (k == 1) { return c.italic; }
+    if (k == 2) { return c.deco; }
+    return c.len;
+}
+fn ring_set(c as *Cmd, k as i64, w as f64, col as i64) as void {
+    if (k == 0) { c.rw = w; c.weight = col; }
+    else if (k == 1) { c.rh = w; c.italic = col; }
+    else if (k == 2) { c.ls = w; c.deco = col; }
+    else { c.leading = w; c.len = col; }
 }
 
 struct List {
@@ -206,7 +231,7 @@ fn _note_image(l as *List, i as i64) as void {
 // c, already in l, becomes a picture.
 fn make_image(l as *List, c as *Cmd, img as *Image) as void {
     c.kind = IMAGE;
-    c.img = img;
+    c.ptr = cast(*u8, img);
     _note_image(l, (cast(i64, c) - cast(i64, l.cmds)) / sizeof(Cmd));
 }
 // How many pictures l holds, and where the k-th is; -1 for how many when that is not known.
@@ -265,11 +290,10 @@ fn _plain(c as *Cmd) as void {
     c.r2 = c.radius;
     c.r3 = c.radius;
     c.r4 = c.radius;
-    c.family = cast(*u8, 0);
+    c.ptr = cast(*u8, 0);
     c.italic = 0;
     c.deco = 0;
     c.fixed = 0;
-    c.img = cast(*Image, 0);
     c.rw = 0.0;
     c.rh = 0.0;
 }
@@ -297,7 +321,7 @@ fn run(l as *List, x as f64, y as f64, s as *u8, n as i64, family as *u8, size a
     if (text(l, x, y, 0.0 - 1.0, s, n, size, weight, 0.0, color) == 0) { return cast(*Cmd, 0); }
     let is *Cmd as c = at(l, l.n - 1);
     c.kind = RUN;
-    c.family = family;
+    c.ptr = family;
     c.italic = italic;
     c.deco = deco;
     c.alpha = alpha;
@@ -335,7 +359,7 @@ fn gradient(l as *List, x as f64, y as f64, w as f64, h as f64, g as *GradPaint,
     let is *Cmd as c = box(l, x, y, w, h, 16777215, alpha);
     if (cast(i64, c) != 0) {
         c.kind = GRADIENT;
-        c.grad = g;
+        c.ptr = cast(*u8, g);
     }
     return c;
 }
@@ -350,7 +374,7 @@ fn svg(l as *List, x as f64, y as f64, w as f64, h as f64, node as *u8, color as
     let is *Cmd as c = box(l, x, y, w, h, color, alpha);
     if (cast(i64, c) != 0) {
         c.kind = SVG;
-        c.node = node;
+        c.ptr = node;
     }
     return c;
 }
@@ -365,7 +389,7 @@ fn moved(l as *List, x as f64, y as f64, w as f64, h as f64, m as *f64) as *Cmd 
     let is *Cmd as c = box(l, x, y, w, h, 0, 1.0);
     if (cast(i64, c) != 0) {
         c.kind = MOVED;
-        c.m = m;
+        c.ptr = cast(*u8, m);
     }
     return c;
 }
@@ -435,8 +459,8 @@ fn _hash(c as *Cmd) as i64 {
     if ((c.kind == TEXT || c.kind == RUN) && cast(i64, c.text) != 0) {
         h = _th(c);
     }
-    if (c.kind == GRADIENT && cast(i64, c.grad) != 0) {
-        let is *GradPaint as g = c.grad;
+    if (c.kind == GRADIENT && cast(i64, c.ptr) != 0) {
+        let is *GradPaint as g = grad_of(c);
         h = _mix(h, g.kind);
         h = _mix(h, g.repeating);
         h = _mix_f(h, g.dx);
@@ -454,10 +478,11 @@ fn _hash(c as *Cmd) as i64 {
             i = i + 1;
         }
     }
-    if (c.kind == MOVED && cast(i64, c.m) != 0) {
+    if (c.kind == MOVED && cast(i64, c.ptr) != 0) {
+        let is *f64 as cm = m_of(c);
         let is i64 as i with mut = 0;
         while (i < 6) {
-            h = _mix_f(h, c.m[i]);
+            h = _mix_f(h, cm[i]);
             i = i + 1;
         }
     }
@@ -498,10 +523,10 @@ fn snap(l as *List, s as *Snap) as i64 {
     while (i < l.n) {
         let is *Cmd as c = cast(*Cmd, cast(i64, l.cmds) + i * sizeof(Cmd));
         s.hash[i] = _hash(c);
-        if (c.kind == MOVED && cast(i64, c.m) != 0) {
+        if (c.kind == MOVED && cast(i64, c.ptr) != 0) {
             let is i64 as k with mut = 0;
             while (k < 6) {
-                s.mats[i * 6 + k] = c.m[k];
+                s.mats[i * 6 + k] = m_of(c)[k];
                 k = k + 1;
             }
         }
@@ -520,14 +545,10 @@ fn _same(a as *Cmd, ha as i64, b as *Cmd) as i64 {
     if (a.color != b.color || a.alpha != b.alpha || a.fixed != b.fixed || a.len != b.len) { return 0; }
     if (a.size != b.size || a.weight != b.weight || a.leading != b.leading || a.italic != b.italic) { return 0; }
     if (a.deco != b.deco || a.rw != b.rw || a.rh != b.rh || a.ls != b.ls) { return 0; }
-    if (cast(i64, a.img) != cast(i64, b.img)) { return 0; }
+    if (cast(i64, a.ptr) != cast(i64, b.ptr)) { return 0; }
     // A rule can change what is inside a drawing with nothing out here to show for it.
     if (a.kind == SVG) { return 0; }
     let is i64 as k with mut = 0;
-    while (k < 4) {
-        if (a.bw[k] != b.bw[k] || a.bc[k] != b.bc[k]) { return 0; }
-        k = k + 1;
-    }
     return cast(i64, ha == _hash(b));
 }
 
@@ -550,10 +571,10 @@ fn same_lists(a as *List, b as *List) as i64 {
         let is *Cmd as x = at(a, i);
         let is *Cmd as y = at(b, i);
         if (x.kind == SVG) {
-            if (y.kind != SVG || cast(i64, x.node) != cast(i64, y.node) || x.x != y.x || x.y != y.y || x.w != y.w || x.h != y.h) { return 0; }
+            if (y.kind != SVG || cast(i64, x.ptr) != cast(i64, y.ptr) || x.x != y.x || x.y != y.y || x.w != y.w || x.h != y.h) { return 0; }
         } else {
             if (_same(x, _hash(x), y) == 0) { return 0; }
-            if (_same_c(x.family, y.family) == 0) { return 0; }
+            if (_same_c(family_of(x), family_of(y)) == 0) { return 0; }
         }
         i = i + 1;
     }
@@ -698,7 +719,7 @@ fn _compose(to as *f64, o as *f64, m as *f64, depth as i64) as void {
 fn _push_moved(c as *Cmd, depth as i64) as void {
     let is *f64 as o with mut = &_stack[0];
     if (depth > 0) { o = &_stack[(depth - 1) * 6]; }
-    _compose(&_stack[depth * 6], o, c.m, depth);
+    _compose(&_stack[depth * 6], o, m_of(c), depth);
 }
 
 // A transform that is all that changed, like something turning for as long as the page is
@@ -707,14 +728,14 @@ fn _push_moved(c as *Cmd, depth as i64) as void {
 fn _moved_group(a as *_Area, s as *Snap, l as *List, i as i64, depth as i64) as i64 {
     let is *Cmd as c0 = cast(*Cmd, cast(i64, l.cmds) + i * sizeof(Cmd));
     let is *Cmd as o0 = cast(*Cmd, cast(i64, s.cmds) + i * sizeof(Cmd));
-    if (c0.kind != MOVED || o0.kind != MOVED || cast(i64, c0.m) == 0) { return 0 - 1; }
+    if (c0.kind != MOVED || o0.kind != MOVED || cast(i64, c0.ptr) == 0) { return 0 - 1; }
     if (c0.x != o0.x || c0.y != o0.y || c0.w != o0.w || c0.h != o0.h || depth + 2 > _MAX_DEPTH) { return 0 - 1; }
     let is *f64 as up with mut = &_stack[0];
     if (depth > 0) { up = &_stack[(depth - 1) * 6]; }
     let is *f64 as was = &_stack[depth * 6];
     let is *f64 as now = &_stack[(depth + 1) * 6];
     _compose(was, up, &s.mats[i * 6], depth);
-    _compose(now, up, c0.m, depth);
+    _compose(now, up, m_of(c0), depth);
     let is i64 as k with mut = i + 1;
     while (k < l.n) {
         let is *Cmd as c = cast(*Cmd, cast(i64, l.cmds) + k * sizeof(Cmd));
