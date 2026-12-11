@@ -1927,7 +1927,28 @@ fn wt_sp(h as i64) as void {
     else { wt_s("(base - "); wt_dec(0 - h); }
     wt_s(")");
 }
-fn wt_slot(h as i64) as void { wt_s("*cast(*i64, "); wt_sp(h); wt_s(")"); }
+// A slot of the stack as the variable it is (s<k>), or in memory where a body wants its address.
+let is i64 as wt_maxh with mut = 0;
+fn wt_rslot(h as i64) as void {
+    if (h + 8 > wt_maxh) { wt_maxh = h + 8; }
+    wt_s("s"); wt_dec(h / 8);
+}
+fn wt_slot(h as i64) as void { wt_rslot(h); }
+fn wt_mslot(h as i64) as void { wt_s("*cast(*i64, "); wt_sp(h); wt_s(")"); }
+fn wt_local(i as i64) as void { wt_s("l"); wt_dec(i); }
+// The slots from lo up to h, to memory and back.
+fn wt_spill_from(lo0 as i64, h as i64) as void {
+    let is i64 as k with mut = lo0;
+    if (k < 0) { k = 0; }
+    while (k < h) { wt_mslot(k); wt_s(" = "); wt_rslot(k); wt_s(";\n"); k = k + 8; }
+}
+fn wt_reload_from(lo0 as i64, h as i64) as void {
+    let is i64 as k with mut = lo0;
+    if (k < 0) { k = 0; }
+    while (k < h) { wt_rslot(k); wt_s(" = "); wt_mslot(k); wt_s(";\n"); k = k + 8; }
+}
+fn wt_spill(h as i64) as void { wt_spill_from(h - 24, h); }
+fn wt_reload(h as i64) as void { wt_reload_from(h - 24, h); }
 fn wt_go(b as i64) as void { wt_s("blk = "); wt_dec(b); wt_s("; continue;\n"); }
 // keep values from the top at h down to where a block's height is, then on to block b.
 fn wt_branch(h as i64, keep as i64, height as i64, b as i64) as void {
@@ -1942,7 +1963,7 @@ fn wt_branch(h as i64, keep as i64, height as i64, b as i64) as void {
 }
 fn wt_size_of(code as i64, i as i64) as i64 {
     let is i64 as op = *cast(*i64, code + i * 8);
-    if (op == 5 || op == 6 || op == 7 || op == 12) { return 2; }
+    if (op == 1 || op == 2 || op == 3 || op == 5 || op == 6 || op == 7 || op == 12) { return 2; }
     if (op == 8 || op == 9) { return 4; }
     if (op == 10) { return 2 + (*cast(*i64, code + (i + 1) * 8) + 1) * 3; }
     if (op == 11) { return 1; }
@@ -1993,6 +2014,7 @@ fn w_tier_text(f as *WFunc, name as *u8) as i64 {
         i = i + 1;
     }
     // The blocks' texts, one after another; then the loop that picks one, around them.
+    wt_maxh = 0;
     let is i64 as starts = w_map((nb + 2) * 8);
     let is i64 as ends = w_map((nb + 2) * 8);
     wt_len = 0;
@@ -2024,7 +2046,11 @@ fn w_tier_text(f as *WFunc, name as *u8) as i64 {
         let is i64 as sz = wt_size_of(code, i);
         let is i64 as pc = code + i * 8;
         if (live == 1) {
-            if (op == 5 || op == 6 || op == 7) {
+            if (op == 1 || op == 2 || op == 3) {
+                let is i64 as li = *cast(*i64, pc + 8);
+                if (op == 1) { wt_rslot(h); wt_s(" = "); wt_local(li); wt_s(";\n"); h = h + 8; }
+                else { wt_local(li); wt_s(" = "); wt_rslot(h - 8); wt_s(";\n"); if (op == 2) { h = h - 8; } }
+            } else if (op == 5 || op == 6 || op == 7) {
                 let is i64 as t = *cast(*i64, pc + 8) / 8;
                 let is i64 as th with mut = h;
                 if (op != 7) { th = h - 8; }
@@ -2085,12 +2111,16 @@ fn w_tier_text(f as *WFunc, name as *u8) as i64 {
                 live = 0;
             } else if (op == 12) {
                 let is *WFunc as callee = cast(*WFunc, *cast(*i64, pc + 8));
+                let is i64 as at = h - callee.ty.np * 8;
+                wt_spill_from(at, h);
                 wt_s("w_ncall(cast(*WFunc, "); wt_hex(cast(i64, callee)); wt_s("), "); wt_sp(h); wt_s(");\n");
                 wt_s("if (cur.inst.mem0 != null) { mb = cur.inst.mem0.base; ml = cur.inst.mem0.size; }\n");
-                h = h - callee.ty.np * 8 + callee.ty.nr * 8;
+                h = at + callee.ty.nr * 8;
+                wt_reload_from(at, h);
             } else if (op == 13) {
                 let is *WType as ty = cast(*WType, *cast(*i64, pc + 8));
                 h = h - 8;
+                wt_spill_from(h - ty.np * 8, h);
                 wt_s("if (1 == 1) {\nlet is *WTable as tb = cast(*WTable, "); wt_hex(*cast(*i64, pc + 16)); wt_s(");\n");
                 wt_s("let is i64 as ti = "); wt_slot(h); wt_s(";\n");
                 wt_s("if (ti >= tb.n) { w_trap(\"table index is out of bounds\"); }\n");
@@ -2100,6 +2130,7 @@ fn w_tier_text(f as *WFunc, name as *u8) as i64 {
                 wt_s("w_ncall(callee, "); wt_sp(h); wt_s(");\n");
                 wt_s("if (cur.inst.mem0 != null) { mb = cur.inst.mem0.base; ml = cur.inst.mem0.size; }\n}\n");
                 h = h - ty.np * 8 + ty.nr * 8;
+                wt_reload_from(h - ty.nr * 8, h);
             } else {
                 let is i64 as size with mut = 0;
                 let is i64 as delta with mut = 0;
@@ -2131,8 +2162,16 @@ fn w_tier_text(f as *WFunc, name as *u8) as i64 {
     wt_s("fn js_strs() as void { }\nfn js_src() as *u8 { return cast(*u8, 0); }\n");
     wt_s("fn "); wt_s(name); wt_s("(cur as *WFunc, fp as i64) as void {\n");
     wt_s("let is i64 as base = fp + "); wt_dec(f.nlocals * 8); wt_s(";\n");
-    wt_s("let is i64 as lz with mut = fp + "); wt_dec(f.nparams * 8); wt_s(";\n");
-    wt_s("while (lz < base) { *cast(*i64, lz) = 0; lz = lz + 8; }\n");
+    // The locals, the parameters from where the caller put them; the stack's slots.
+    let is i64 as li with mut = 0;
+    while (li < f.nlocals) {
+        wt_s("let is i64 as "); wt_local(li); wt_s(" with mut = ");
+        if (li < f.nparams) { wt_s("*cast(*i64, fp + "); wt_dec(li * 8); wt_s(")"); } else { wt_s("0"); }
+        wt_s(";\n");
+        li = li + 1;
+    }
+    let is i64 as sk with mut = 0;
+    while (sk * 8 < wt_maxh + 24) { wt_s("let is i64 as s"); wt_dec(sk); wt_s(" with mut = 0;\n"); sk = sk + 1; }
     wt_s("let is i64 as mb with mut = 0;\nlet is i64 as ml with mut = 0;\n");
     wt_s("if (cur.inst.mem0 != null) { mb = cur.inst.mem0.base; ml = cur.inst.mem0.size; }\n");
     wt_s("let is i64 as blk with mut = 0;\nwhile (1 == 1) {\n");
