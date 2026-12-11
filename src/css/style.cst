@@ -104,6 +104,7 @@ struct Engine {
     root_em  as f64;
     has_has  as i64;
     state_sibling as i64;      // a rule asks about a person's doing across + or ~
+    has_sibling as i64;        // a rule with :has() in it has + or ~ in it too
     reflow   as i64;           // since styling began, an element changed in what layout reads
     era      as i64;           // the styling of all of it that the styles in memory are from
     asks_value as i64;         // a rule reads [value] or :empty, which typing into a field changes
@@ -195,6 +196,7 @@ fn init(e as *Engine, a as *arena.Arena, ia as *arena.Arena, base as *u8) as voi
     e.root_em = 16.0;
     e.has_has = 0;
     e.state_sibling = 0;
+    e.has_sibling = 0;
     e.asks_value = 0;
     e.reflow = 0;
     e.base = base;
@@ -299,7 +301,10 @@ fn _selector_sibling(x as *sh.Selector, depth as i64) as i64 {
 fn _index(e as *Engine, x as *sh.Selector, r as *sh.Rule) as void {
     let is *Entry as en = cast(*Entry, arena.alloc(e.ia, sizeof(Entry)));
     // A rule that looks down from an element: this page's styles cannot be redone a part at a time.
-    if (e.has_has == 0 && _selector_has(x, 0) == 1) { e.has_has = 1; }
+    if (_selector_has(x, 0) == 1) {
+        e.has_has = 1;
+        if (e.has_sibling == 0 && _selector_sibling(x, 0) == 1) { e.has_sibling = 1; }
+    }
     if (e.asks_value == 0 && _selector_value(x, 0) == 1) { e.asks_value = 1; }
     en.sel = x;
     en.rule = r;
@@ -701,6 +706,94 @@ fn _any_in_list(n as *dom.Node, l0 as *sh.Selector) as i64 {
     return 0;
 }
 
+// Which :has() each element was asked, and its answers, for finding what a change flips: a page
+// with :has() no longer styles all of itself for every change. More than 64 kinds, and it does.
+let is [64]i64 as _has_sel with mut;
+let is i64 as _has_n with mut = 0;
+let is i64 as _has_full with mut = 0;
+let is i64 as _has_era with mut = 0;
+let is i64 as _has_flipped with mut = 0;
+let is i64 as _has_mark with mut = 1;
+let is i64 as _has_looked with mut = 0;
+fn has_flipped() as i64 { return _has_flipped; }
+fn has_looked() as i64 { return _has_looked; }
+fn _has_index(s as *sh.Simple) as i64 {
+    let is i64 as i with mut = 0;
+    while (i < _has_n) {
+        if (_has_sel[i] == cast(i64, s)) { return i; }
+        i = i + 1;
+    }
+    if (_has_n == 64) { _has_full = 1; return 0 - 1; }
+    _has_sel[_has_n] = cast(i64, s);
+    _has_n = _has_n + 1;
+    return _has_n - 1;
+}
+fn _has_note(n as *dom.Node, s as *sh.Simple, ans as i64) as void {
+    let is i64 as i = _has_index(s);
+    if (i < 0) { return; }
+    if (n.has_era != _has_era) { n.has_era = _has_era; n.has_asked = 0; n.has_true = 0; }
+    let is i64 as bit = 1 << i;
+    n.has_asked = n.has_asked | bit;
+    if (ans == 1) { n.has_true = n.has_true | bit; } else { n.has_true = n.has_true & (0 - 1 - bit); }
+}
+// Whether an element's :has() answers are still what styling saw: when not, it and what
+// follows from it are styled again (marked as a change to it is).
+fn _has_still(c as *dom.Node) as void {
+    if (c.kind != dom.ELEMENT || c.has_era != _has_era || c.has_asked == 0 || (c.sd & 5) != 0) { return; }
+    _has_looked = _has_looked + 1;
+    let is i64 as i with mut = 0;
+    while (i < _has_n) {
+        let is i64 as bit = 1 << i;
+        if ((c.has_asked & bit) != 0) {
+            let is *sh.Simple as s = cast(*sh.Simple, _has_sel[i]);
+            let is i64 as now = _has_below(c, s.sub);
+            if (now != cast(i64, (c.has_true & bit) != 0)) {
+                _has_flipped = _has_flipped + 1;
+                // What asked it is under it, or, with + or ~ in the rule, after it too.
+                c.sd = c.sd | _has_mark;
+                let is *dom.Node as up with mut = c.parent;
+                while (up != null && (up.sd & 2) == 0) { up.sd = up.sd | 2; up = up.parent; }
+                return;
+            }
+        }
+        i = i + 1;
+    }
+}
+fn _has_visit(n as *dom.Node, depth as i64) as void {
+    if (depth > MAX_DEPTH || n.sd == 0) { return; }
+    _has_still(n);
+    let is *dom.Node as p with mut = n.prev;
+    while (p != null) {
+        if (p.sd == 0) { _has_still(p); }
+        p = p.prev;
+    }
+    let is *dom.Node as c with mut = n.first;
+    while (c != null) {
+        if (c.kind == dom.ELEMENT && c.sd != 0) { _has_visit(c, depth + 1); }
+        c = c.next;
+    }
+    if (n.shadow != null && n.shadow.sd != 0) {
+        c = n.shadow.first;
+        while (c != null) {
+            if (c.kind == dom.ELEMENT && c.sd != 0) { _has_visit(c, depth + 1); }
+            c = c.next;
+        }
+    }
+}
+// Before styling a part of a page with :has(): what the change flips is marked too. 0 when that
+// cannot be said, and all of it has to be styled.
+fn has_targeted(e as *Engine, d as *dom.Document) as i64 {
+    if (slow() == 1 || _has_full == 1 || _has_era != e.era) { return 0; }
+    _has_mark = 4;
+    if (e.has_sibling == 1) { _has_mark = 1; }
+    let is *dom.Node as c with mut = d.node.first;
+    while (c != null) {
+        if (c.kind == dom.ELEMENT && c.sd != 0) { _has_visit(c, 0); }
+        c = c.next;
+    }
+    return 1;
+}
+
 // What :has() found under an element, kept for the rest of a styling, when nothing can change:
 // div:has(.x) asked of every div of a deep page went through each one's whole subtree.
 let is i64 as HAS_MEMO with imut = 16384;
@@ -850,7 +943,11 @@ fn _match_simple(n as *dom.Node, s as *sh.Simple) as i64 {
     }
     if (k == sh.S_NOT) { return 1 - _any_in_list(n, s.sub); }
     if (k == sh.S_IS) { return _any_in_list(n, s.sub); }
-    if (k == sh.S_HAS) { return _has_below(n, s.sub); }
+    if (k == sh.S_HAS) {
+        let is i64 as ans = _has_below(n, s.sub);
+        if (_styling == 1 && slow() == 0) { _has_note(n, s, ans); }
+        return ans;
+    }
     if (k == sh.S_CHECKED) {
         if (n.tag == tg.INPUT && dom.find_attr(n, "checked", 7) != null) { return 1; }
         if (n.tag == tg.OPTION && dom.find_attr(n, "selected", 8) != null) { return 1; }
@@ -2044,6 +2141,9 @@ fn style_document(e as *Engine, d as *dom.Document, vw as f64, vh as f64) as voi
     e.era = _eras;
     shadow.slots_refresh(d);
     _clear(d.node.first, e.era_was, 0);
+    _has_n = 0;
+    _has_full = 0;
+    _has_era = e.era;
     _styling = 1;
     let is *dom.Node as c with mut = d.node.first;
     while (c != null) {
