@@ -1800,6 +1800,61 @@ fn _no_loop(s as *u8, n as i64) as i64 {
     }
     return 1;
 }
+// A script that waits for its turn, compiled meanwhile by a process of its own to where h_eval will
+// look: fn is anything in the page's image. Nothing for one that runs from its tree at once.
+let is i64 as _ahead_only with mut = 0;
+let is i64 as _ahead_started with mut = 0;
+let is i64 as _ahead_found with mut = 0;
+fn ahead_started() as i64 { return _ahead_started; }
+fn ahead_found() as i64 { return _ahead_found; }
+fn needs_compile(text as *u8, n as i64) as i64 { return cast(i64, n <= LAZY_SCRIPT && _no_loop(text, n) == 0); }
+fn compile_ahead(f as i64, text as *u8, n as i64) as i64 {
+    if (f == 0 || needs_compile(text, n) == 0 || env.getenv("CAUSTIC_SLOW") != null) { return 0; }
+    let is i64 as slot with mut = 0 - 1;
+    let is i64 as busy with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < 64) {
+        if (_ahead_pids[i] != 0 && syscall(61, _ahead_pids[i], 0, 1, 0) != 0) { _ahead_pids[i] = 0; }
+        if (_ahead_pids[i] != 0) { busy = busy + 1; }
+        if (_ahead_pids[i] == 0 && slot < 0) { slot = i; }
+        i = i + 1;
+    }
+    if (slot < 0 || busy >= _ahead_workers()) { return 0; }
+    let is i64 as pid = syscall(57);
+    if (pid < 0) { return 0; }
+    if (pid > 0) { _ahead_pids[slot] = pid; _ahead_started = _ahead_started + 1; return 1; }
+    // Here on, a process of its own, which never goes back to the page.
+    syscall(157, 1, 9);
+    syscall(141, 0, 0, 10);
+    _ahead_only = 1;
+    let is [12]i64 as info;
+    i = 0;
+    while (i < 12) { info[i] = 0; i = i + 1; }
+    info[0] = cast(i64, text); info[1] = n; info[2] = f;
+    h_eval(&info);
+    syscall(231, 0);
+    return 0;
+}
+// Waits for one compiling ahead to end. Whether the object is still to be made.
+fn _ahead_wait(claim as *u8, obj as *u8) as i64 {
+    let is i64 as waited with mut = 0;
+    while (syscall(21, obj, 4) != 0 && syscall(21, claim, 4) == 0 && waited < 60000) {
+        let is i64 as i with mut = 0;
+        while (i < 64) {
+            if (_ahead_pids[i] != 0 && syscall(61, _ahead_pids[i], 0, 1, 0) != 0) { _ahead_pids[i] = 0; }
+            i = i + 1;
+        }
+        // Lets go of it when who had it is gone.
+        if (_claim_try(claim) == 1) { syscall(87, claim); break; }
+        let is [2]i64 as ts;
+        ts[0] = 0;
+        ts[1] = 2000000;
+        syscall(35, &ts, 0);
+        waited = waited + 2;
+    }
+    if (syscall(21, obj, 4) == 0) { _ahead_found = _ahead_found + 1; return 0; }
+    return 1;
+}
 fn _eval_work(info as *i64) as i64 {
     let is *u8 as source with mut = cast(*u8, info[0]);
     let is i64 as n with mut = info[1];
@@ -1869,6 +1924,8 @@ fn _eval_work(info as *i64) as i64 {
         return 0;
     }
     if (must == 1 && piece == 1) { must = _claim(cast(*u8, &claim), cast(*u8, &obj)); }
+    if (_ahead_only == 1 && (must == 0 || _claim_try(cast(*u8, &claim)) != 1)) { return 0; }
+    if (_ahead_only == 0 && must == 1 && piece == 0 && syscall(21, &claim, 4) == 0) { must = _ahead_wait(cast(*u8, &claim), cast(*u8, &obj)); }
     let is i64 as pieces_to_go with mut = 0;
     let is *u8 as piece_runs with mut = cast(*u8, 0);
     if (must == 1) {
@@ -1938,6 +1995,7 @@ fn _eval_work(info as *i64) as i64 {
             jsc.lazy_wanted = 0;
         }
         if (cast(i64, gtext) == 0) {
+            if (_ahead_only == 1) { syscall(87, &claim); return 0; }
             _eval_error(jsc.last_error());
             info[3] = cast(i64, &eval_error);
             jsc.release();
@@ -1998,7 +2056,7 @@ fn _eval_work(info as *i64) as i64 {
         if (pieces_to_go > 0) { _pieces_ahead(bundle, _rtd_p, _rtd_n, cast(*u8, &cache), h, pieces_to_go, piece_runs, cast(*u8, &lp.path)); }
         let is i32 as rc = _compile(bundle, text, use_n + gn, eval_opt, cast(*u8, &tmp), cast(*u8, &lp.path));
         syscall(11, text, use_n + gn + 1);
-        if (piece == 1) { syscall(87, &claim); }
+        if (piece == 1 || (_ahead_only == 1 && rc != 0)) { syscall(87, &claim); }
         if (rc != 0) { io.write_str(2, "js: eval: the compiler refused the text\n"); return 0; }
         if (env.getenv("CAUSTIC_JS_TIMES") != null) {
             let is [128]u8 as tb;
@@ -2018,6 +2076,7 @@ fn _eval_work(info as *i64) as i64 {
         // The target names what it writes this way, even an object.
         _cat(cast(*u8, &tmp), ta, ".cse");
         syscall(82, &tmp, &obj);
+        if (_ahead_only == 1) { syscall(87, &claim); return 0; }
     }
     let is i64 as fd = syscall(2, &obj, 0, 0);
     if (fd < 0) { return 0; }
