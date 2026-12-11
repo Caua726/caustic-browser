@@ -2977,11 +2977,42 @@ fn _retire_look(p as *Page) as void {
 let is i64 as n_kept_parts with mut = 0;
 let is i64 as n_part_boxes with mut = 0;
 fn kept_parts() as i64 { return n_kept_parts; }
+// Whether every box made from something besides styles and the document's tree is what would be
+// made now. Asked of the boxes themselves, so whatever changed it need not have said so.
+fn _outside_still(p as *Page, b as *bx.Box, depth as i64) as i64 {
+    if (b == null) { return 1; }
+    if (depth > 512) { return 0; }
+    let is *dom.Node as n = b.node;
+    let is i64 as again with mut = 0;
+    if (n != null && n.kind == dom.ELEMENT) {
+        if (b.kind == bx.B_REPLACED || b.control != 0) { again = 1; }
+        if (n.tag == tg.IMG || n.tag == tg.INPUT || n.tag == tg.SELECT || n.tag == tg.TEXTAREA) { again = 1; }
+        // A marker's picture: a list item cannot be made by itself.
+        if (b.st != null && b.st.v.i[pr.P_DISPLAY] == pr.K_LIST_ITEM && b.st.v.i[pr.P_LIST_STYLE_IMAGE] != pr.K_NONE) { return 0; }
+    }
+    if (again == 1) {
+        let is *bx.Box as f = layout.boxes_part(&p.c, n, b.parent);
+        return cast(i64, f != null && _same_boxes(b, f, 0) == 1);
+    }
+    let is *bx.Box as c with mut = b.first;
+    while (c != null) {
+        if (_outside_still(p, c, depth + 1) == 0) { return 0; }
+        c = c.next;
+    }
+    return 1;
+}
 fn _kept_parts(p as *Page) as i64 {
     if (style_part_last == 0 || style.slow() == 1 || style.touched_n() == 0 || style.touched_n() > 256 || p.look_n >= 8) { return 0; }
     let is arena.Arena as a with mut;
-    arena.init(&a);
     let is *arena.Arena as was = p.c.a;
+    // What boxes show that no styling touches: an image that came, a field, a canvas, a video.
+    arena.init(&a);
+    p.c.a = &a;
+    let is i64 as still = _outside_still(p, p.root, 0);
+    p.c.a = was;
+    arena.free(&a);
+    if (still == 0) { return 0; }
+    arena.init(&a);
     p.c.a = &a;
     let is i64 as ok with mut = 1;
     let is i64 as made with mut = 0;
