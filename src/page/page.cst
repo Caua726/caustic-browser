@@ -87,6 +87,8 @@ struct ImgWatch {
 struct RunUnit {
     text as *u8;
     n    as i64;
+    last as *ScriptSlot;     // the last script in it, and the number of the one after
+    idx_end as i64;
     next as *RunUnit;
 }
 struct ScriptSlot {
@@ -96,6 +98,7 @@ struct ScriptSlot {
     module as i64;
     next   as *ScriptSlot;
     done as i64;         // its text is here, or never will be
+    url  as *u8;         // where it is from; null when it is in the document
 }
 
 // An <iframe>'s page, and what it last drew, to go into its parent's list.
@@ -130,6 +133,9 @@ struct Page {
     slot_next   as *ScriptSlot;
     slot_idx    as i64;
     units_all   as i64;
+    unit_now    as *RunUnit;  // the one running
+    tree        as *tree.Parser;  // as it stands, until no script can write into the document
+    write_node  as *dom.Node;     // the script that has written, until it ends
     units_gone  as i64;      // 1 when they have all been run
     scripts_first as *ScriptSlot;
     scripts_last  as *ScriptSlot;
@@ -272,6 +278,7 @@ fn unload(p as *Page) as void {
     p.focus = cast(*dom.Node, 0);
     p.target = cast(*dom.Node, 0);
     p.dirty = 0;
+    _tree_done(p);
     _retire_doc(&p.doc);
     _retire(&p.docs_a);
     _retire(&p.style_a);
@@ -1064,6 +1071,7 @@ fn _start_document(p as *Page) as void {
     p.slot_idx = 0;
     p.units_all = 0;
     p.units_gone = 0;
+    p.unit_now = cast(*RunUnit, 0);
     p.scripts_first = cast(*ScriptSlot, 0);
     p.scripts_last = cast(*ScriptSlot, 0);
     p.scripts_out = 0;
@@ -1080,6 +1088,8 @@ fn _start_document(p as *Page) as void {
     p.doc.style_full = 1;
     p.laid_gen = 0;
     p.in_scripts = 0;
+    p.tree = cast(*tree.Parser, 0);
+    p.write_node = cast(*dom.Node, 0);
     p.win_fired = 0;
     p.win_since = 0;
     p.fetches_out = 0;
@@ -1342,7 +1352,15 @@ fn _doc_arrived(p as *Page, j as *fetcher.Job) as void {
         }
     }
     if (p.parent != null && j.ok == 1 && _frame_refused(p, &j.r) == 1) { src = ""; n = 0; }
-    if (tree.parse(&p.doc, src, n) != 0) { n = 0; }
+    p.tree = cast(*tree.Parser, mem.core.mmap_anon(sizeof(tree.Parser)));
+    if (tree.start(p.tree, &p.doc, src, n) != 0) {
+        mem.core.munmap(cast(*u8, p.tree), sizeof(tree.Parser));
+        p.tree = cast(*tree.Parser, 0);
+        n = 0;
+    } else {
+        tree.keep_marks(p.tree);
+        tree.run(p.tree);
+    }
     shadow.flatten(&p.doc);
     _read_head(p);
 
@@ -1355,6 +1373,7 @@ fn _doc_arrived(p as *Page, j as *fetcher.Job) as void {
     p.ua_sheet = s;
     _ask_sheets(p);
     _ask_scripts(p);
+    if (p.scripts_first == null) { _tree_done(p); }
     if (style.slow() == 0 && p.sheets_out > 0 && p.vw > 0.0) { _preload_images(p); }
     if (style.slow() == 0) { _preconnect(p); }
     _all_in(p);
@@ -1448,58 +1467,146 @@ fn _sheet_arrived(p as *Page, j as *fetcher.Job) as void {
 
 // Scripts run once every sheet and script has come, before the first style: what they
 // write to the document is then seen by the first layout and asks for its own images.
+// The slot of a script in the document, put last; from those of old when there it is one that is
+// from the same place, so nothing is asked for twice. 1 when x is a module.
+fn _slot_of(p as *Page, x as *dom.Node, old as **ScriptSlot) as i64 {
+    let is *dom.Attr as ty = dom.find_attr(x, "type", 4);
+    let is i64 as wanted with mut = 0;
+    let is i64 as module with mut = 0;
+    if (ty == null || ty.value_len == 0) { wanted = 1; }
+    else if (decl.eq(ty.value, ty.value_len, "module") == 1) { module = 1; }
+    else if (decl.eq(ty.value, ty.value_len, "text/javascript") == 1) { wanted = 1; }
+    // For what cannot run modules, which this can.
+    if (wanted == 1 && dom.find_attr(x, "nomodule", 8) != null) { wanted = 0; }
+    if (wanted == 0) { return module; }
+    let is [MAX_URL]u8 as abs with mut;
+    let is *dom.Attr as src = dom.find_attr(x, "src", 3);
+    let is i64 as un with mut = -1;
+    if (src != null) { un = url.resolve(cast(*u8, &p.base), src.value, src.value_len, cast(*u8, &abs), MAX_URL); }
+    let is *ScriptSlot as sl with mut = cast(*ScriptSlot, 0);
+    if (un >= 0) {
+        let is **ScriptSlot as link with mut = old;
+        while (*link != null && sl == null) {
+            let is *ScriptSlot as o = *link;
+            if (cast(i64, o.url) != 0 && decl.eq(o.url, url.len_of(o.url), cast(*u8, &abs)) == 1) { sl = o; *link = o.next; }
+            else { link = &o.next; }
+        }
+    }
+    let is i64 as fresh = cast(i64, sl == null);
+    if (fresh == 1) {
+        sl = cast(*ScriptSlot, arena.alloc(&p.docs_a, sizeof(ScriptSlot)));
+        sl.text = cast(*u8, 0);
+        sl.n = 0;
+        sl.module = 0;
+        sl.done = 1;
+        sl.url = cast(*u8, 0);
+    }
+    sl.node = x;
+    sl.next = cast(*ScriptSlot, 0);
+    if (p.scripts_last == null) { p.scripts_first = sl; } else { p.scripts_last.next = sl; }
+    p.scripts_last = sl;
+    if (fresh == 0) { return 0; }
+    if (un >= 0) {
+        sl.url = arena.alloc(&p.docs_a, un + 1);
+        mem.memcpy(sl.url, cast(*u8, &abs), un);
+        sl.url[un] = cast(u8, 0);
+        sl.done = 0;
+        p.scripts_out = p.scripts_out + 1;
+        _asking(p, fetcher.D_SCRIPT); fetcher.get(cast(*u8, p), p.era, TAG_SCRIPT, cast(*u8, sl), cast(*u8, &abs), 0);
+    } else if (src == null) {
+        let is i64 as n with mut = 0;
+        sl.text = _element_text(&p.docs_a, x, &n);
+        sl.n = n;
+    }
+    return 0;
+}
+fn _modules_last(p as *Page) as void {
+    // After every other script. They fetch what they need themselves.
+    let is *ScriptSlot as ml = cast(*ScriptSlot, arena.alloc(&p.docs_a, sizeof(ScriptSlot)));
+    ml.node = cast(*dom.Node, 0);
+    ml.text = "__runModules();\n";
+    ml.n = 16;
+    ml.done = 1;
+    ml.module = 0;
+    ml.url = cast(*u8, 0);
+    ml.next = cast(*ScriptSlot, 0);
+    if (p.scripts_last == null) { p.scripts_first = ml; } else { p.scripts_last.next = ml; }
+    p.scripts_last = ml;
+}
 fn _ask_scripts(p as *Page) as void {
     let is *dom.Node as root = p.doc.node;
     let is i64 as any_module with mut = 0;
+    let is *ScriptSlot as none with mut = cast(*ScriptSlot, 0);
     let is *dom.Node as x with mut = _next_element(root, root);
     while (x != null) {
+        if (x.ns == dom.NS_HTML && x.tag == tg.SCRIPT) { any_module = any_module | _slot_of(p, x, &none); }
+        x = _next_element(root, x);
+    }
+    if (any_module == 1) { _modules_last(p); }
+}
+
+// document.write by the script of the unit that runs, the last in it: the text goes in at the
+// script's end and is parsed with what came after it out of the way. 0 when it cannot be.
+fn _doc_write(p as *Page, q as *i64) as i64 {
+    let is *dom.Node as n = cast(*dom.Node, q[0]);
+    if (p.tree == null || n == null || p.unit_now == null || p.unit_now.last == null || p.unit_now.last.node != n) { return 0; }
+    if (p.write_node == null) {
+        if (tree.cut(p.tree, n) == 0) { return 0; }
+        p.write_node = n;
+    } else if (p.write_node != n) { return 0; }
+    tree.write(p.tree, cast(*u8, q[1]), q[2]);
+    _written(p);
+    return 1;
+}
+// Scripts among what was parsed run in their turn, not as ones a script added.
+fn _written(p as *Page) as void {
+    let is *dom.Node as root = p.doc.node;
+    let is *dom.Node as x with mut = _next_element(root, p.write_node);
+    while (x != null) {
+        if (x.tag == tg.SCRIPT) { x.flags = x.flags | FLAG_SHEET_SEEN; }
+        x = _next_element(root, x);
+    }
+    dom.tree_gen = dom.tree_gen + 1;
+    dom.box_gen = dom.box_gen + 1;
+    shadow.flatten(&p.doc);
+    jshost.sheets_redo = 1;
+    jshost.sheets_touched = 1;
+    jshost.dirty = 1;
+    p.doc.style_full = 1;
+    p.dirty = 1;
+}
+// The script that wrote has ended: the rest of the document after what it wrote, and the scripts
+// there are from here on.
+fn _write_end(p as *Page) as void {
+    if (p.write_node == null || p.tree == null) { return; }
+    tree.uncut(p.tree);
+    _written(p);
+    let is *ScriptSlot as me = p.unit_now.last;
+    let is *ScriptSlot as old with mut = me.next;
+    me.next = cast(*ScriptSlot, 0);
+    p.scripts_last = me;
+    let is i64 as modules with mut = 0;
+    let is *dom.Node as root = p.doc.node;
+    let is *dom.Node as x with mut = _next_element(root, root);
+    let is i64 as after with mut = 0;
+    while (x != null) {
         if (x.ns == dom.NS_HTML && x.tag == tg.SCRIPT) {
-            let is *dom.Attr as ty = dom.find_attr(x, "type", 4);
-            let is i64 as wanted with mut = 0;
-            if (ty == null || ty.value_len == 0) { wanted = 1; }
-            else if (decl.eq(ty.value, ty.value_len, "module") == 1) { any_module = 1; }
-            else if (decl.eq(ty.value, ty.value_len, "text/javascript") == 1) { wanted = 1; }
-            // For what cannot run modules, which this can.
-            if (wanted == 1 && dom.find_attr(x, "nomodule", 8) != null) { wanted = 0; }
-            if (wanted != 0) {
-                let is *ScriptSlot as sl = cast(*ScriptSlot, arena.alloc(&p.docs_a, sizeof(ScriptSlot)));
-                sl.node = x;
-                sl.text = cast(*u8, 0);
-                sl.n = 0;
-                sl.done = 1;
-                sl.module = cast(i64, wanted == 2);
-                sl.next = cast(*ScriptSlot, 0);
-                if (p.scripts_last == null) { p.scripts_first = sl; } else { p.scripts_last.next = sl; }
-                p.scripts_last = sl;
-                let is *dom.Attr as src = dom.find_attr(x, "src", 3);
-                if (src != null) {
-                    let is [MAX_URL]u8 as abs with mut;
-                    if (url.resolve(cast(*u8, &p.base), src.value, src.value_len, cast(*u8, &abs), MAX_URL) >= 0) {
-                        p.scripts_out = p.scripts_out + 1;
-                        sl.done = 0;
-                        _asking(p, fetcher.D_SCRIPT); fetcher.get(cast(*u8, p), p.era, TAG_SCRIPT, cast(*u8, sl), cast(*u8, &abs), 0);
-                    }
-                } else {
-                    let is i64 as n with mut = 0;
-                    sl.text = _element_text(&p.docs_a, x, &n);
-                    sl.n = n;
-                }
+            if (after == 1) { modules = modules | _slot_of(p, x, &old); }
+            else {
+                let is *dom.Attr as ty = dom.find_attr(x, "type", 4);
+                if (ty != null && decl.eq(ty.value, ty.value_len, "module") == 1) { modules = 1; }
             }
+            if (x == p.write_node) { after = 1; }
         }
         x = _next_element(root, x);
     }
-    // After every other script. They fetch what they need themselves.
-    if (any_module == 1) {
-        let is *ScriptSlot as ml = cast(*ScriptSlot, arena.alloc(&p.docs_a, sizeof(ScriptSlot)));
-        ml.node = cast(*dom.Node, 0);
-        ml.text = "__runModules();\n";
-        ml.n = 16;
-        ml.done = 1;
-        ml.module = 0;
-        ml.next = cast(*ScriptSlot, 0);
-        if (p.scripts_last == null) { p.scripts_first = ml; } else { p.scripts_last.next = ml; }
-        p.scripts_last = ml;
-    }
+    if (modules == 1) { _modules_last(p); }
+    p.unit_now.next = cast(*RunUnit, 0);
+    p.units_last = p.unit_now;
+    p.slot_next = me.next;
+    p.slot_idx = p.unit_now.idx_end;
+    p.units_all = 0;
+    p.write_node = cast(*dom.Node, 0);
 }
 
 fn _script_arrived(p as *Page, j as *fetcher.Job) as void {
@@ -1521,6 +1628,7 @@ fn _script_arrived(p as *Page, j as *fetcher.Job) as void {
 fn _unit_add(p as *Page, text as *u8, n as i64) as void {
     let is *RunUnit as u = cast(*RunUnit, arena.alloc(&p.docs_a, sizeof(RunUnit)));
     u.text = text; u.n = n; u.next = cast(*RunUnit, 0);
+    u.last = cast(*ScriptSlot, 0); u.idx_end = 0;
     if (p.units_last == null) { p.units_first = u; } else { p.units_last.next = u; }
     p.units_last = u;
 }
@@ -1542,6 +1650,15 @@ fn _unit_marker(to as *u8, idx as i64, module as i64) as i64 {
     while (post[k] != 0) { to[at] = post[k]; at = at + 1; k = k + 1; }
     return at;
 }
+// Whether a script may write into the document: it says write somewhere.
+fn _may_write(t as *u8, n as i64) as i64 {
+    let is i64 as i with mut = 0;
+    while (i + 5 <= n) {
+        if (t[i] == 119 && t[i + 1] == 114 && t[i + 2] == 105 && t[i + 3] == 116 && t[i + 4] == 101) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
 // Units of the scripts that are here and have nothing before them still on its way. 1 when it
 // made any.
 fn _units_more(p as *Page) as i64 {
@@ -1558,18 +1675,20 @@ fn _units_more(p as *Page) as i64 {
         while (s != stop) {
             if (s.text != null) {
                 let is i64 as alone = cast(i64, s.n > BIG_SCRIPT || jshost.parses(s.text, s.n) == 0);
-                if (alone == 1 && at > start) { _unit_add(p, cast(*u8, cast(i64, b) + start), at - start); start = at; }
+                // One that may write into the document ends its unit: what is after it may change.
+                let is i64 as writes = _may_write(s.text, s.n);
+                if (alone == 1 && at > start) { _unit_add(p, cast(*u8, cast(i64, b) + start), at - start); p.units_last.idx_end = p.slot_idx; start = at; }
                 at = at + _unit_marker(cast(*u8, cast(i64, b) + at), p.slot_idx, 0);
                 mem.memcpy(cast(*u8, cast(i64, b) + at), s.text, s.n);
                 at = at + s.n;
                 mem.memcpy(cast(*u8, cast(i64, b) + at), "\n", 1);
                 at = at + 1;
-                if (alone == 1) { _unit_add(p, cast(*u8, cast(i64, b) + start), at - start); start = at; }
+                if (alone == 1 || writes == 1) { _unit_add(p, cast(*u8, cast(i64, b) + start), at - start); p.units_last.last = s; p.units_last.idx_end = p.slot_idx + 1; start = at; }
             }
             p.slot_idx = p.slot_idx + 1;
             s = s.next;
         }
-        if (at > start) { _unit_add(p, cast(*u8, cast(i64, b) + start), at - start); }
+        if (at > start) { _unit_add(p, cast(*u8, cast(i64, b) + start), at - start); p.units_last.idx_end = p.slot_idx; }
     }
     p.slot_next = stop;
     if (stop == null) { p.units_all = 1; }
@@ -1584,6 +1703,7 @@ fn _run_scripts(p as *Page) as void {
     p.slot_idx = 0;
     p.units_all = 0;
     p.units_gone = 0;
+    p.unit_now = cast(*RunUnit, 0);
     _units_more(p);
     _js_own(p);
     p.js_dispatch = jshost.run(&p.doc, "", 0);
@@ -2532,6 +2652,13 @@ fn _retire(a as *arena.Arena) as void {
     let is *Gone as g = _gone_new();
     g.a = *a;
     arena.init(a);
+}
+fn _tree_done(p as *Page) as void {
+    if (p.tree == null) { return; }
+    tree.drop(p.tree);
+    mem.core.munmap(cast(*u8, p.tree), sizeof(tree.Parser));
+    p.tree = cast(*tree.Parser, 0);
+    p.write_node = cast(*dom.Node, 0);
 }
 fn _retire_doc(d as *dom.Document) as void {
     if (d.blocks == null) { return; }
@@ -3715,6 +3842,9 @@ fn _js_frame(user as *u8, op as i64, a as i64) as i64 {
     if (op == 0) { return p.id; }
     if (op == 1) { if (p.parent == null) { return 0; } return p.parent.id; }
     if (op == 2) { return top_of(p).id; }
+    // What a script writes into the document, and that it has ended.
+    if (op == 41) { return _doc_write(p, cast(*i64, a)); }
+    if (op == 42) { _write_end(p); return 0; }
     if (op == 7) {
         let is *RunUnit as un with mut = p.units_first;
         let is i64 as k with mut = a;
@@ -3725,7 +3855,8 @@ fn _js_frame(user as *u8, op as i64, a as i64) as i64 {
             while (un != null && k > 0) { un = un.next; k = k - 1; }
         }
         if (un == null && p.units_all == 0) { return 0 - 1; }
-        if (un == null) { p.units_gone = 1; return 0; }
+        if (un == null) { p.units_gone = 1; _tree_done(p); return 0; }
+        p.unit_now = un;
         slot_answer[0] = cast(i64, un.text);
         slot_answer[1] = un.n;
         return cast(i64, &slot_answer);

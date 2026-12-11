@@ -72,6 +72,24 @@ let is i64 as SCOPE_TABLE  with imut = 3;
 
 let is i64 as INIT_STACK with imut = 64;
 
+struct Mark {
+    next as *Mark;
+    node as *dom.Node;
+    pos  as i64;
+    mode as i64;
+    orig as i64;
+    open as **dom.Node;
+    nopen as i64;
+    fmt  as **dom.Node;
+    nfmt as i64;
+    tmpl as *i64;
+    ntmpl as i64;
+    head as *dom.Node;
+    form as *dom.Node;
+    frameset_ok as i64;
+    foster as i64;
+}
+
 struct Parser {
     d  as *dom.Document;
     tz as tk.Tokenizer;
@@ -114,6 +132,11 @@ struct Parser {
     pend     as *u8;
     npend    as i64;
     pend_cap as i64;
+
+    // Where each script ended, when they are kept (keep_marks): the parser as it was there.
+    marking    as i64;
+    marks      as *Mark;
+    marks_last as *Mark;
 
     // What _place found.
     at_parent as *dom.Node;
@@ -2215,13 +2238,87 @@ fn run(p as *Parser) as i64 {
             p.nlen = tk.tok_name_len(&p.tz);
             p.tag = t.lookup(p.name, p.nlen);
         }
+        let is *dom.Node as ending with mut = cast(*dom.Node, 0);
+        if (p.marking == 1 && k == tk.TOK_END && p.tag == t.SCRIPT && p.mode == M_TEXT) { ending = _cur(p); }
         _dispatch(p);
+        if (ending != null) { _mark(p, ending); }
         if (k == tk.TOK_EOF) { break; }
     }
     return 1;
 }
+fn keep_marks(p as *Parser) as void { p.marking = 1; }
+fn _mark(p as *Parser, n as *dom.Node) as void {
+    let is *Mark as m = cast(*Mark, dom.alloc(p.d, sizeof(Mark)));
+    m.next = cast(*Mark, 0);
+    m.node = n;
+    m.pos = tk.tok_pos(&p.tz);
+    m.mode = p.mode;
+    m.orig = p.orig;
+    m.nopen = p.nopen;
+    m.open = cast(**dom.Node, dom.alloc(p.d, p.nopen * 8 + 8));
+    mem.memcpy(cast(*u8, m.open), cast(*u8, p.open), p.nopen * 8);
+    m.nfmt = p.nfmt;
+    m.fmt = cast(**dom.Node, dom.alloc(p.d, p.nfmt * 8 + 8));
+    mem.memcpy(cast(*u8, m.fmt), cast(*u8, p.fmt), p.nfmt * 8);
+    m.ntmpl = p.ntmpl;
+    m.tmpl = cast(*i64, dom.alloc(p.d, p.ntmpl * 8 + 8));
+    mem.memcpy(cast(*u8, m.tmpl), cast(*u8, p.tmpl), p.ntmpl * 8);
+    m.head = p.head;
+    m.form = p.form;
+    m.frameset_ok = p.frameset_ok;
+    m.foster = p.foster;
+    if (p.marks_last == null) { p.marks = m; } else { p.marks_last.next = m; }
+    p.marks_last = m;
+}
+// document.write by the script n: the document and the parser as they were at its end, what came
+// after it gone, and the input ending there. 0, and nothing done, when that cannot be: it is not
+// one this parsed, or what holds it has been moved since.
+fn cut(p as *Parser, n as *dom.Node) as i64 {
+    let is *Mark as m with mut = p.marks;
+    while (m != null && m.node != n) { m = m.next; }
+    if (m == null || m.nopen == 0 || p.tz.cut == 1) { return 0; }
+    let is i64 as i with mut = 1;
+    while (i < m.nopen) { if (m.open[i].parent != m.open[i - 1]) { return 0; } i = i + 1; }
+    if (n.parent != m.open[m.nopen - 1]) { return 0; }
+    i = 0;
+    while (i < m.nopen) {
+        let is *dom.Node as on with mut = n;
+        if (i + 1 < m.nopen) { on = m.open[i + 1]; }
+        while (on.next != null) { dom.remove(on.next); }
+        i = i + 1;
+    }
+    p.nopen = m.nopen;
+    mem.memcpy(cast(*u8, p.open), cast(*u8, m.open), m.nopen * 8);
+    p.nfmt = m.nfmt;
+    mem.memcpy(cast(*u8, p.fmt), cast(*u8, m.fmt), m.nfmt * 8);
+    p.ntmpl = m.ntmpl;
+    mem.memcpy(cast(*u8, p.tmpl), cast(*u8, m.tmpl), m.ntmpl * 8);
+    p.mode = m.mode;
+    p.orig = m.orig;
+    p.head = m.head;
+    p.form = m.form;
+    p.frameset_ok = m.frameset_ok;
+    p.foster = m.foster;
+    p.skip_lf = 0;
+    p.stopped = 0;
+    p.npend = 0;
+    m.next = cast(*Mark, 0);
+    p.marks_last = m;
+    tk.tok_cut(&p.tz, m.pos);
+    return 1;
+}
+fn write(p as *Parser, s as *u8, n as i64) as void {
+    tk.tok_write(&p.tz, s, n);
+    run(p);
+}
+fn uncut(p as *Parser) as void {
+    tk.tok_uncut(&p.tz);
+    run(p);
+}
 fn feed(p as *Parser, src as *u8, n as i64) as i64 { return tk.tok_feed(&p.tz, src, n); }
 fn more(p as *Parser) as void { tk.tok_open(&p.tz); }
+// No more will be asked of it; the document stays as it is.
+fn drop(p as *Parser) as void { tk.tok_free(&p.tz); }
 fn finish(p as *Parser) as void {
     tk.tok_close(&p.tz);
     run(p);

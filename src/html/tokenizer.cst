@@ -154,6 +154,8 @@ struct Tokenizer {
     pos as i64;
     owns_src as i64;          // src is our normalized copy, not the caller's
     open     as i64;          // more may be fed: the end of src is not the end of the input
+    hard     as i64;          // where all the input ends, when len is only where writing is (tok_cut)
+    cut      as i64;
     mid      as i64;          // the last tok_next stopped short of a token
     cr       as i64;          // the last byte fed was a CR: an LF first in the next is part of it
 
@@ -383,6 +385,8 @@ fn tok_init(t as *Tokenizer, src as *u8, len as i64) as i64 {
     t.owns_src = len + 1;
     t.open = 0;
     t.mid = 0;
+    t.cut = 0;
+    t.hard = 0;
     t.cr = cast(i64, len > 0 && cast(i64, src[len - 1]) == 13);
     t.pos = 0;
     t.state = ST_DATA;
@@ -503,6 +507,46 @@ fn tok_insert(t as *Tokenizer, src as *u8, n as i64) as i64 {
     return 0;
 }
 fn tok_pos(t as *Tokenizer) as i64 { return t.pos; }
+// document.write. Back to pos, the end of a script's end tag, with the input ending there for now:
+// what is written goes where it ends, and tok_uncut gives back what came after.
+fn tok_cut(t as *Tokenizer, pos as i64) as void {
+    t.hard = t.len;
+    t.len = pos;
+    t.pos = pos;
+    t.cut = 1;
+    t.open = 1;
+    t.mid = 0;
+    t.state = ST_DATA;
+    t.ret_state = ST_DATA;
+    t.staged = 0;
+    t.pending = 0;
+    t.textlen = 0;
+    t.tmplen = 0;
+}
+fn tok_write(t as *Tokenizer, src as *u8, n as i64) as i64 {
+    if (n <= 0 || t.cut == 0) { return 0; }
+    let is i64 as pn with mut = 0;
+    let is *u8 as p = _preprocess(src, n, &pn);
+    if (cast(i64, p) == 0) { return TOK_ERR_ALLOC; }
+    let is i64 as at = t.len;
+    t.len = t.hard;
+    let is i64 as r = _src_room(t, pn);
+    if (r == 0) {
+        let is i64 as i with mut = t.hard - 1;
+        while (i >= at) { t.src[i + pn] = t.src[i]; i = i - 1; }
+        mem.core.memcpy(cast(*u8, cast(i64, t.src) + at), p, pn);
+        t.hard = t.hard + pn;
+        t.len = at + pn;
+    } else { t.len = at; }
+    mem.core.munmap(p, n + 1);
+    return r;
+}
+fn tok_uncut(t as *Tokenizer) as void {
+    if (t.cut == 0) { return; }
+    t.len = t.hard;
+    t.cut = 0;
+    t.open = 0;
+}
 // Whether the next step can be made the way it would be with all the input here: the states that
 // look past the character they are at need as much as they look at.
 fn _waits(t as *Tokenizer) as i64 {
