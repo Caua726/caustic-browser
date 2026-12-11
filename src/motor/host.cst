@@ -2030,10 +2030,25 @@ fn _stack_call(f as *u8, arg as i64, top as i64) as i64 with naked {
 }
 // A script may call eval from a generator's small stack, and the compiler recurses deeply: all
 // of this runs on a stack of its own, with a stack limit that does not get in its way.
+// The outermost one's stack is kept for the next: mapping 64 MiB and touching its pages again
+// for every eval and new Function was a good part of what one cost. One inside another maps its own.
+let is i64 as _eval_stack with mut = 0;
+let is i64 as _eval_depth with mut = 0;
+let is i64 as _eval_fresh with mut = 0 - 1;
 fn h_eval(info as *i64) as i64 {
+    if (_eval_fresh < 0) { _eval_fresh = cast(i64, env.getenv("CAUSTIC_SLOW") != null); }
     let is i64 as size = 67108864;
-    let is i64 as st = syscall(9, 0, size, 3, 34 + 16384, -1, 0);
-    if (st <= 0) { return 0; }
+    let is i64 as st with mut = 0;
+    let is i64 as kept = cast(i64, _eval_depth == 0 && _eval_fresh == 0);
+    if (kept == 1) {
+        if (_eval_stack == 0) { _eval_stack = syscall(9, 0, size, 3, 34 + 16384, -1, 0); }
+        if (_eval_stack <= 0) { _eval_stack = 0; return 0; }
+        st = _eval_stack;
+    } else {
+        st = syscall(9, 0, size, 3, 34 + 16384, -1, 0);
+        if (st <= 0) { return 0; }
+    }
+    _eval_depth = _eval_depth + 1;
     let is [64]i64 as tls;
     let is i64 as z with mut = 0;
     while (z < 64) { tls[z] = 0; z = z + 1; }
@@ -2042,7 +2057,8 @@ fn h_eval(info as *i64) as i64 {
     syscall(158, 4098, &tls);
     let is i64 as r = _stack_call(cast(*u8, fn_ptr(_eval_work)), cast(i64, info), st + size - 64);
     syscall(158, 4098, old_fs);
-    syscall(11, st, size);
+    _eval_depth = _eval_depth - 1;
+    if (kept == 0) { syscall(11, st, size); }
     return r;
 }
 
