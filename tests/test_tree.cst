@@ -1,0 +1,120 @@
+// The tree of a document that comes in pieces is the tree of the whole: every html5lib tokenizer
+// input as a page of its own, and every file given, in pieces of 1, 7 and 64 bytes.
+use "std/io.cst" as io;
+use "std/mem.cst" only core as mem;
+use "../src/dom/dom.cst" as dom;
+use "../src/html/tree.cst" as tree;
+use "./vec_tok.cst" as vec;
+
+let is *u8 as _buf with mut;
+let is i64 as _bad with mut = 0;
+let is i64 as _nodes with mut = 0;
+
+fn eq(a as *u8, an as i64, b as *u8, bn as i64) as i64 {
+    if (an != bn) { return 0; }
+    let is i64 as i with mut = 0;
+    while (i < an) { if (a[i] != b[i]) { return 0; } i = i + 1; }
+    return 1;
+}
+fn same(a as *dom.Node, b as *dom.Node, depth as i64) as i64 {
+    if (a == null || b == null) { return cast(i64, a == null && b == null); }
+    if (depth > 600) { return 1; }
+    _nodes = _nodes + 1;
+    if (a.kind != b.kind || a.ns != b.ns || a.tag != b.tag || a.nattr != b.nattr) { return 0; }
+    if (eq(a.name, a.name_len, b.name, b.name_len) == 0 || eq(a.text, a.text_len, b.text, b.text_len) == 0) { return 0; }
+    let is i64 as i with mut = 0;
+    while (i < a.nattr) {
+        let is *dom.Attr as x = &a.attrs[i];
+        let is *dom.Attr as y = &b.attrs[i];
+        if (x.ns != y.ns || eq(x.name, x.name_len, y.name, y.name_len) == 0 || eq(x.value, x.value_len, y.value, y.value_len) == 0) { return 0; }
+        i = i + 1;
+    }
+    if (a.content != null || b.content != null) { if (same(a.content, b.content, depth + 1) == 0) { return 0; } }
+    let is *dom.Node as c with mut = a.first;
+    let is *dom.Node as d with mut = b.first;
+    while (c != null && d != null) {
+        if (same(c, d, depth + 1) == 0) { return 0; }
+        c = c.next;
+        d = d.next;
+    }
+    return cast(i64, c == null && d == null);
+}
+fn one(src as *u8, n as i64, piece as i64) as i64 {
+    let is dom.Document as a with mut;
+    let is dom.Document as b with mut;
+    dom.init(&a);
+    dom.init(&b);
+    if (tree.parse(&a, src, n) != 0) { return 0; }
+    let is *tree.Parser as p = cast(*tree.Parser, mem.core.mmap_anon(sizeof(tree.Parser)));
+    // The first three together, as a byte order mark is.
+    let is i64 as at with mut = 3;
+    if (at > n) { at = n; }
+    if (tree.start(p, &b, src, at) != 0) { return 0; }
+    tree.more(p);
+    while (tree.run(p) == 0 && at < n) {
+        let is i64 as m with mut = piece;
+        if (at + m > n) { m = n - at; }
+        tree.feed(p, cast(*u8, cast(i64, src) + at), m);
+        at = at + m;
+    }
+    tree.finish(p);
+    mem.core.munmap(cast(*u8, p), sizeof(tree.Parser));
+    let is i64 as r = cast(i64, same(a.node, b.node, 0) == 1 && a.mode == b.mode);
+    dom.free(&a);
+    dom.free(&b);
+    return r;
+}
+fn u32(b as *u8, at as i64) as i64 {
+    return (cast(i64, b[at]) << 24) | (cast(i64, b[at + 1]) << 16) | (cast(i64, b[at + 2]) << 8) | cast(i64, b[at + 3]);
+}
+fn all(src as *u8, n as i64, what as *u8) as void {
+    let is i64 as k with mut = 0;
+    while (k < 3) {
+        let is i64 as piece with mut = 1;
+        if (k == 1) { piece = 7; }
+        if (k == 2) { piece = 64; }
+        if (one(src, n, piece) == 0) {
+            _bad = _bad + 1;
+            if (_bad < 20) { io.printf("FAIL %s in pieces of %ld\n", what, piece); }
+        }
+        k = k + 1;
+    }
+}
+fn main(argc as i32, argv as **u8) as i32 {
+    let is i64 as n with mut = 0;
+    let is i64 as bi with mut = 0;
+    while (bi < vec.VEC_BLOBS) {
+        let is *u8 as b = vec.vec_blob(bi);
+        let is i64 as blen = vec.vec_blob_len(bi);
+        let is i64 as p with mut = 0;
+        while (p < blen) {
+            p = p + 1;
+            p = p + 4 + u32(b, p);
+            let is i64 as sn = u32(b, p);
+            p = p + 4;
+            all(cast(*u8, cast(i64, b) + p), sn, "html5lib input");
+            p = p + sn;
+            p = p + 4 + u32(b, p);
+            p = p + 4 + u32(b, p);
+            n = n + 1;
+        }
+        bi = bi + 1;
+    }
+    _buf = mem.core.mmap_anon(8388608);
+    let is i32 as i with mut = 1;
+    while (i < argc) {
+        let is i64 as fd = syscall(2, argv[i], 0, 0);
+        let is i64 as len with mut = 0;
+        if (fd >= 0) {
+            let is i64 as r with mut = 1;
+            while (r > 0 && len < 8388608) { r = syscall(0, fd, cast(i64, _buf) + len, 8388608 - len); if (r > 0) { len = len + r; } }
+            syscall(3, fd);
+            all(_buf, len, argv[i]);
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    if (_bad != 0) { io.printf("tree: %ld FAILED\n", _bad); return 1; }
+    io.printf("tree: %ld documents in pieces are the whole's, %ld nodes compared\n", n, _nodes);
+    return 0;
+}

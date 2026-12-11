@@ -36,6 +36,7 @@ let is i64 as OUT_CAP with imut = 262144;
 let is [262144]u8 as _got with mut;
 let is i64 as _gotlen with mut = 0;
 
+let is i64 as _mode with mut = 0;
 let is i64 as _fails with mut = 0;
 let is i64 as _shown with mut = 0;
 
@@ -145,7 +146,22 @@ fn _sorted_attrs(t as *tk.Tokenizer, idx as *i64) as i64 {
 fn _run(state as i64, last as *u8, lastlen as i64, src as *u8, srclen as i64) as void {
     _gotlen = 0;
     let is tk.Tokenizer as t;
-    if (tk.tok_init(&t, src, srclen) != 0) { return; }
+    // How the input comes: all at once, a byte at a time, or its second half first and the other
+    // inserted where reading is. A CR and its LF come together there.
+    let is i64 as fed with mut = srclen;
+    if (_mode == 1) { fed = 0; }
+    if (_mode == 2) {
+        fed = srclen / 2;
+        if (fed > 0 && src[fed - 1] == 13) { fed = 0; }
+    }
+    if (_mode == 2) {
+        if (tk.tok_init(&t, cast(*u8, cast(i64, src) + fed), srclen - fed) != 0) { return; }
+        if (tk.tok_insert(&t, src, fed) != 0) { return; }
+        fed = srclen;
+    } else {
+        if (tk.tok_init(&t, src, fed) != 0) { return; }
+    }
+    if (_mode == 1) { tk.tok_open(&t); }
     tk.tok_set_state(&t, state);
     if (lastlen > 0) {
         let is [1024]u8 as nm;
@@ -159,7 +175,11 @@ fn _run(state as i64, last as *u8, lastlen as i64, src as *u8, srclen as i64) as
     let is i64 as going with mut = 1;
     while (going == 1) {
         let is i64 as k = tk.tok_next(&t);
-        if (k == tk.TOK_EOF) { going = 0; }
+        if (k == tk.TOK_MORE) {
+            if (fed < srclen) { tk.tok_feed(&t, cast(*u8, cast(i64, src) + fed), 1); fed = fed + 1; }
+            else { tk.tok_close(&t); }
+        }
+        else if (k == tk.TOK_EOF) { going = 0; }
         else if (k == tk.TOK_CHAR) {
             // An empty run is not a token. The spec never emits one and
             // html5lib never expects one.
@@ -214,6 +234,7 @@ fn _run(state as i64, last as *u8, lastlen as i64, src as *u8, srclen as i64) as
 
 fn main() as i32 {
     let is i64 as total with mut = 0;
+    while (_mode < 3) {
     let is i64 as bi with mut = 0;
     while (bi < vec.VEC_BLOBS) {
         let is *u8 as b = vec.vec_blob(bi);
@@ -238,7 +259,7 @@ fn main() as i32 {
                 _fails = _fails + 1;
                 if (_shown < 25) {
                     _shown = _shown + 1;
-                    io.write_str(1, "\nFAIL  ");
+                    io.printf("\nFAIL mode %ld  ", _mode);
                     _show(desc, dlen);
                     io.write_str(1, "\n  in   "); _show(src, srclen);
                     io.write_str(1, "\n  got  "); _show(cast(*u8, &_got), _gotlen);
@@ -250,12 +271,15 @@ fn main() as i32 {
         }
         bi = bi + 1;
     }
+    _mode = _mode + 1;
+    }
 
     if (_fails != 0) {
         io.printf("\ntokenizer: %ld of %ld cases FAILED\n", _fails, total);
         if (_fails > 100) { return cast(i32, 100); }
         return cast(i32, _fails);
     }
-    io.printf("tokenizer: %ld html5lib cases pass\n", total);
+    io.printf("tokenizer: %ld html5lib cases pass\n", total / 3);
+    io.printf("tokenizer: the same a byte at a time, and inserted where reading is\n");
     return 0;
 }

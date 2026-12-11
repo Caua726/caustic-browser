@@ -2171,13 +2171,10 @@ fn _chars(p as *Parser) as void {
 
 // --- the parser ----------------------------------------------------------
 
-// Parse these bytes into the document, which must be fresh. 0 on success; the
-// tokenizer's TOK_ERR_ALLOC when it has no memory to start with. `src` is not kept.
-fn parse(d as *dom.Document, src as *u8, len as i64) as i64 {
-    let is Parser as ps with mut;
-    mem.memzero(cast(*u8, &ps), sizeof(Parser));
-    let is *Parser as p = &ps;
-
+// A document that comes a piece at a time: start, feed as it comes, run to take in what is there,
+// finish once there is no more. The document is the one parse makes of the whole.
+fn start(p as *Parser, d as *dom.Document, src as *u8, len as i64) as i64 {
+    mem.memzero(cast(*u8, p), sizeof(Parser));
     let is *u8 as bytes with mut = src;
     let is i64 as count with mut = len;
     if (count >= 3 && src[0] == 239 && src[1] == 187 && src[2] == 191) {
@@ -2197,10 +2194,14 @@ fn parse(d as *dom.Document, src as *u8, len as i64) as i64 {
     p.fmt = cast(**dom.Node, dom.alloc(d, INIT_STACK * 8));
     p.tmpl_cap = INIT_STACK;
     p.tmpl = cast(*i64, dom.alloc(d, INIT_STACK * 8));
-
+    return 0;
+}
+// 1 at the end of the document, 0 when what there is ran out.
+fn run(p as *Parser) as i64 {
     while (p.stopped == 0) {
         tk.tok_set_cdata_ok(&p.tz, cast(i64, p.nopen > 0 && _cur(p).ns != dom.NS_HTML));
         let is i64 as k = tk.tok_next(&p.tz);
+        if (k == tk.TOK_MORE) { return 0; }
         if (k == tk.TOK_CHAR) {
             _chars(p);
             continue;
@@ -2217,6 +2218,23 @@ fn parse(d as *dom.Document, src as *u8, len as i64) as i64 {
         _dispatch(p);
         if (k == tk.TOK_EOF) { break; }
     }
+    return 1;
+}
+fn feed(p as *Parser, src as *u8, n as i64) as i64 { return tk.tok_feed(&p.tz, src, n); }
+fn more(p as *Parser) as void { tk.tok_open(&p.tz); }
+fn finish(p as *Parser) as void {
+    tk.tok_close(&p.tz);
+    run(p);
     tk.tok_free(&p.tz);
+}
+
+// Parse these bytes into the document, which must be fresh. 0 on success; the
+// tokenizer's TOK_ERR_ALLOC when it has no memory to start with. `src` is not kept.
+fn parse(d as *dom.Document, src as *u8, len as i64) as i64 {
+    let is Parser as ps with mut;
+    let is i64 as err = start(&ps, d, src, len);
+    if (err != 0) { return err; }
+    run(&ps);
+    tk.tok_free(&ps.tz);
     return 0;
 }
