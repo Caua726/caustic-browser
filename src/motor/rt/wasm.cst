@@ -28,6 +28,12 @@ struct WFunc {
     js as i64;         // the script's function
     wrap as i64;       // what scripts call it by
     index as i64;
+    ncode as i64;      // words of code
+    // Compiled to native code once hot (w_tier_ask): calls and loops counted, 0 none asked,
+    // 1 asked and coming, 2 here (native), 3 not to be.
+    heat as i64;
+    tier as i64;
+    native as i64;
 }
 struct WImport { mod_p as i64; mod_n as i64; name_p as i64; name_n as i64; kind as i64; a as i64; b as i64; c as i64; }
 struct WExport { name_p as i64; name_n as i64; kind as i64; index as i64; }
@@ -1106,6 +1112,7 @@ fn w_compile(f as *WFunc) as void {
     }
     // Jumps were kept as word numbers: the loop wants them in bytes.
     w_fix_jumps(code, wc_n);
+    f.ncode = wc_n;
     f.code = cast(*i64, code);
 }
 fn w_fix_jumps(code as i64, n as i64) as void {
@@ -1371,11 +1378,13 @@ fn n_wasm_call(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i
         i = i + 1;
     }
     w_sp = args + ty.np * 8;
+    let is i64 as save_nd = w_ndepth;
     let is ex.Frame as fr;
     let is i64 as code = ex.begin(&fr);
     if (code != 0) {
         w_sp = save_sp;
         w_fd = save_fd;
+        w_ndepth = save_nd;
         ex.throw(code);
         return UNDEF;
     }
@@ -1385,7 +1394,8 @@ fn n_wasm_call(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i
     } else {
         if (cast(i64, f.code) == 0) { w_compile(f); }
         if (w_sp + f.need * 8 >= w_stack_end) { w_trap("out of stack"); }
-        w_exec(f);
+        if (f.native == 0) { w_heat(f); }
+        if (f.native != 0) { w_ncall(f, w_sp); } else { w_exec(f); }
     }
     ex.leave(&fr);
     let is i64 as out with mut = UNDEF;
@@ -1825,4 +1835,361 @@ fn w_validate(m as *WMod) as i64 {
     }
     syscall(11, stand, (nf + 1) * sizeof(WFunc));
     return 1;
+}
+
+// ── Hot functions, compiled ──
+// A function called often, or looping long, is written as Caustic text from its code and compiled
+// beside the page, as hot script pieces are; until that is done it goes on in the loop of
+// wasm_exec.cst, and after it the native one is called instead. The text is a loop over its
+// basic blocks; in each, its instructions as the interpreter has them (wt_op), with the stack's
+// height, known at every point, written in: no decoding and no dispatch inside a block.
+let is i64 as W_HOT with imut = 2000;
+let is i64 as w_ndepth with mut = 0;
+let is i64 as w_tier_mode with mut = 0 - 1;   // 0 as heat says, 1 every function at once, 2 never
+let is i64 as w_natives with mut = 0;
+let is i64 as H_NATIVE with imut = 49;
+fn w_tier_count() as i64 { return w_natives; }
+fn w_heat(f as *WFunc) as i64 {
+    f.heat = f.heat + 1;
+    if (f.tier == 0 && (f.heat >= W_HOT || w_tier_mode == 1)) { w_tier_ask(f); }
+    else if (f.tier == 1 && (f.heat & 4095) == 0) { w_tier_ask(f); }
+    else if (f.tier == 0 && w_tier_mode < 0) { w_tier_ask(f); }
+    return 0;
+}
+// A call from native code, or to native code: its arguments end at sp, its results start
+// where they did, and w_sp is after them.
+fn w_ncall(callee as *WFunc, sp as i64) as void {
+    if (callee.kind == 1) { w_sp = w_host(callee, sp); return; }
+    if (cast(i64, callee.code) == 0) { w_compile(callee); }
+    if (sp + callee.need * 8 >= w_stack_end || w_ndepth > 2000) { w_sp = sp; rt_error("RangeError", "Maximum call stack size exceeded"); }
+    if (callee.native == 0) { w_heat(callee); }
+    if (callee.native != 0) {
+        w_ndepth = w_ndepth + 1;
+        call(cast(*u8, callee.native), cast(i64, callee), sp - callee.nparams * 8);
+        w_ndepth = w_ndepth - 1;
+        return;
+    }
+    w_sp = sp;
+    w_exec(callee);
+}
+// The text, in a buffer of its own.
+let is i64 as wt_b with mut = 0;
+let is i64 as wt_len with mut = 0;
+let is i64 as wt_cap with mut = 0;
+let is i64 as wt_dry with mut = 0;
+fn wt_put(p as i64, n as i64) as void {
+    if (wt_dry == 1) { return; }
+    if (wt_len + n + 1 > wt_cap) {
+        let is i64 as nc with mut = wt_cap * 2;
+        if (nc < 65536) { nc = 65536; }
+        while (nc < wt_len + n + 1) { nc = nc * 2; }
+        let is i64 as q = w_map(nc);
+        let is i64 as i with mut = 0;
+        while (i < wt_len) { *cast(*u8, q + i) = *cast(*u8, wt_b + i); i = i + 1; }
+        if (wt_cap > 0) { syscall(11, wt_b, wt_cap); }
+        wt_b = q;
+        wt_cap = nc;
+    }
+    let is i64 as i with mut = 0;
+    while (i < n) { *cast(*u8, wt_b + wt_len + i) = *cast(*u8, p + i); i = i + 1; }
+    wt_len = wt_len + n;
+}
+fn wt_s(t as *u8) as void {
+    let is i64 as n with mut = 0;
+    while (t[n] != 0) { n = n + 1; }
+    wt_put(cast(i64, t), n);
+}
+fn wt_dec(v as i64) as void {
+    let is [24]u8 as d;
+    let is [24]u8 as o;
+    let is i64 as x with mut = v;
+    let is i64 as k with mut = 0;
+    if (x == 0) { d[0] = 48; k = 1; }
+    while (x > 0) { d[k] = cast(u8, 48 + x % 10); x = x / 10; k = k + 1; }
+    let is i64 as j with mut = 0;
+    while (k > 0) { k = k - 1; o[j] = d[k]; j = j + 1; }
+    wt_put(cast(i64, &o), j);
+}
+fn wt_hex(v as i64) as void {
+    let is [20]u8 as o;
+    o[0] = 48; o[1] = 120;
+    let is i64 as i with mut = 0;
+    while (i < 16) {
+        let is i64 as nib = (v >> ((15 - i) * 4)) & 15;
+        if (nib < 10) { o[2 + i] = cast(u8, 48 + nib); } else { o[2 + i] = cast(u8, 87 + nib); }
+        i = i + 1;
+    }
+    wt_put(cast(i64, &o), 18);
+}
+// Where the stack is at h bytes above base.
+fn wt_sp(h as i64) as void {
+    if (h >= 0) { wt_s("(base + "); wt_dec(h); }
+    else { wt_s("(base - "); wt_dec(0 - h); }
+    wt_s(")");
+}
+fn wt_slot(h as i64) as void { wt_s("*cast(*i64, "); wt_sp(h); wt_s(")"); }
+fn wt_go(b as i64) as void { wt_s("blk = "); wt_dec(b); wt_s("; continue;\n"); }
+// keep values from the top at h down to where a block's height is, then on to block b.
+fn wt_branch(h as i64, keep as i64, height as i64, b as i64) as void {
+    let is i64 as k with mut = 0;
+    while (k < keep) {
+        if (height * 8 + k * 8 != h - keep * 8 + k * 8) {
+            wt_slot(height * 8 + k * 8); wt_s(" = "); wt_slot(h - keep * 8 + k * 8); wt_s(";\n");
+        }
+        k = k + 1;
+    }
+    wt_go(b);
+}
+fn wt_size_of(code as i64, i as i64) as i64 {
+    let is i64 as op = *cast(*i64, code + i * 8);
+    if (op == 5 || op == 6 || op == 7 || op == 12) { return 2; }
+    if (op == 8 || op == 9) { return 4; }
+    if (op == 10) { return 2 + (*cast(*i64, code + (i + 1) * 8) + 1) * 3; }
+    if (op == 11) { return 1; }
+    if (op == 13) { return 3; }
+    let is i64 as size with mut = 0;
+    let is i64 as delta with mut = 0;
+    wt_dry = 1;
+    let is i64 as ok = wt_op(op, 0, code + i * 8, &size, &delta);
+    wt_dry = 0;
+    if (ok == 0) { return 0; }
+    return size;
+}
+// The text of f, a function named name: 1 when it could be written.
+fn w_tier_text(f as *WFunc, name as *u8) as i64 {
+    let is i64 as code = cast(i64, f.code);
+    let is i64 as n = f.ncode;
+    if (code == 0 || n <= 0) { return 0; }
+    // Where blocks start, and the height of the stack there (-1 not known yet).
+    let is i64 as lead = w_map(n + 8);
+    let is i64 as hgt = w_map((n + 8) * 8);
+    let is i64 as bid = w_map((n + 8) * 8);
+    let is i64 as i with mut = 0;
+    while (i <= n) { *cast(*i64, hgt + i * 8) = 0 - 1; i = i + 1; }
+    *cast(*u8, lead) = 1;
+    i = 0;
+    let is i64 as ok with mut = 1;
+    while (i < n && ok == 1) {
+        let is i64 as op = *cast(*i64, code + i * 8);
+        let is i64 as sz = wt_size_of(code, i);
+        if (sz == 0) { ok = 0; break; }
+        if (op >= 5 && op <= 10) {
+            if (op == 10) {
+                let is i64 as cnt = *cast(*i64, code + (i + 1) * 8);
+                let is i64 as k with mut = 0;
+                while (k <= cnt) { *cast(*u8, lead + *cast(*i64, code + (i + 2 + k * 3) * 8) / 8) = 1; k = k + 1; }
+            } else {
+                *cast(*u8, lead + *cast(*i64, code + (i + 1) * 8) / 8) = 1;
+            }
+        }
+        if ((op >= 5 && op <= 11) || op == 18) { if (i + sz <= n) { *cast(*u8, lead + i + sz) = 1; } }
+        i = i + sz;
+    }
+    if (ok == 0 || i != n) { syscall(11, lead, n + 8); syscall(11, hgt, (n + 8) * 8); syscall(11, bid, (n + 8) * 8); return 0; }
+    let is i64 as nb with mut = 0;
+    i = 0;
+    while (i < n) {
+        if (*cast(*u8, lead + i) == 1) { *cast(*i64, bid + i * 8) = nb; nb = nb + 1; }
+        i = i + 1;
+    }
+    // The blocks' texts, one after another; then the loop that picks one, around them.
+    let is i64 as starts = w_map((nb + 2) * 8);
+    let is i64 as ends = w_map((nb + 2) * 8);
+    wt_len = 0;
+    let is i64 as h with mut = 0;
+    let is i64 as live with mut = 1;
+    let is i64 as cur_b with mut = 0 - 1;
+    *cast(*i64, hgt) = 0;
+    i = 0;
+    while (i < n && ok == 1) {
+        if (*cast(*u8, lead + i) == 1) {
+            let is i64 as b = *cast(*i64, bid + i * 8);
+            if (cur_b >= 0) {
+                // Falling into the next one.
+                if (live == 1) {
+                    let is i64 as was = *cast(*i64, hgt + i * 8);
+                    if (was >= 0 && was != h) { ok = 0; break; }
+                    *cast(*i64, hgt + i * 8) = h;
+                    wt_go(b);
+                }
+                *cast(*i64, ends + cur_b * 8) = wt_len;
+            }
+            cur_b = b;
+            *cast(*i64, starts + b * 8) = wt_len;
+            h = *cast(*i64, hgt + i * 8);
+            live = cast(i64, h >= 0);
+            if (live == 0) { wt_s("w_trap(\"unreachable\");\n"); }
+        }
+        let is i64 as op = *cast(*i64, code + i * 8);
+        let is i64 as sz = wt_size_of(code, i);
+        let is i64 as pc = code + i * 8;
+        if (live == 1) {
+            if (op == 5 || op == 6 || op == 7) {
+                let is i64 as t = *cast(*i64, pc + 8) / 8;
+                let is i64 as th with mut = h;
+                if (op != 7) { th = h - 8; }
+                let is i64 as was = *cast(*i64, hgt + t * 8);
+                if (was >= 0 && was != th) { ok = 0; break; }
+                *cast(*i64, hgt + t * 8) = th;
+                if (op == 7) { wt_go(*cast(*i64, bid + t * 8)); live = 0; }
+                else {
+                    wt_s("if ("); wt_slot(h - 8);
+                    if (op == 5) { wt_s(" != 0) { "); } else { wt_s(" == 0) { "); }
+                    wt_go(*cast(*i64, bid + t * 8)); wt_s("}\n");
+                    h = h - 8;
+                }
+            } else if (op == 8 || op == 9) {
+                let is i64 as t = *cast(*i64, pc + 8) / 8;
+                let is i64 as keep = *cast(*i64, pc + 16);
+                let is i64 as height = *cast(*i64, pc + 24);
+                let is i64 as th = height * 8 + keep * 8;
+                let is i64 as was = *cast(*i64, hgt + t * 8);
+                if (was >= 0 && was != th) { ok = 0; break; }
+                *cast(*i64, hgt + t * 8) = th;
+                if (op == 8) { wt_branch(h, keep, height, *cast(*i64, bid + t * 8)); live = 0; }
+                else {
+                    h = h - 8;
+                    wt_s("if ("); wt_slot(h); wt_s(" != 0) {\n");
+                    wt_branch(h, keep, height, *cast(*i64, bid + t * 8));
+                    wt_s("}\n");
+                }
+            } else if (op == 10) {
+                let is i64 as cnt = *cast(*i64, pc + 8);
+                h = h - 8;
+                wt_s("if (1 == 1) {\nlet is i64 as w with mut = "); wt_slot(h); wt_s(";\n");
+                wt_s("if (w < 0 || w >= "); wt_dec(cnt); wt_s(") { w = "); wt_dec(cnt); wt_s("; }\n");
+                let is i64 as k with mut = 0;
+                while (k <= cnt && ok == 1) {
+                    let is i64 as slot = pc + 16 + k * 24;
+                    let is i64 as t = *cast(*i64, slot) / 8;
+                    let is i64 as keep = *cast(*i64, slot + 8);
+                    let is i64 as height = *cast(*i64, slot + 16);
+                    let is i64 as th = height * 8 + keep * 8;
+                    let is i64 as was = *cast(*i64, hgt + t * 8);
+                    if (was >= 0 && was != th) { ok = 0; break; }
+                    *cast(*i64, hgt + t * 8) = th;
+                    wt_s("if (w == "); wt_dec(k); wt_s(") {\n");
+                    wt_branch(h, keep, height, *cast(*i64, bid + t * 8));
+                    wt_s("}\n");
+                    k = k + 1;
+                }
+                wt_s("}\n");
+                live = 0;
+            } else if (op == 11) {
+                let is i64 as k with mut = 0;
+                while (k < f.nres) {
+                    wt_s("*cast(*i64, fp + "); wt_dec(k * 8); wt_s(") = "); wt_slot(h - f.nres * 8 + k * 8); wt_s(";\n");
+                    k = k + 1;
+                }
+                wt_s("w_sp = fp + "); wt_dec(f.nres * 8); wt_s(";\nreturn;\n");
+                live = 0;
+            } else if (op == 12) {
+                let is *WFunc as callee = cast(*WFunc, *cast(*i64, pc + 8));
+                wt_s("w_ncall(cast(*WFunc, "); wt_hex(cast(i64, callee)); wt_s("), "); wt_sp(h); wt_s(");\n");
+                wt_s("if (cur.inst.mem0 != null) { mb = cur.inst.mem0.base; ml = cur.inst.mem0.size; }\n");
+                h = h - callee.ty.np * 8 + callee.ty.nr * 8;
+            } else if (op == 13) {
+                let is *WType as ty = cast(*WType, *cast(*i64, pc + 8));
+                h = h - 8;
+                wt_s("if (1 == 1) {\nlet is *WTable as tb = cast(*WTable, "); wt_hex(*cast(*i64, pc + 16)); wt_s(");\n");
+                wt_s("let is i64 as ti = "); wt_slot(h); wt_s(";\n");
+                wt_s("if (ti >= tb.n) { w_trap(\"table index is out of bounds\"); }\n");
+                wt_s("let is *WFunc as callee = cast(*WFunc, tb.e[ti]);\n");
+                wt_s("if (cast(i64, callee) == 0) { w_trap(\"null function or function signature mismatch\"); }\n");
+                wt_s("if (w_same_type(callee.ty, cast(*WType, "); wt_hex(cast(i64, ty)); wt_s(")) == 0) { w_trap(\"null function or function signature mismatch\"); }\n");
+                wt_s("w_ncall(callee, "); wt_sp(h); wt_s(");\n");
+                wt_s("if (cur.inst.mem0 != null) { mb = cur.inst.mem0.base; ml = cur.inst.mem0.size; }\n}\n");
+                h = h - ty.np * 8 + ty.nr * 8;
+            } else {
+                let is i64 as size with mut = 0;
+                let is i64 as delta with mut = 0;
+                if (wt_op(op, h, pc, &size, &delta) == 0) { ok = 0; break; }
+                h = h + delta;
+                if (op == 18) { live = 0; }
+            }
+            if (h < 0) { ok = 0; break; }
+        }
+        i = i + sz;
+    }
+    if (ok == 1 && cur_b >= 0) {
+        if (live == 1) { wt_s("w_trap(\"unreachable\");\n"); }
+        *cast(*i64, ends + cur_b * 8) = wt_len;
+    }
+    syscall(11, lead, n + 8); syscall(11, hgt, (n + 8) * 8); syscall(11, bid, (n + 8) * 8);
+    if (ok == 0) { syscall(11, starts, (nb + 2) * 8); syscall(11, ends, (nb + 2) * 8); return 0; }
+    // Now the function: the bodies, picked by a tree of comparisons on the block's number.
+    let is i64 as bodies = wt_b;
+    let is i64 as bodies_cap = wt_cap;
+    let is i64 as bodies_len = wt_len;
+    wt_b = 0; wt_cap = 0; wt_len = 0;
+    // What every unit compiled into a page defines, which the runtime calls for: this one has
+    // nothing for them.
+    // js_top keeps it: the compiler keeps what those reach, and names starting js_ are what
+    // the object tells the linker about.
+    wt_s("fn js_top() as void { if (w_natives == 0 - 7) { "); wt_s(name); wt_s("(cast(*WFunc, 0), 0); } }\n");
+    wt_s("fn js_gc_roots() as void { }\nfn js_names() as void { }\n");
+    wt_s("fn js_strs() as void { }\nfn js_src() as *u8 { return cast(*u8, 0); }\n");
+    wt_s("fn "); wt_s(name); wt_s("(cur as *WFunc, fp as i64) as void {\n");
+    wt_s("let is i64 as base = fp + "); wt_dec(f.nlocals * 8); wt_s(";\n");
+    wt_s("let is i64 as lz with mut = fp + "); wt_dec(f.nparams * 8); wt_s(";\n");
+    wt_s("while (lz < base) { *cast(*i64, lz) = 0; lz = lz + 8; }\n");
+    wt_s("let is i64 as mb with mut = 0;\nlet is i64 as ml with mut = 0;\n");
+    wt_s("if (cur.inst.mem0 != null) { mb = cur.inst.mem0.base; ml = cur.inst.mem0.size; }\n");
+    wt_s("let is i64 as blk with mut = 0;\nwhile (1 == 1) {\n");
+    wt_tree(bodies, starts, ends, 0, nb);
+    wt_s("w_trap(\"unreachable\");\n}\n}\n");
+    syscall(11, bodies, bodies_cap);
+    syscall(11, starts, (nb + 2) * 8); syscall(11, ends, (nb + 2) * 8);
+    return 1;
+}
+fn wt_tree(bodies as i64, starts as i64, ends as i64, lo as i64, hi as i64) as void {
+    if (hi - lo <= 3) {
+        let is i64 as b with mut = lo;
+        while (b < hi) {
+            wt_s("if (blk == "); wt_dec(b); wt_s(") {\n");
+            wt_put(bodies + *cast(*i64, starts + b * 8), *cast(*i64, ends + b * 8) - *cast(*i64, starts + b * 8));
+            wt_s("}\n");
+            b = b + 1;
+        }
+        return;
+    }
+    let is i64 as mid = (lo + hi) / 2;
+    wt_s("if (blk < "); wt_dec(mid); wt_s(") {\n");
+    wt_tree(bodies, starts, ends, lo, mid);
+    wt_s("} else {\n");
+    wt_tree(bodies, starts, ends, mid, hi);
+    wt_s("}\n");
+}
+// Asks for f's native code: written and sent off the first time, looked for after.
+fn w_tier_ask(f as *WFunc) as void {
+    if (w_tier_mode < 0) {
+        let is [10]i64 as q;
+        q[0] = 0; q[1] = 0; q[2] = cast(i64, fn_ptr(w_heat)); q[3] = 0; q[4] = 0; q[5] = 2;
+        w_tier_mode = call(hc(H_NATIVE), cast(i64, &q));
+        if (w_tier_mode < 0) { w_tier_mode = 2; }
+    }
+    if (w_tier_mode == 2) { f.tier = 3; return; }
+    if (f.tier == 0 && f.heat < W_HOT && w_tier_mode != 1) { return; }
+    if (cast(i64, f.code) == 0) { w_compile(f); }
+    let is [40]u8 as name;
+    let is i64 as hs with mut = cast(i64, f) * 1099511628211;
+    // js_wasm_ and sixteen hex digits.
+    let is *u8 as pre = "js_wasm_";
+    let is i64 as k with mut = 0;
+    while (k < 8) { name[k] = pre[k]; k = k + 1; }
+    k = 0;
+    while (k < 16) {
+        let is i64 as nib = (hs >> ((15 - k) * 4)) & 15;
+        if (nib < 10) { name[8 + k] = cast(u8, 48 + nib); } else { name[8 + k] = cast(u8, 87 + nib); }
+        k = k + 1;
+    }
+    name[24] = 0;
+    if (w_tier_text(f, cast(*u8, &name)) == 0) { f.tier = 3; return; }
+    let is [10]i64 as info;
+    info[0] = wt_b; info[1] = wt_len; info[2] = cast(i64, fn_ptr(w_heat)); info[3] = 0;
+    info[4] = cast(i64, &name); info[5] = cast(i64, w_tier_mode == 1);
+    let is i64 as r = call(hc(H_NATIVE), cast(i64, &info));
+    if (r == 1 && info[3] != 0) { f.native = info[3]; f.tier = 2; w_natives = w_natives + 1; }
+    else if (r == 2) { f.tier = 3; }
+    else { f.tier = 1; }
 }
