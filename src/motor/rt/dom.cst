@@ -48,6 +48,7 @@ let is i64 as H_SHADOW with imut = 46;
 let is i64 as H_CANVAS with imut = 47;
 let is i64 as H_COMPUTED with imut = 24;
 let is i64 as H_MEDIAOP with imut = 48;
+let is i64 as H_ATTR_ID with imut = 50;
 fn hc(i as i64) as *u8 { return cast(*u8, host_t[i]); }
 
 let is i64 as P_NODE with mut = 10;
@@ -915,7 +916,112 @@ fn style_find(sv as *Str, name as *Str, a_out as *i64, b_out as *i64, vs_out as 
     }
     return 0;
 }
+// An element's style attribute, taken apart once: its text in a buffer of its own and where each
+// declaration's name and value are. Good while the attribute is where it was, as long, and written
+// as many times (H_ATTR_ID); a write of the one declaration of a name changes the buffer where it
+// is and hands it over as it is. Off in slow mode (the attribute is read for every access).
+struct SDecls { node as i64; vp as i64; vn as i64; era as i64; buf as i64; len as i64; cap as i64; n as i64; dcap as i64; d as i64; }
+let is i64 as SD_N with imut = 64;
+let is i64 as sd_tab with mut = 0;
+let is i64 as sd_hits with mut = 0;
+let is i64 as sd_on with mut = 0 - 1;
+fn sd_of(node as i64) as *SDecls {
+    if (sd_on < 0) {
+        let is [10]i64 as q;
+        q[0] = 0; q[1] = 0; q[2] = cast(i64, fn_ptr(sd_of)); q[3] = 0; q[4] = 0; q[5] = 3;
+        sd_on = cast(i64, call(hc(H_NATIVE), cast(i64, &q)) == 0);
+    }
+    if (sd_on == 0) { return cast(*SDecls, 0); }
+    if (sd_tab == 0) { sd_tab = os_map(SD_N * sizeof(SDecls)); }
+    let is *SDecls as e = cast(*SDecls, sd_tab + (((node >> 4) * 40503) & (SD_N - 1)) * sizeof(SDecls));
+    let is [3]i64 as id;
+    id[0] = 0; id[1] = 0; id[2] = 0 - 1;
+    let is i64 as has = call(hc(H_ATTR_ID), node, cast(i64, "style"), 5, cast(i64, &id));
+    if (has == 0) { id[0] = 0; id[1] = 0; id[2] = 0 - 1; }
+    if (e.node == node && e.vp == id[0] && e.vn == id[1] && e.era == id[2]) { sd_hits = sd_hits + 1; return e; }
+    // Taken apart again.
+    e.node = node; e.vp = id[0]; e.vn = id[1]; e.era = id[2];
+    sd_room(e, id[1] + 64);
+    let is i64 as i with mut = 0;
+    while (i < id[1]) { *cast(*u8, e.buf + i) = *cast(*u8, id[0] + i); i = i + 1; }
+    e.len = id[1];
+    sd_parse(e);
+    return e;
+}
+fn sd_room(e as *SDecls, need as i64) as void {
+    if (need <= e.cap) { return; }
+    let is i64 as nc with mut = e.cap * 2;
+    if (nc < 256) { nc = 256; }
+    while (nc < need) { nc = nc * 2; }
+    let is i64 as nb = os_map(nc);
+    let is i64 as i with mut = 0;
+    while (i < e.len) { *cast(*u8, nb + i) = *cast(*u8, e.buf + i); i = i + 1; }
+    if (e.cap > 0) { syscall(11, e.buf, e.cap); }
+    e.buf = nb;
+    e.cap = nc;
+}
+// Each declaration: start, name start, name end, value start, end (before its ;).
+fn sd_parse(e as *SDecls) as void {
+    e.n = 0;
+    let is i64 as i with mut = 0;
+    while (i < e.len) {
+        let is i64 as st = i;
+        while (i < e.len && cast(i64, *cast(*u8, e.buf + i)) != 59) { i = i + 1; }
+        let is i64 as en = i;
+        let is i64 as a with mut = st;
+        while (a < en && is_space(cast(i64, *cast(*u8, e.buf + a))) == 1) { a = a + 1; }
+        let is i64 as c with mut = a;
+        while (c < en && cast(i64, *cast(*u8, e.buf + c)) != 58) { c = c + 1; }
+        let is i64 as ne with mut = c;
+        while (ne > a && is_space(cast(i64, *cast(*u8, e.buf + ne - 1))) == 1) { ne = ne - 1; }
+        if (e.n == e.dcap) {
+            let is i64 as nc with mut = e.dcap * 2;
+            if (nc < 16) { nc = 16; }
+            let is i64 as nd = os_map(nc * 40);
+            let is i64 as k with mut = 0;
+            while (k < e.n * 5) { *cast(*i64, nd + k * 8) = *cast(*i64, e.d + k * 8); k = k + 1; }
+            if (e.dcap > 0) { syscall(11, e.d, e.dcap * 40); }
+            e.d = nd;
+            e.dcap = nc;
+        }
+        let is i64 as at = e.d + e.n * 40;
+        *cast(*i64, at) = st; *cast(*i64, at + 8) = a; *cast(*i64, at + 16) = ne; *cast(*i64, at + 24) = c + 1; *cast(*i64, at + 32) = en;
+        e.n = e.n + 1;
+        i = en + 1;
+    }
+}
+// The first declaration of name, and how many there are; -1 none.
+fn sd_find(e as *SDecls, name as *Str, count as *i64) as i64 {
+    let is i64 as first with mut = 0 - 1;
+    let is i64 as k with mut = 0;
+    *count = 0;
+    while (k < e.n) {
+        let is i64 as at = e.d + k * 40;
+        let is i64 as a = *cast(*i64, at + 8);
+        let is i64 as ne = *cast(*i64, at + 16);
+        if (ne - a == name.len && *cast(*i64, at + 24) <= *cast(*i64, at + 32)) {
+            let is i64 as j with mut = 0;
+            while (j < name.len && fold(cast(i64, *cast(*u8, e.buf + a + j))) == cast(i64, name.bytes[j])) { j = j + 1; }
+            if (j == name.len) {
+                if (first < 0) { first = k; }
+                *count = *count + 1;
+            }
+        }
+        k = k + 1;
+    }
+    return first;
+}
 fn style_read(node as i64, name as i64) as i64 {
+    let is *SDecls as e = sd_of(node);
+    if (cast(i64, e) != 0) {
+        let is i64 as cnt with mut = 0;
+        let is i64 as k = sd_find(e, cast(*Str, name), &cnt);
+        if (k < 0) { return lit(""); }
+        let is i64 as at = e.d + k * 40;
+        let is i64 as vs = *cast(*i64, at + 24);
+        let is i64 as en = *cast(*i64, at + 32);
+        return trim_ws(cast(*Str, str_new(e.buf + vs, en - vs)), 1, 1);
+    }
     let is i64 as text = attr_value(node, "style", lit(""));
     let is *Str as sv = cast(*Str, text);
     let is i64 as a with mut = 0;
@@ -932,6 +1038,59 @@ fn n_style_writes(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) a
     return box_i(style_same);
 }
 fn style_write(node as i64, name as i64, val as i64) as void {
+    let is *Str as nv0 = cast(*Str, val);
+    let is *SDecls as e = sd_of(node);
+    if (cast(i64, e) != 0 && nv0.len > 0) {
+        let is i64 as cnt with mut = 0;
+        let is i64 as k = sd_find(e, cast(*Str, name), &cnt);
+        if (k >= 0 && cnt == 1) {
+            let is i64 as at = e.d + k * 40;
+            let is i64 as vs = *cast(*i64, at + 24);
+            let is i64 as en = *cast(*i64, at + 32);
+            // The same value, trimmed: no write at all.
+            let is i64 as t0 with mut = vs;
+            let is i64 as t1 with mut = en;
+            while (t0 < t1 && is_space(cast(i64, *cast(*u8, e.buf + t0))) == 1) { t0 = t0 + 1; }
+            while (t1 > t0 && is_space(cast(i64, *cast(*u8, e.buf + t1 - 1))) == 1) { t1 = t1 - 1; }
+            if (t1 - t0 == nv0.len) {
+                let is i64 as j with mut = 0;
+                while (j < nv0.len && *cast(*u8, e.buf + t0 + j) == nv0.bytes[j]) { j = j + 1; }
+                if (j == nv0.len) { style_same = style_same + 1; return; }
+            }
+            // Another value where the old one was.
+            let is i64 as delta = nv0.len - (en - vs);
+            sd_room(e, e.len + delta + 1);
+            if (delta != 0) {
+                if (delta > 0) {
+                    let is i64 as q with mut = e.len - 1;
+                    while (q >= en) { *cast(*u8, e.buf + q + delta) = *cast(*u8, e.buf + q); q = q - 1; }
+                } else {
+                    let is i64 as q with mut = en;
+                    while (q < e.len) { *cast(*u8, e.buf + q + delta) = *cast(*u8, e.buf + q); q = q + 1; }
+                }
+            }
+            let is i64 as j with mut = 0;
+            while (j < nv0.len) { *cast(*u8, e.buf + vs + j) = nv0.bytes[j]; j = j + 1; }
+            e.len = e.len + delta;
+            *cast(*i64, at + 32) = en + delta;
+            let is i64 as k2 with mut = k + 1;
+            while (k2 < e.n) {
+                let is i64 as a2 = e.d + k2 * 40;
+                let is i64 as f with mut = 0;
+                while (f < 5) { *cast(*i64, a2 + f * 8) = *cast(*i64, a2 + f * 8) + delta; f = f + 1; }
+                k2 = k2 + 1;
+            }
+            style_in_place = style_in_place + 1;
+            watched_set_attr(node, cast(i64, "style"), 5, e.buf, e.len);
+            // What the attribute is now is this buffer: the list still holds.
+            let is [3]i64 as id;
+            if (call(hc(H_ATTR_ID), node, cast(i64, "style"), 5, cast(i64, &id)) == 1 && id[1] == e.len) {
+                e.vp = id[0]; e.vn = id[1]; e.era = id[2];
+            } else { e.node = 0; }
+            return;
+        }
+    }
+    if (cast(i64, e) != 0) { e.node = 0; }
     let is i64 as text = attr_value(node, "style", lit(""));
     let is *Str as sv = cast(*Str, text);
     let is i64 as a with mut = 0;
