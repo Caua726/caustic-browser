@@ -926,6 +926,45 @@ fn rx_grow(st as *i64, stcap as i64, top as i64) as *i64 {
 // instead of holding the page for minutes or for ever.
 let is i64 as RX_STEPS with imut = 50000000;
 let is i64 as rx_steps with mut = 0;
+// Past RX_MEMO_AT goings back, a search remembers each place in the pattern and the text it
+// has failed from, and fails there at once the next time: what it tries, and in what order, is
+// what it would have tried, less what could only fail again, so it finds what it would have
+// found, in time that grows with the text times the pattern. Only for patterns whose way on
+// from a place depends on nothing else: no \1, no lookaround. A place where a loop's start
+// mark is where it is now (an iteration so far empty) is not remembered: the loop's check
+// would answer differently there.
+let is i64 as RX_MEMO_AT with imut = 200000;
+let is *u8 as rx_memo with mut = cast(*u8, 0);
+let is i64 as rx_memo_len with mut = 0;
+let is i64 as rx_memo_w with mut = 0;
+let is i64 as rx_memo_tried with mut = 0;
+let is i64 as rx_memo_used with mut = 0;
+fn rx_memo_count() as i64 { return rx_memo_used; }
+fn rx_memo_can(r as *Rx) as i64 {
+    if (r.nmarks > 64) { return 0; }
+    let is i64 as i with mut = 0;
+    while (i < r.n) {
+        let is i64 as op = r.code[i * 3];
+        if (op == RX_BACKREF || op == RX_LOOK || op == RX_LOOKB || op == RX_LB_END) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+fn rx_memo_start(r as *Rx, n as i64) as void {
+    rx_memo_tried = 1;
+    if (rx_memo_can(r) == 0) { return; }
+    let is i64 as bits = r.n * (n + 1);
+    if (bits > 512 * 1024 * 1024) { return; }
+    rx_memo_w = n + 1;
+    rx_memo_len = (bits + 7) / 8 + 4096;
+    rx_memo = cast(*u8, os_map(rx_memo_len));
+    rx_memo_used = rx_memo_used + 1;
+}
+fn rx_memo_end() as void {
+    if (cast(i64, rx_memo) != 0) { syscall(11, rx_memo, rx_memo_len); }
+    rx_memo = cast(*u8, 0);
+    rx_memo_tried = 0;
+}
 // A few stacks kept between runs: a regular expression is tried at every position.
 let is [4]i64 as rx_pool with mut;
 let is [4]i64 as rx_pool_cap with mut;
@@ -947,7 +986,21 @@ fn rx_run(r as *Rx, pc0 as i64, s as *u8, n as i64, sp0 as i64, caps as *i64, ma
         let is i64 as a = r.code[pc * 3 + 1];
         let is i64 as b = r.code[pc * 3 + 2];
         let is i64 as ok with mut = 1;
-        if (op == RX_CHAR) {
+        let is i64 as again with mut = 0;
+        if (cast(i64, rx_memo) != 0) {
+            let is i64 as clean with mut = 1;
+            let is i64 as q with mut = 0;
+            while (q < r.nmarks) { if (marks[q] == sp) { clean = 0; } q = q + 1; }
+            if (clean == 1) {
+                let is i64 as at = pc * rx_memo_w + sp;
+                let is i64 as bit = 1 << (at & 7);
+                if ((cast(i64, rx_memo[at >> 3]) & bit) != 0) { again = 1; }
+                else { rx_memo[at >> 3] = cast(u8, cast(i64, rx_memo[at >> 3]) | bit); }
+            }
+        }
+        if (again == 1) {
+            ok = 0;
+        } else if (op == RX_CHAR) {
             if (sp < n && (cast(i64, s[sp]) == a || (r.icase == 1 && fold(cast(i64, s[sp])) == fold(a)))) { sp = sp + 1; pc = pc + 1; } else { ok = 0; }
         } else if (op == RX_ANY) {
             if (sp < n && cast(i64, s[sp]) != 10 && cast(i64, s[sp]) != 13) { sp = sp + cplen(cast(i64, s[sp])); pc = pc + 1; } else { ok = 0; }
@@ -1063,8 +1116,10 @@ fn rx_run(r as *Rx, pc0 as i64, s as *u8, n as i64, sp0 as i64, caps as *i64, ma
         if (ok == 0) {
             // Undo until a choice is left.
             rx_steps = rx_steps + 1;
+            if (rx_steps == RX_MEMO_AT && rx_memo_tried == 0) { rx_memo_start(r, n); }
             if (rx_steps > RX_STEPS) {
                 syscall(11, st, stcap * 16);
+                rx_memo_end();
                 rt_error("RangeError", "Maximum regular expression backtracking exceeded");
             }
             let is i64 as resumed with mut = 0;
@@ -1137,6 +1192,12 @@ fn rx_of(v as i64) as *Rx {
 }
 // An attempt from `from` onward: captures to caps, 1 when it matched.
 fn rx_search(r as *Rx, s as *Str, from as i64, caps as *i64, sticky as i64) as i64 {
+    rx_memo_end();
+    let is i64 as found = rx_search_in(r, s, from, caps, sticky);
+    rx_memo_end();
+    return found;
+}
+fn rx_search_in(r as *Rx, s as *Str, from as i64, caps as *i64, sticky as i64) as i64 {
     let is i64 as nc = (r.ngroups + 1) * 2;
     let is *i64 as marks = cast(*i64, alloc((r.nmarks + 1) * 8));
     let is i64 as at0 with mut = from;
