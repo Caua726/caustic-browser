@@ -84,6 +84,17 @@ fn _flush(f as *Bfc) as void {
 
 // --- Sizes ---
 
+// What goes into how high things are is in whole 64ths of a pixel, so that adding it up comes out
+// the same to the last bit in whatever order: what moves down by a sum is where it would be laid.
+fn _in64(v as f64) as f64 {
+    if (v > 1000000000.0 || v < 0.0 - 1000000000.0) { return v; }
+    return cast(f64, cast(i64, v * 64.0)) / 64.0;
+}
+fn _near64(v as f64) as f64 {
+    if (v < 0.0) { return _in64(v - 0.0078125); }
+    return _in64(v + 0.0078125);
+}
+
 // A box's margins, borders and padding against the width of what holds it.
 fn edges(b as *bx.Box, cw as f64) as void {
     let is *pr.Values as s = &b.st.v;
@@ -95,6 +106,11 @@ fn edges(b as *bx.Box, cw as f64) as void {
         let is i64 as bs = s.i[pr.P_BORDER_TOP_STYLE + k];
         b.b[k] = 0.0;
         if (bs != pr.K_NONE && bs != pr.K_HIDDEN) { b.b[k] = _max(s.f[pr.P_BORDER_TOP_WIDTH + k], 0.0); }
+        if (k == bx.TOP || k == bx.BOTTOM) {
+            b.m[k] = _in64(b.m[k]);
+            b.p[k] = _in64(b.p[k]);
+            b.b[k] = _in64(b.b[k]);
+        }
         k = k + 1;
     }
     // A cell has no margin of its own in a table's grid.
@@ -141,7 +157,7 @@ fn clamp_h(b as *bx.Box, h0 as f64, ch as f64) as f64 {
         if (h < mn) { h = mn; }
     }
     if (h < 0.0) { h = 0.0; }
-    return h;
+    return _in64(h);
 }
 
 // Its content width if the page gave one that means something here.
@@ -158,7 +174,7 @@ fn specified_h(b as *bx.Box, ch as f64) as f64 {
     if (bx.is_definite(b, pr.P_HEIGHT, ch) == 0) { return 0.0 - 1.0; }
     let is f64 as h with mut = bx.resolve(b, pr.P_HEIGHT, ch);
     if (_box_sized(b) == 1) { h = h - bx.edges_h(b); }
-    return _max(h, 0.0);
+    return _in64(_max(h, 0.0));
 }
 
 fn _is_root(b as *bx.Box) as i64 {
@@ -1290,8 +1306,8 @@ fn _atomic_metrics(x as *bx.Box, parent as *style.Style, asc as *f64, desc as *f
 // Finishes the line: its height, then every fragment put where it goes.
 fn _end_line(l as *_Line) as void {
     let is *bx.Box as b = l.b;
-    let is f64 as lh = l.asc + l.desc;
-    let is f64 as base = l.top + l.asc;
+    let is f64 as lh = _in64(l.asc + l.desc + 0.000001);
+    let is f64 as base = l.top + _near64(l.asc);
     let is f64 as free = l.right - l.left - l.x;
     let is f64 as dx with mut = 0.0;
     let is i64 as ta = bx.prop(b, pr.P_TEXT_ALIGN);
@@ -1312,11 +1328,11 @@ fn _end_line(l as *_Line) as void {
         f.x = f.x + origin;
         let is f64 as line_base = base - f.shift;
         if (f.kind == bx.FRAG_TEXT) {
-            f.y = line_base - f.asc;
+            f.y = _near64(line_base - f.asc);
         } else if (f.kind == bx.FRAG_BOX) {
             let is *bx.Box as x = f.box;
             let is f64 as a = m.ascent(x.st);
-            f.y = line_base - a - x.p[bx.TOP] - x.b[bx.TOP];
+            f.y = _near64(line_base - a - x.p[bx.TOP] - x.b[bx.TOP]);
             f.h = m.height(x.st) + x.p[bx.TOP] + x.b[bx.TOP] + x.p[bx.BOTTOM] + x.b[bx.BOTTOM];
         } else if (f.kind == bx.FRAG_ATOMIC) {
             let is *bx.Box as x = f.box;
@@ -1325,7 +1341,7 @@ fn _end_line(l as *_Line) as void {
             if (va == pr.K_TOP) { y = l.top; }
             if (va == pr.K_BOTTOM) { y = l.top + lh - bx.margin_h(x); }
             x.x = f.x + x.m[bx.LEFT];
-            x.y = y + x.m[bx.TOP];
+            x.y = _near64(y + x.m[bx.TOP]);
         }
         f = f.next;
     }
@@ -1623,6 +1639,79 @@ fn _inline(c as *bx.Ctx, b as *bx.Box, f as *Bfc, cx as f64) as void {
     if (real == 1) { f.y = l.top; }
 }
 
+// Whether adding to v comes out as adding up everything over it again would: to the last bit.
+fn _even(v as f64) as i64 {
+    if (v > 1000000000.0 || v < 0.0 - 1000000000.0) { return 0; }
+    let is f64 as k = v * 1024.0;
+    return cast(i64, cast(f64, cast(i64, k)) == k);
+}
+// So for all of x that _lower moves.
+fn _evens(x as *bx.Box) as i64 {
+    if (_even(x.sy) == 0 && x.is_abs == 1) { return 0; }
+    if (x.is_abs == 1) { return 1; }
+    if (x.kind != bx.B_INLINE && x.kind != bx.B_TEXT && x.kind != bx.B_BR && _even(x.y) == 0) { return 0; }
+    if (_is_root(x) == 1 && x.kind != bx.B_INLINE) { return 1; }
+    let is *bx.Frag as f with mut = x.frags;
+    while (f != null) { if (_even(f.y) == 0) { return 0; } f = f.next; }
+    let is *bx.Box as k with mut = x.first;
+    while (k != null) { if (_evens(k) == 0) { return 0; } k = k.next; }
+    return 1;
+}
+// Whether a box can be dh taller with nothing to do but move what is under it, and so on up to a
+// box whose height is given. Not where heights are agreed between boxes, limited or collapsed.
+fn _may_grow(b as *bx.Box, dh as f64) as i64 {
+    if (_even(dh) == 0) { return 0; }
+    let is *bx.Box as x with mut = b;
+    while (x != null) {
+        // What is positioned is laid out again each time it is placed.
+        if (x != b && x.is_abs == 1) { return 1; }
+        if (x.kind != bx.B_BLOCK || x.is_float != 0 || x.atomic != 0 || x.flex_item != 0) { return 0; }
+        if (x.ih > 0.0) { return 0; }
+        if (x.parent == null || _is_root(x) == 1) { if (x.floats != 0) { return 0; } }
+        // Given: nothing outside sees what is inside grow.
+        if (x != b && x.def_h >= 0.0) { return 1; }
+        if (x.def_h >= 0.0 || x.parent == null) { return 0; }
+        if (x.h <= 0.0 || x.h + dh <= 0.0) { return 0; }
+        if (clamp_h(x, 0.0, x.parent.def_h) != 0.0 || clamp_h(x, 10000000.0, x.parent.def_h) != 10000000.0) { return 0; }
+        if (x.inline_ctx == 1 && x != b) { return 0; }
+        if (_even(x.h) == 0 || _even(x.y) == 0) { return 0; }
+        let is *bx.Box as s with mut = x.next;
+        while (s != null) { if (_evens(s) == 0) { return 0; } s = s.next; }
+        x = x.parent;
+    }
+    return 0;
+}
+// x, and what is in its context with it, dh lower.
+fn _lower(x as *bx.Box, dh as f64) as void {
+    x.sy = x.sy + dh;
+    if (x.is_abs == 1) { return; }
+    x.y = x.y + dh;
+    let is i64 as own = cast(i64, _is_root(x) == 1 && x.kind != bx.B_INLINE);
+    if (own == 0 || x.atomic == 0) {
+        if (x.first_base != bx.NO_BASE) { x.first_base = x.first_base + dh; }
+        if (x.last_base != bx.NO_BASE) { x.last_base = x.last_base + dh; }
+    }
+    if (own == 1) { return; }
+    let is *bx.Frag as f with mut = x.frags;
+    while (f != null) { f.y = f.y + dh; f = f.next; }
+    let is *bx.Box as k with mut = x.first;
+    while (k != null) { _lower(k, dh); k = k.next; }
+}
+// b is dh taller than what it took the place of, and _may_grow said so.
+let is i64 as _grown with mut = 0;
+fn grown() as i64 { return _grown; }
+fn grow(b as *bx.Box, dh as f64) as void {
+    _grown = _grown + 1;
+    let is *bx.Box as x with mut = b;
+    while (x != null && x.parent != null) {
+        let is *bx.Box as s with mut = x.next;
+        while (s != null) { _lower(s, dh); s = s.next; }
+        x = x.parent;
+        if (x.is_abs == 1 || x.def_h >= 0.0) { return; }
+        x.h = x.h + dh;
+    }
+}
+
 // A block of lines made again as b, laid out where the one it replaces, old, is. 1 when nothing
 // outside can tell them apart: the same edges, height, baselines and widest and narrowest widths.
 fn again(c as *bx.Ctx, b as *bx.Box, old as *bx.Box) as i64 {
@@ -1694,7 +1783,9 @@ fn again(c as *bx.Ctx, b as *bx.Box, old as *bx.Box) as i64 {
         // Lines that go past its bottom could reach a float under it.
         if (beside == 1 && b.h != lines_h) { return 0; }
     }
-    if (b.h != old.h || b.first_base != old.first_base || b.last_base != old.last_base) { return 0; }
+    if (b.h != old.h) {
+        if (beside == 1 || _may_grow(old, b.h - old.h) == 0) { return 0; }
+    } else if (b.first_base != old.first_base || b.last_base != old.last_base) { return 0; }
     if (old.min_cw >= 0.0 || old.max_cw >= 0.0) {
         intrinsic(c, b);
         if (b.min_cw != old.min_cw || b.max_cw != old.max_cw) { return 0; }
