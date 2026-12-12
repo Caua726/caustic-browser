@@ -256,6 +256,8 @@ fn free_blocks(first as *Block) as void {
 }
 // Its memory, for whoever is to free it later. The document is empty after this.
 fn take_blocks(d as *Document) as *Block {
+    // None of those there are can be looked at again.
+    _moved_n = _moved_n + 1024;
     let is *Block as b = d.blocks;
     d.blocks = cast(*Block, 0);
     d.node = cast(*Node, 0);
@@ -341,10 +343,26 @@ fn attr_at(n as *Node, i as i64) as *Attr {
     return cast(*Attr, cast(i64, n.attrs) + i * sizeof(Attr));
 }
 
+// The elements whose children or attributes changed, every document's, the last of them kept: who
+// remembers how many there were (moved_n) can tell which came since, or that too many did.
+let is i64 as MOVED_MOST with imut = 256;
+let is [256]*Node as _moved_list with mut;
+let is i64 as _moved_n with mut = 0;
+let is i64 as _moved_gen with mut = 0;
+fn moved_n() as i64 { return _moved_n; }
+fn moved_at(i as i64) as *Node { return _moved_list[i & 255]; }
+// How many changes the list speaks of: not all that counted in box_gen, when some were elsewhere.
+fn moved_gen() as i64 { return _moved_gen; }
+fn _moved(n as *Node) as void {
+    _moved_gen = _moved_gen + 1;
+    if (_moved_n > 0 && _moved_list[(_moved_n - 1) & 255] == n) { return; }
+    _moved_list[_moved_n & 255] = n;
+    _moved_n = _moved_n + 1;
+}
 fn add_attr(d as *Document, n as *Node, ns as i64, name as *u8, nlen as i64, val as *u8, vlen as i64) as void {
     // An id or anything else a list kept of the tree may ask about.
     tree_gen = tree_gen + 1;
-    if (ns != ATTR_PLAIN || _styling_only(name, nlen) == 0) { box_gen = box_gen + 1; }
+    if (ns != ATTR_PLAIN || _styling_only(name, nlen) == 0) { box_gen = box_gen + 1; _moved(n); }
     if (n.nattr == n.attr_cap) {
         let is i64 as cap with mut = n.attr_cap * 2;
         if (cap < 4) { cap = 4; }
@@ -389,7 +407,7 @@ fn find_attr(n as *Node, name as *u8, len as i64) as *Attr {
 // with no scripts the attribute and the property are never told apart.
 fn set_attr(d as *Document, n as *Node, name as *u8, nlen as i64, val as *u8, vlen as i64) as void {
     tree_gen = tree_gen + 1;
-    if (_styling_only(name, nlen) == 0) { box_gen = box_gen + 1; }
+    if (_styling_only(name, nlen) == 0) { box_gen = box_gen + 1; _moved(n); }
     let is *Attr as a = find_attr(n, name, nlen);
     if (a == null) {
         add_attr(d, n, ATTR_PLAIN, name, nlen, val, vlen);
@@ -436,7 +454,7 @@ fn _in_place() as i64 {
 
 fn remove_attr(n as *Node, name as *u8, nlen as i64) as void {
     tree_gen = tree_gen + 1;
-    if (_styling_only(name, nlen) == 0) { box_gen = box_gen + 1; }
+    if (_styling_only(name, nlen) == 0) { box_gen = box_gen + 1; _moved(n); }
     let is i64 as i with mut = 0;
     while (i < n.nattr) {
         let is *Attr as a = attr_at(n, i);
@@ -511,6 +529,7 @@ fn _in_place_name(name as *u8, n as i64) as i64 {
 fn insert_before(parent as *Node, child as *Node, ref as *Node) as void {
     tree_gen = tree_gen + 1;
     box_gen = box_gen + 1;
+    _moved(parent);
     child.parent = parent;
     if (ref == null) {
         child.prev = parent.last;
@@ -536,6 +555,7 @@ fn remove(child as *Node) as void {
     if (parent == null) { return; }
     tree_gen = tree_gen + 1;
     box_gen = box_gen + 1;
+    _moved(parent);
     if (child.prev != null) { child.prev.next = child.next; }
     else { parent.first = child.next; }
     if (child.next != null) { child.next.prev = child.prev; }

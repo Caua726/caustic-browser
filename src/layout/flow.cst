@@ -629,6 +629,14 @@ fn contents(c as *bx.Ctx, b as *bx.Box, ch as f64) as void {
         bfc_init(&f);
         _flow_children(c, b, &f, 0.0);
         _flush(&f);
+        b.floats = cast(i64, f.nfl > 0);
+        let is i64 as fk with mut = 0;
+        while (fk < f.nfl) {
+            let is *FloatRec as fr = &f.fl[fk];
+            if (fk == 0 || fr.y < b.fl_top) { b.fl_top = fr.y; }
+            if (fk == 0 || fr.y + fr.h > b.fl_bot) { b.fl_bot = fr.y + fr.h; }
+            fk = fk + 1;
+        }
         let is f64 as h with mut = _max(f.y, _floats_bottom(&f, 0));
         if (cols > 1) {
             b.w = whole_w;
@@ -1613,6 +1621,85 @@ fn _inline(c as *bx.Ctx, b as *bx.Box, f as *Bfc, cx as f64) as void {
     if (l.has == 1) { _end_line(l); }
     _place_queued(l);
     if (real == 1) { f.y = l.top; }
+}
+
+// A block of lines made again as b, laid out where the one it replaces, old, is. 1 when nothing
+// outside can tell them apart: the same edges, height, baselines and widest and narrowest widths.
+fn again(c as *bx.Ctx, b as *bx.Box, old as *bx.Box) as i64 {
+    if (b.kind != bx.B_BLOCK || old.kind != bx.B_BLOCK || b.inline_ctx != 1 || old.inline_ctx != 1) { return 0; }
+    if (b.is_float != 0 || b.is_abs != 0 || b.atomic != 0 || b.flex_item != 0 || b.anon != 0 || b.marker != 0) { return 0; }
+    if (old.is_float != 0 || old.is_abs != 0 || old.atomic != 0 || old.flex_item != 0 || old.marker != 0) { return 0; }
+    let is *bx.Box as up with mut = old.parent;
+    if (up == null || up.kind != bx.B_BLOCK || up.inline_ctx != 0) { return 0; }
+    // What moves lines after they are laid out, and what a float stands beside.
+    let is *bx.Box as x with mut = up;
+    let is i64 as root_seen with mut = _is_root(old);
+    let is i64 as beside with mut = 0;
+    let is i64 as ik with mut = 0;
+    while (ik < old.nitems) { if (old.items[ik].kind == I_FLOAT) { return 0; } ik = ik + 1; }
+    while (x != null) {
+        if (x.vcenter != 0 || x.kind == bx.B_CELL) { return 0; }
+        let is f64 as cw with mut = 0.0;
+        let is f64 as cg with mut = 0.0;
+        if (x.kind == bx.B_BLOCK && _column_plan(x, &cw, &cg) > 1) { return 0; }
+        // The box that stands for the window is one whatever its style says.
+        if (root_seen == 0 && (x.parent == null || _is_root(x) == 1)) {
+            root_seen = 1;
+            // All of them over it or all under it: none is beside its lines.
+            if (x.floats != 0) {
+                if (_is_root(b) == 1 || (x.fl_bot > old.y && x.fl_top < old.y + bx.border_h(old))) { return 0; }
+                beside = 1;
+            }
+        }
+        x = x.parent;
+    }
+    if (root_seen == 0 || _is_root(b) != _is_root(old)) { return 0; }
+    let is f64 as cw0 with mut = 0.0;
+    let is f64 as cg0 with mut = 0.0;
+    if (_column_plan(b, &cw0, &cg0) > 1) { return 0; }
+    block_width(c, b, up.w);
+    let is i64 as k with mut = 0;
+    while (k < 4) {
+        if (b.m[k] != old.m[k] || b.b[k] != old.b[k] || b.p[k] != old.p[k]) { return 0; }
+        k = k + 1;
+    }
+    if (b.w != old.w) { return 0; }
+    b.def_h = specified_h(b, up.def_h);
+    if (b.def_h != old.def_h) { return 0; }
+    b.x = old.x;
+    b.y = old.y;
+    b.first_base = bx.NO_BASE;
+    b.last_base = bx.NO_BASE;
+    b.awaiting = 0;
+    b.await_next = cast(*bx.Box, 0);
+    if (_is_root(b) == 1) {
+        contents(c, b, up.def_h);
+        if (b.first_base != bx.NO_BASE) {
+            let is f64 as d = b.y + b.b[bx.TOP] + b.p[bx.TOP];
+            b.first_base = b.first_base + d;
+            b.last_base = b.last_base + d;
+        }
+    } else {
+        let is Bfc as f with mut;
+        bfc_init(&f);
+        let is f64 as top = b.y + b.b[bx.TOP] + b.p[bx.TOP];
+        f.y = top;
+        _flow_children(c, b, &f, b.x + b.b[bx.LEFT] + b.p[bx.LEFT]);
+        // One with no line lets margins through, and one that floats something is not alone.
+        if (f.nfl > 0 || _makes_a_line(b) == 0 || old.frags == null || b.frags == null) { return 0; }
+        let is f64 as h with mut = _max(f.y - top, 0.0);
+        let is f64 as lines_h = h;
+        if (b.def_h >= 0.0) { h = b.def_h; }
+        b.h = clamp_h(b, h, up.def_h);
+        // Lines that go past its bottom could reach a float under it.
+        if (beside == 1 && b.h != lines_h) { return 0; }
+    }
+    if (b.h != old.h || b.first_base != old.first_base || b.last_base != old.last_base) { return 0; }
+    if (old.min_cw >= 0.0 || old.max_cw >= 0.0) {
+        intrinsic(c, b);
+        if (b.min_cw != old.min_cw || b.max_cw != old.max_cw) { return 0; }
+    }
+    return 1;
 }
 
 // Nothing is placed yet when the root is called: the box that stands for the window.

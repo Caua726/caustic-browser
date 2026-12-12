@@ -184,6 +184,10 @@ struct Page {
     // And those of parts of them kept through a change to those parts (_kept_parts).
     look_more as [8]arena.Arena;
     look_n    as i64;
+    // What part layouts go by: the changes there were when the boxes were laid out.
+    moved_from as i64;
+    moved_gen  as i64;
+    parts_n    as i64;       // blocks put in since all was laid out
     laid_tree  as i64;   // dom.box_gen when its boxes were made (tree_gen the old way)
     laid_fonts as i64;   // and the fonts measurement had seen
     st_cap     as i64;   // how big its styles may grow before all of them are made again
@@ -1907,7 +1911,8 @@ fn _js_rect(user as *u8, node as *dom.Node, which as i64) as i64 {
     _sheets_now(p);
     if (jshost.dirty == 1 || p.root == null) {
         _style_again(p, p.engine.vw, p.engine.vh);
-        relayout(p, p.vw, p.vh, _measure_list(p));
+        if (_part_layout(p) == 1) { p.unpainted = 1; }
+        else { relayout(p, p.vw, p.vh, _measure_list(p)); }
         p.laid_gen = p.style_gen;
         jshost.dirty = 2;
         // What is showing did not come from this, and has to be made again.
@@ -2728,6 +2733,9 @@ fn relayout(p as *Page, vw as f64, vh as f64, l as *dl.List) as void {
         _let_go_of_styles(p);
     }
     p.laid_tree = _boxes_from();
+    p.moved_from = dom.moved_n();
+    p.moved_gen = dom.moved_gen();
+    p.parts_n = 0;
     p.laid_fonts = layout.fonts_seen();
     if (env.getenv("CAUSTIC_BOXES") != null) { boxdump.boxes(p.root); }
     let is f64 as w with mut = vw;
@@ -3195,7 +3203,7 @@ fn refresh(p as *Page, l as *dl.List) as void {
         _paint_only(p, l);
         return;
     }
-    if (_kept_boxes(p) == 1) {
+    if (_kept_boxes(p) == 1 || _part_layout(p) == 1) {
         p.unpainted = 0;
         _paint_only(p, l);
         return;
@@ -3333,6 +3341,128 @@ fn _kept_parts(p as *Page) as i64 {
     n_part_boxes = n_part_boxes + made;
     return 1;
 }
+// --- Layout of a part ---
+//
+// What changed was in blocks of lines, and those, made and laid out again where they are, are as
+// tall and as wide as they were, so nothing around them moves. Anything else lays it all out.
+let is i64 as n_part_layout with mut = 0;
+fn part_layouts() as i64 { return n_part_layout; }
+let is [64]*dom.Node as _pl_done with mut;
+let is i64 as _pl_n with mut = 0;
+fn _pl_covered(n as *dom.Node) as i64 {
+    let is *dom.Node as u with mut = n;
+    while (u != null) {
+        let is i64 as i with mut = 0;
+        while (i < _pl_n) { if (_pl_done[i] == u) { return 1; } i = i + 1; }
+        u = u.parent;
+    }
+    return 0;
+}
+// Takes in what changed at n, an element of the document. 0 when only a whole layout can.
+fn _pl_take(p as *Page, n as *dom.Node) as i64 {
+    if (_pl_covered(n) == 1) { return 1; }
+    let is *dom.Node as e with mut = n;
+    let is *bx.Box as b with mut = cast(*bx.Box, 0);
+    // Not shown, now or then, is nothing to lay out.
+    while (e != null && e.kind == dom.ELEMENT) {
+        b = layout.box_of(p.root, e);
+        if (b != null) { break; }
+        if (e.parent != null && e.parent.kind == dom.ELEMENT && e.parent.style != null) {
+            let is *style.Style as ps = style.of(e.parent);
+            if (ps.v.i[pr.P_DISPLAY] == pr.K_NONE) { return 1; }
+        }
+        if (e.style != null) {
+            let is *style.Style as es = style.of(e);
+            if (es.v.i[pr.P_DISPLAY] == pr.K_CONTENTS) { return 0; }
+            if (e == n && es.v.i[pr.P_DISPLAY] == pr.K_NONE) { return 1; }
+        }
+        e = e.parent;
+    }
+    if (b == null || b.parent == null) { return 0; }
+    if (e == n) {
+        let is *bx.Box as f = layout.boxes_part(&p.c, n, b.parent);
+        if (f != null && _same_boxes(b, f, 0) == 1) { _take_styles(b, f); return 1; }
+    }
+    // The block of lines it is in.
+    while (b != null && (b.node == null || b.kind != bx.B_BLOCK || b.inline_ctx != 1 || b.anon != 0 || b.atomic != 0)) {
+        if (b.kind != bx.B_INLINE && b.kind != bx.B_TEXT) { return 0; }
+        b = b.parent;
+    }
+    if (b == null || b.parent == null || b.node.kind != dom.ELEMENT || _pl_n >= 64) { return 0; }
+    let is *bx.Box as made = layout.boxes_part(&p.c, b.node, b.parent);
+    if (made == null || style.same_for_layout(b.st, made.st) == 0) { return 0; }
+    if (layout.swap(&p.c, made, b) == 0) { return 0; }
+    _pl_done[_pl_n] = b.node;
+    _pl_n = _pl_n + 1;
+    return 1;
+}
+fn _pl_in(p as *Page, n as *dom.Node) as i64 {
+    let is *dom.Node as u with mut = n;
+    let is i64 as k with mut = 0;
+    while (u != null && u.parent != null && k < 4096) { u = u.parent; k = k + 1; }
+    return cast(i64, u == p.doc.node);
+}
+fn _part_layout(p as *Page) as i64 {
+    if (_force_layout < 0) { _force_layout = cast(i64, env.getenv("CAUSTIC_FORCE_LAYOUT") != null); }
+    if (_force_layout == 1 || style.slow() == 1 || p.root == null || style_part_last == 0) { return 0; }
+    if (p.laid_fonts != layout.fonts_seen() || p.engine.containers == 1 || p.doc.hosts != null) { return 0; }
+    if (p.engine.viewport == 1 && (p.vw != p.engine.vw || p.vh != p.engine.vh)) { return 0; }
+    let is i64 as news = dom.moved_n() - p.moved_from;
+    if (news > 64 || style.touched_n() > 256 || p.parts_n > 256) { return 0; }
+    // Something changed that the list does not speak of.
+    if (dom.box_gen - p.laid_tree != dom.moved_gen() - p.moved_gen) { return 0; }
+    let is *arena.Arena as was = p.c.a;
+    p.c.a = &p.box_a;
+    _pl_n = 0;
+    let is i64 as ok with mut = _outside_still_but(p);
+    let is i64 as i with mut = p.moved_from;
+    while (ok == 1 && i < dom.moved_n()) {
+        let is *dom.Node as n = dom.moved_at(i);
+        i = i + 1;
+        if (n == null || n.kind != dom.ELEMENT || _pl_in(p, n) == 0) {
+            if (n == p.doc.node) { ok = 0; }
+            continue;
+        }
+        ok = _pl_take(p, n);
+    }
+    i = 0;
+    while (ok == 1 && i < style.touched_n()) {
+        let is *dom.Node as n = style.touched_at(i);
+        i = i + 1;
+        if (n.parent != null && n.parent.kind == dom.ELEMENT && style.styled_last(n.parent) == 1) { continue; }
+        if (_pl_in(p, n) == 0) { ok = 0; }
+        else { ok = _pl_take(p, n); }
+    }
+    p.c.a = was;
+    // From here only a whole layout says where everything is: boxes may have been put in that are
+    // not placed.
+    if (ok == 0 || p.laid_fonts != layout.fonts_seen()) { if (_pl_n > 0) { p.parts_n = 4096; } return 0; }
+    let is f64 as w0 = p.c.doc_w;
+    let is f64 as h0 = p.c.doc_h;
+    layout.place_again(&p.c, p.root);
+    if (p.c.doc_w != w0 || p.c.doc_h != h0) { p.parts_n = 4096; return 0; }
+    layout.reindex(p.root);
+    p.laid_tree = _boxes_from();
+    p.moved_from = dom.moved_n();
+    p.moved_gen = dom.moved_gen();
+    p.parts_n = p.parts_n + _pl_n;
+    _let_go_of_styles(p);
+    anim.after_layout(&p.motion, p.root);
+    _sync_frames(p);
+    n_part_layout = n_part_layout + 1;
+    return 1;
+}
+// As _outside_still, for what is not in a block about to be made again anyway.
+fn _outside_still_but(p as *Page) as i64 {
+    let is arena.Arena as a with mut;
+    arena.init(&a);
+    let is *arena.Arena as was = p.c.a;
+    p.c.a = &a;
+    let is i64 as r = _outside_still(p, p.root, 0);
+    p.c.a = was;
+    arena.free(&a);
+    return r;
+}
 fn _kept_boxes(p as *Page) as i64 {
     if (_force_layout < 0) { _force_layout = cast(i64, env.getenv("CAUSTIC_FORCE_LAYOUT") != null); }
     if (_force_layout == 1 || style.slow() == 1 || p.root == null) { return 0; }
@@ -3353,6 +3483,8 @@ fn _kept_boxes(p as *Page) as i64 {
         n_kept_parts = n_kept_parts + 1;
         return 1;
     }
+    if (_part_layout(p) == 1) { return 1; }
+    if (p.parts_n == 4096) { return 0; }
     let is arena.Arena as a with mut;
     arena.init(&a);
     let is *arena.Arena as was = p.c.a;
