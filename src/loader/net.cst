@@ -15,7 +15,7 @@ use "caustic-net/core/errno.cst" as errno;
 use "caustic-net/transport/transport.cst" as tp;
 use "caustic-net/tls/client.cst" as tlsc;
 use "caustic-net/client/decode.cst" as decode;
-use "caustic-compact/stream.cst" as compact;
+use "part.cst" as part;
 use "caustic-compact/core/bytes.cst" as cbytes;
 use "caustic-net/proto/http1.cst" as http;
 use "caustic-media/text/sfnt/woff.cst" as woff;
@@ -615,24 +615,22 @@ fn _tee_tell(r as *Resource, p as *u8, n as i64) as void {
     r.tee_sent = n;
 }
 // More of it has come. What is compressed is undone from its start each time there is twice as
-// much: together no more than twice what undoing it once takes. Its last bytes are held back.
+// much: together no more than twice what undoing it once takes.
 fn _tee_more(f as *fetch.Fetch, r as *Resource) as void {
     if (r.tee_on == 0) { return; }
     let is i64 as enc = decode.response_encoding(&f.r);
     if (enc == decode.ENC_NONE || enc == decode.ENC_IDENTITY) { _tee_tell(r, f.body.ptr, f.body.len); return; }
     if (enc < 0 || f.body.len < r.tee_next) { return; }
     r.tee_next = f.body.len * 2;
-    let is i64 as fmt with mut = 0 - 1;
-    if (enc == decode.ENC_GZIP) { fmt = compact.FMT_GZIP; }
-    if (enc == decode.ENC_BROTLI) { fmt = compact.FMT_BROTLI; }
-    if (enc == decode.ENC_ZSTD) { fmt = compact.FMT_ZSTD; }
-    if (fmt < 0) { r.tee_on = 0; return; }
+    if (enc != decode.ENC_GZIP && enc != decode.ENC_BROTLI && enc != decode.ENC_ZSTD) { r.tee_on = 0; return; }
     let is cbytes.Bytes as tmp with mut = cbytes.bytes_new(65536);
     if (cast(i64, tmp.ptr) == 0) { return; }
     sync.mutex_lock(&fetch._decode_lock);
-    compact.stream_decompress(fmt, f.body.ptr, f.body.len, &tmp);
+    if (enc == decode.ENC_GZIP) { part.gzip(f.body.ptr, f.body.len, &tmp); }
+    if (enc == decode.ENC_BROTLI) { part.brotli(f.body.ptr, f.body.len, &tmp); }
+    if (enc == decode.ENC_ZSTD) { part.zstd(f.body.ptr, f.body.len, &tmp); }
     sync.mutex_unlock(&fetch._decode_lock);
-    _tee_tell(r, tmp.ptr, tmp.len - 512);
+    _tee_tell(r, tmp.ptr, tmp.len);
     cbytes.bytes_free(&tmp);
 }
 fn _keep_plain(f as *fetch.Fetch) as i64 {

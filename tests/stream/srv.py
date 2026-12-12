@@ -1,5 +1,5 @@
 # Documents that come in two halves, the second late: plain, and compressed. And /whole, at once.
-import http.server, sys, time, zlib, gzip
+import gzip, http.server, subprocess, sys, time
 PAD = b"".join(b"<p class=f>filler %d <b>text</b> that takes room</p>\n" % (i * 7919) for i in range(int(sys.argv[2]) if len(sys.argv) > 2 else 4000))
 HEAD = b"""<!doctype html><html><head><meta charset=utf-8><title>one</title><style>.f{color:rgb(1,2,3)}</style><script>L="";T0=performance.timeOrigin;function add(c){L+=c+" "}add("a"+document.querySelectorAll("p").length)</script></head><body>
 <script>add("b");new Image().src="/ping";setTimeout(function(){add("t")},0)</script><script src=/x.js></script><script src=/d.js defer></script>"""
@@ -26,9 +26,11 @@ class S(http.server.BaseHTTPRequestHandler):
         S.t0 = time.time()
         enc, b = None, DOC
         if p.endswith("gz"): enc, b = "gzip", gzip.compress(DOC)
+        if p.endswith("br"): enc, b = "br", subprocess.run(["brotli", "-c"], input=DOC, capture_output=True, check=True).stdout
+        if p.endswith("zst"): enc, b = "zstd", subprocess.run(["zstd", "-c", "-q"], input=DOC, capture_output=True, check=True).stdout
         cut = len(b) if p.startswith("/whole") else len(b) * 3 // 4
         head("text/html; charset=utf-8" if "cs" in p else "text/html", len(b), enc)
         self.wfile.write(b[:cut]); self.wfile.flush()
-        if cut < len(b): time.sleep(3); self.wfile.write(b[cut:])
+        if cut < len(b): time.sleep(1.5); self.wfile.write(b[cut:])
 print("ready", flush=True)
 http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), S).serve_forever()

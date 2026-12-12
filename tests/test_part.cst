@@ -1,0 +1,49 @@
+// Every beginning of a compressed body says a beginning of it, and nothing past its end is read:
+// the body is put right before memory that cannot be. build/test_part KIND COMPRESSED PLAIN STEP
+use "std/io.cst" as io;
+use "std/mem.cst" only core as mem;
+use "caustic-compact/core/bytes.cst" as cbytes;
+use "../src/loader/part.cst" as part;
+
+fn _file(path as *u8, n as *i64) as *u8 {
+    let is i64 as fd = syscall(2, path, 0, 0);
+    if (fd < 0) { return cast(*u8, 0); }
+    *n = syscall(8, fd, 0, 2);
+    syscall(8, fd, 0, 0);
+    let is *u8 as p = mem.core.mmap_anon(*n + 4096);
+    let is i64 as got with mut = 0;
+    while (got < *n) { let is i64 as r = syscall(0, fd, cast(i64, p) + got, *n - got); if (r <= 0) { break; } got = got + r; }
+    syscall(3, fd);
+    return p;
+}
+fn _num(s as *u8) as i64 { let is i64 as v with mut = 0; let is i64 as i with mut = 0; while (s[i] != 0) { v = v * 10 + cast(i64, s[i]) - 48; i = i + 1; } return v; }
+fn main(argc as i64, argv as **u8) as i32 {
+    let is i64 as n with mut = 0;
+    let is i64 as pn with mut = 0;
+    let is *u8 as c = _file(argv[2], &n);
+    let is *u8 as plain = _file(argv[3], &pn);
+    let is i64 as step = _num(argv[4]);
+    let is i64 as room = (n + 8191) & (0 - 4096);
+    let is i64 as base = syscall(9, 0, room + 65536, 3, 34, 0 - 1, 0);
+    syscall(10, base + room, 65536, 0);
+    let is i64 as k with mut = 0;
+    let is i64 as said with mut = 0;
+    let is i64 as done with mut = 0;
+    while (done == 0) {
+        if (k >= n) { k = n; done = 1; }
+        let is *u8 as at = cast(*u8, base + room - k);
+        mem.core.memcpy(at, c, k);
+        let is cbytes.Bytes as out with mut = cbytes.bytes_new(4096);
+        if (argv[1][0] == 103) { part.gzip(at, k, &out); }
+        if (argv[1][0] == 98) { part.brotli(at, k, &out); }
+        if (argv[1][0] == 122) { part.zstd(at, k, &out); }
+        if (out.len > pn || mem.core.memcmp(out.ptr, plain, out.len) != 0) { io.write_str(2, "FAIL: not a beginning\n"); return 1; }
+        if (out.len < said) { io.write_str(2, "FAIL: more says less\n"); return 1; }
+        said = out.len;
+        cbytes.bytes_free(&out);
+        // Some of all lengths, and the first and last few.
+        if (k < 24 || k >= n - 24) { k = k + 1; } else { k = k + step; if (k > n - 24) { k = n - 24; } }
+    }
+    if (said != pn) { io.write_str(2, "FAIL: the whole is not said\n"); return 1; }
+    return 0;
+}
