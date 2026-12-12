@@ -3556,6 +3556,15 @@ fn _pl_take(p as *Page, n as *dom.Node) as i64 {
         e = e.parent;
     }
     if (b == null || b.parent == null) { return 0; }
+    // One that came and is not laid out yet comes with what it came into.
+    if (b.kind == bx.B_BLOCK && b.inline_ctx == 0 && b.first != null) {
+        let is i64 as was = _pl_n;
+        let is i64 as r = _pl_list(p, e, b);
+        if (r == 0) { return 0; }
+        if (r == 1 && (e == n || _pl_covered(n) == 1)) { return 1; }
+        // Not a list it knows: nothing was put in.
+        _pl_n = was;
+    }
     if (e == n) {
         let is *bx.Box as f = layout.boxes_part(&p.c, n, b.parent);
         if (f != null && _same_boxes(b, f, 0) == 1) { _take_styles(b, f); return 1; }
@@ -3571,6 +3580,104 @@ fn _pl_take(p as *Page, n as *dom.Node) as i64 {
     if (layout.swap(&p.c, made, b) == 0) { return 0; }
     _pl_done[_pl_n] = b.node;
     _pl_n = _pl_n + 1;
+    return 1;
+}
+// Takes in that what block b, of n, holds changed: blocks put in, taken out, or styled again.
+let is i64 as n_part_list with mut = 0;
+fn part_lists() as i64 { return n_part_list; }
+fn _pl_plain(x as *bx.Box) as i64 {
+    if (x.node == null || x.anon != 0 || x.is_float != 0 || x.is_abs != 0 || x.atomic != 0 || x.flex_item != 0) { return 0; }
+    return cast(i64, x.kind == bx.B_BLOCK || x.kind == bx.B_FLEX || x.kind == bx.B_GRID || x.kind == bx.B_TABLE);
+}
+fn _pl_next(x as *dom.Node) as *dom.Node {
+    let is *dom.Node as c with mut = x;
+    while (c != null) {
+        if (c.kind == dom.ELEMENT) {
+            if (c.style == null) { return c; }
+            if (style.of(c).v.i[pr.P_DISPLAY] != pr.K_NONE) { return c; }
+        } else if (c.kind == dom.TEXT) {
+            let is i64 as i with mut = 0;
+            while (i < c.text_len) { if (cast(i64, c.text[i]) > 32) { return c; } i = i + 1; }
+        }
+        c = c.next;
+    }
+    return c;
+}
+fn _pl_list(p as *Page, n as *dom.Node, b as *bx.Box) as i64 {
+    let is *style.Style as st = style.of(n);
+    if (st == null || st.before != null || st.after != null || st.v.i[pr.P_WHITE_SPACE] != pr.K_NORMAL || n.shadow != null) { return 2; }
+    if (style.styled_last(n) == 1) {
+        if (style.known_same_for_layout(n, b.st, st) == 0 && style.same_for_layout(b.st, st) == 0) { return 2; }
+    }
+    // What stays at the start, then what is new up to one that was there, then that and all after it.
+    let is *dom.Node as c with mut = _pl_next(n.first);
+    let is *bx.Box as x with mut = b.first;
+    let is *bx.Box as prev with mut = cast(*bx.Box, 0);
+    while (c != null && x != null && x.node == c) { if (_pl_stays(p, x, b) == 0) { return 2; } prev = x; x = x.next; c = _pl_next(c.next); }
+    let is i64 as whole = style.styled_last(n);
+    if (c == null && x == null) { if (whole == 1) { _pl_mark(n); b.st = st; } return 1; }
+    if (prev == null) { return 2; }
+    // The end, the same from the other side: found as the first of those left that is in what is new.
+    let is *dom.Node as d with mut = c;
+    let is *bx.Box as next with mut = x;
+    if (c == null) { next = cast(*bx.Box, 0); }
+    else {
+        let is *bx.Box as y with mut = x;
+        let is i64 as found with mut = 0;
+        while (y != null && found == 0) {
+            d = c;
+            while (d != null && d != y.node) { d = _pl_next(d.next); }
+            if (d != null) { found = 1; } else { y = y.next; }
+        }
+        next = y;
+        if (y == null) { d = cast(*dom.Node, 0); }
+    }
+    let is *bx.Box as t with mut = next;
+    let is *dom.Node as k with mut = d;
+    while (t != null) {
+        if (k == null || t.node != k || _pl_stays(p, t, b) == 0) { return 2; }
+        t = t.next;
+        k = _pl_next(k.next);
+    }
+    if (k != null) { return 2; }
+    let is *bx.Box as first with mut = cast(*bx.Box, 0);
+    let is *bx.Box as last with mut = cast(*bx.Box, 0);
+    let is i64 as made with mut = 0;
+    while (c != d) {
+        if (c.kind != dom.ELEMENT || _pl_n >= 64 || made > 256) { return 2; }
+        let is *bx.Box as m = layout.boxes_part(&p.c, c, b);
+        if (m == null || _pl_plain(m) == 0) { return 2; }
+        m.parent = b;
+        m.next = cast(*bx.Box, 0);
+        if (last == null) { first = m; } else { last.next = m; }
+        last = m;
+        _pl_mark(c);
+        made = made + 1;
+        c = _pl_next(c.next);
+    }
+    // From here b is another: if it cannot be laid out so, all is.
+    _pl_n = _pl_n + 1;
+    _pl_done[_pl_n - 1] = n;
+    let is i64 as ok = layout.between(&p.c, b, prev, first, last, next);
+    _pl_n = _pl_n - 1;
+    if (ok == 0) { p.parts_n = 4096; return 0; }
+    if (whole == 1) { _pl_mark(n); b.st = st; }
+    n_part_list = n_part_list + 1;
+    _pl_changed = _pl_changed + 1 + made;
+    return 1;
+}
+let is i64 as _pl_changed with mut = 0;
+fn _pl_mark(n as *dom.Node) as void {
+    if (_pl_n < 63) { _pl_done[_pl_n] = n; _pl_n = _pl_n + 1; }
+    else { _pl_n = 64; }
+}
+// Whether x, in b, is as it was: not styled again, or to the same boxes.
+fn _pl_stays(p as *Page, x as *bx.Box, b as *bx.Box) as i64 {
+    if (_pl_plain(x) == 0) { return 0; }
+    if (style.styled_last(x.node) == 0) { return 1; }
+    let is *bx.Box as m = layout.boxes_part(&p.c, x.node, b);
+    if (m == null || _same_boxes(x, m, 0) == 0) { return 0; }
+    _take_styles(x, m);
     return 1;
 }
 fn _pl_in(p as *Page, n as *dom.Node) as i64 {
@@ -3591,6 +3698,7 @@ fn _part_layout(p as *Page) as i64 {
     let is *arena.Arena as was = p.c.a;
     p.c.a = &p.box_a;
     _pl_n = 0;
+    _pl_changed = 0;
     let is i64 as ok with mut = _outside_still_but(p);
     let is i64 as i with mut = p.moved_from;
     while (ok == 1 && i < dom.moved_n()) {
@@ -3613,7 +3721,7 @@ fn _part_layout(p as *Page) as i64 {
     p.c.a = was;
     // From here only a whole layout says where everything is: boxes may have been put in that are
     // not placed.
-    if (ok == 0 || p.laid_fonts != layout.fonts_seen()) { if (_pl_n > 0) { p.parts_n = 4096; } return 0; }
+    if (ok == 0 || p.laid_fonts != layout.fonts_seen()) { if (_pl_n > 0 || _pl_changed > 0) { p.parts_n = 4096; } return 0; }
     let is f64 as w0 = p.c.doc_w;
     let is f64 as h0 = p.c.doc_h;
     layout.place_again(&p.c, p.root);
@@ -3627,7 +3735,7 @@ fn _part_layout(p as *Page) as i64 {
     p.laid_tree = _boxes_from();
     p.moved_from = dom.moved_n();
     p.moved_gen = dom.moved_gen();
-    p.parts_n = p.parts_n + _pl_n;
+    p.parts_n = p.parts_n + _pl_n + _pl_changed;
     _let_go_of_styles(p);
     anim.after_layout(&p.motion, p.root);
     _sync_frames(p);

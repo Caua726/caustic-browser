@@ -1712,6 +1712,85 @@ fn grow(b as *bx.Box, dh as f64) as void {
     }
 }
 
+// b's blocks from first to last come between prev and next, which stay, where those from gone to
+// gone_last were: only they and the two beside them are laid out, the rest is moved. The one before
+// is laid out again to know what margin waits after it. 1 when it could be; when not, what is in b
+// is no more to be gone by.
+fn between(c as *bx.Ctx, b as *bx.Box, prev as *bx.Box, first as *bx.Box, next as *bx.Box, gone_last as *bx.Box) as i64 {
+    let is *bx.Box as r with mut = b;
+    let is i64 as rooted with mut = 0;
+    while (r != null) {
+        if (r.kind != bx.B_BLOCK || r.is_float != 0 || r.atomic != 0 || r.flex_item != 0 || r.vcenter != 0) { return 0; }
+        let is f64 as w0 with mut = 0.0;
+        let is f64 as g0 with mut = 0.0;
+        if (_column_plan(r, &w0, &g0) > 1) { return 0; }
+        if (rooted == 0 && (r.parent == null || _is_root(r) == 1)) {
+            rooted = 1;
+            if (r.floats != 0) { return 0; }
+        }
+        if (r.is_abs == 1) { break; }
+        r = r.parent;
+    }
+    if (b.min_cw >= 0.0 || b.max_cw >= 0.0 || b.h <= 0.0 || prev.h <= 0.0) { return 0; }
+    let is f64 as cx with mut = 0.0;
+    if (b.parent != null && _is_root(b) == 0) { cx = b.x + b.b[bx.LEFT] + b.p[bx.LEFT]; }
+    let is Bfc as f with mut;
+    bfc_init(&f);
+    // What the last one left, to tell how far the end of b moved.
+    let is f64 as end_y with mut = 0.0;
+    let is f64 as end_p with mut = 0.0;
+    let is f64 as end_n with mut = 0.0;
+    if (next == null) {
+        let is *bx.Box as tail with mut = gone_last;
+        if (tail == null) { tail = prev; }
+        if (_again_at(c, tail, &f, cx, b) == 0) { return 0; }
+        end_y = f.y; end_p = f.mpos; end_n = f.mneg;
+    }
+    if (_again_at(c, prev, &f, cx, b) == 0) { return 0; }
+    let is *bx.Box as x with mut = first;
+    while (x != next && x != null) {
+        _flow_block(c, x, &f, cx, b.w, b.def_h);
+        if (f.nfl != 0 || x.h <= 0.0 || x.awaiting == 1) { return 0; }
+        x = x.next;
+    }
+    let is f64 as dh with mut = 0.0;
+    if (next != null) {
+        let is f64 as y0 = next.y;
+        let is f64 as h0 = next.h;
+        _flow_block(c, next, &f, cx, b.w, b.def_h);
+        if (f.nfl != 0 || next.h != h0 || next.h <= 0.0 || next.awaiting == 1) { return 0; }
+        dh = next.y - y0;
+        if (_even(dh) == 0) { return 0; }
+        x = next.next;
+        while (x != null) { if (_evens(x) == 0) { return 0; } x = x.next; }
+        if (dh != 0.0) { x = next.next; while (x != null) { _lower(x, dh); x = x.next; } }
+    } else {
+        if (f.mpos != end_p || f.mneg != end_n) { return 0; }
+        dh = f.y - end_y;
+    }
+    if (dh == 0.0 || b.is_abs == 1 || b.def_h >= 0.0) { return 1; }
+    // As any that grows, b itself and what holds it.
+    if (_even(dh) == 0 || _even(b.h) == 0 || b.ih > 0.0 || b.h + dh <= 0.0 || b.parent == null) { return 0; }
+    if (clamp_h(b, 0.0, b.parent.def_h) != 0.0 || clamp_h(b, 10000000.0, b.parent.def_h) != 10000000.0) { return 0; }
+    if (b.parent.is_abs == 0 && _may_grow(b, dh) == 0) { return 0; }
+    b.h = b.h + dh;
+    grow(b, dh);
+    return 1;
+}
+// x laid out again where it is, and f as it leaves it. 0 when it is not the same there.
+fn _again_at(c as *bx.Ctx, x as *bx.Box, f as *Bfc, cx as f64, b as *bx.Box) as i64 {
+    let is f64 as y = x.y;
+    let is f64 as h = x.h;
+    bfc_init(f);
+    _flow_block(c, x, f, cx, b.w, b.def_h);
+    if (f.nfl != 0 || x.h != h || x.awaiting == 1 || h <= 0.0) { return 0; }
+    let is f64 as off = y - x.y;
+    bfc_init(f);
+    f.y = off;
+    _flow_block(c, x, f, cx, b.w, b.def_h);
+    return cast(i64, f.nfl == 0 && x.y == y && x.h == h && x.awaiting == 0);
+}
+
 // A block of lines made again as b, laid out where the one it replaces, old, is. 1 when nothing
 // outside can tell them apart: the same edges, height, baselines and widest and narrowest widths.
 fn again(c as *bx.Ctx, b as *bx.Box, old as *bx.Box) as i64 {

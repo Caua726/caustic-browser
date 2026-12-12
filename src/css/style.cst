@@ -105,6 +105,7 @@ struct Engine {
     has_has  as i64;
     state_sibling as i64;      // a rule asks about a person's doing across + or ~
     has_sibling as i64;        // a rule with :has() in it has + or ~ in it too
+    any_struct as i64;         // some rule counts an element's children, or asks which it is
     any_sibling as i64;        // some rule looks across + or ~, or counts siblings that match (of S)
     reflow   as i64;           // since styling began, an element changed in what layout reads
     era      as i64;           // the styling of all of it that the styles in memory are from
@@ -199,6 +200,7 @@ fn init(e as *Engine, a as *arena.Arena, ia as *arena.Arena, base as *u8) as voi
     e.state_sibling = 0;
     e.has_sibling = 0;
     e.any_sibling = 0;
+    e.any_struct = 0;
     e.asks_value = 0;
     e.reflow = 0;
     e.base = base;
@@ -299,6 +301,24 @@ fn _selector_nth_of(x as *sh.Selector, depth as i64) as i64 {
     }
     return 0;
 }
+fn _selector_struct(x as *sh.Selector, depth as i64) as i64 {
+    if (depth > 32) { return 1; }
+    let is *sh.Compound as c with mut = x.right;
+    while (c != null) {
+        let is *sh.Simple as s with mut = c.first;
+        while (s != null) {
+            if (s.kind == sh.S_EMPTY || (s.kind >= sh.S_NTH && s.kind <= sh.S_ONLY_TYPE)) { return 1; }
+            let is *sh.Selector as y with mut = s.sub;
+            while (y != null) {
+                if (_selector_struct(y, depth + 1) == 1) { return 1; }
+                y = y.next;
+            }
+            s = s.next;
+        }
+        c = c.left;
+    }
+    return 0;
+}
 fn _selector_sibling(x as *sh.Selector, depth as i64) as i64 {
     if (depth > 32) { return 1; }
     if (x.lead == sh.C_ADJACENT || x.lead == sh.C_SIBLING) { return 1; }
@@ -327,6 +347,7 @@ fn _index(e as *Engine, x as *sh.Selector, r as *sh.Rule) as void {
         if (e.has_sibling == 0 && _selector_sibling(x, 0) == 1) { e.has_sibling = 1; }
     }
     if (e.asks_value == 0 && _selector_value(x, 0) == 1) { e.asks_value = 1; }
+    if (e.any_struct == 0 && _selector_struct(x, 0) == 1) { e.any_struct = 1; }
     if (e.any_sibling == 0 && (_selector_sibling(x, 0) == 1 || _selector_nth_of(x, 0) == 1)) { e.any_sibling = 1; }
     en.sel = x;
     en.rule = r;
@@ -2320,7 +2341,8 @@ fn _settled(first as *dom.Node, depth as i64) as void {
 }
 fn _walk_touched(e as *Engine, n as *dom.Node, ps as *Style, depth as i64) as void {
     if (depth > MAX_DEPTH) { return; }
-    if ((n.sd & 13) != 0 || n.shadow != null) {
+    // Its children changed (16): it and all in it only when a rule counts them.
+    if ((n.sd & 13) != 0 || ((n.sd & 16) != 0 && (e.any_struct == 1 || slow() == 1)) || n.shadow != null) {
         _clear(n.first, e.era, depth + 1);
         if (n.shadow != null) { _clear(n.shadow.first, e.era, depth + 1); }
         n.old_style = _kept(n, e.era);
@@ -2343,7 +2365,7 @@ fn _walk_touched(e as *Engine, n as *dom.Node, ps as *Style, depth as i64) as vo
             if (c.sd != 0) { _walk_touched(e, c, st, depth + 1); }
             // An attribute changed (8) is seen from what comes after only through a rule across
             // siblings; anything else (1) always.
-            if ((was & 1) != 0 || ((was & 8) != 0 && (e.any_sibling == 1 || slow() == 1))) { later = 1; }
+            if ((was & 1) != 0 || ((was & 24) != 0 && (e.any_sibling == 1 || slow() == 1))) { later = 1; }
         }
         c = dom.flat_next(c);
     }
