@@ -141,6 +141,13 @@ struct Page {
     tree        as *tree.Parser;  // as it stands, until no script can write into the document
     write_node  as *dom.Node;     // the script that has written, until it ends
     ahead_at    as i64;      // when to look again for what can be compiled ahead
+    doc_open  as i64;        // the document is read and shown as it comes (doc_part)
+    doc_pre   as *u8;        // what has come of it
+    doc_pre_n as i64;
+    doc_pre_cap as i64;
+    doc_mark  as *tree.Mark; // the last script taken from it
+    doc_modules as i64;
+    doc_style as *dom.Node;  // the sheet it was in the middle of
     units_gone  as i64;      // 1 when they have all been run
     scripts_first as *ScriptSlot;
     scripts_last  as *ScriptSlot;
@@ -288,6 +295,9 @@ fn unload(p as *Page) as void {
     p.target = cast(*dom.Node, 0);
     p.dirty = 0;
     _tree_done(p);
+    p.doc_open = 0;
+    if (p.doc_pre_cap > 0) { mem.core.munmap(p.doc_pre, p.doc_pre_cap); p.doc_pre_cap = 0; }
+    p.doc_pre_n = 0;
     _retire_doc(&p.doc);
     _retire(&p.docs_a);
     _retire(&p.style_a);
@@ -526,6 +536,10 @@ fn _redo_sheets(p as *Page) as void {
 
 // The page's own sheets, in document order, each with whatever it imports. Shadows' first:
 // a rule on a host from inside gives way to the document's.
+// Only those not asked before (_doc_sheets): all but _ask_but, and _ask_was whatever is said of it.
+let is i64 as _ask_new with mut = 0;
+let is *dom.Node as _ask_but with mut = cast(*dom.Node, 0);
+let is *dom.Node as _ask_was with mut = cast(*dom.Node, 0);
 fn _ask_sheets(p as *Page) as void {
     _ask_sheets_of(p, 1);
     _ask_sheets_of(p, 0);
@@ -535,13 +549,19 @@ fn _ask_sheets_of(p as *Page, shadows as i64) as void {
     let is *dom.Node as root = p.doc.node;
     let is *dom.Node as x with mut = _next_element(root, root);
     while (x != null) {
-        if (x.ns == dom.NS_HTML && cast(i64, x.scope != 0) == shadows && x.dup_sheet == 0) {
+        let is i64 as skip with mut = 0;
+        if (_ask_new == 1 && (x.tag == tg.STYLE || x.tag == tg.LINK) && cast(i64, x.scope != 0) == shadows) {
+            if ((x == _ask_but) || ((x.flags & FLAG_SHEET_SEEN) != 0 && x != _ask_was)) { skip = 1; }
+            else { x.flags = x.flags | FLAG_SHEET_SEEN; }
+        }
+        if (skip == 0 && x.ns == dom.NS_HTML && cast(i64, x.scope != 0) == shadows && x.dup_sheet == 0) {
             if (x.tag == tg.STYLE && _media_excludes(x) == 0) {
                 let is i64 as n with mut = 0;
                 let is *u8 as text = _element_text(&p.docs_a, x, &n);
                 let is *SheetSlot as st_slot = _new_slot(p, cast(*SheetSlot, 0), x.scope, 0);
                 if (x.scope == 0) { st_slot.owner = x; }
                 _fill_slot(p, st_slot, text, n, cast(*u8, &p.base));
+                if (_ask_new == 1 && p.loaded == 1) { _apply_slots(p, st_slot); }
             }
             // Not for this medium: nothing to fetch yet, but a page waits to hear it has come
             // before it switches the medium, which is how sheets are put off.
@@ -1097,6 +1117,11 @@ fn _start_document(p as *Page) as void {
     p.laid_gen = 0;
     p.in_scripts = 0;
     p.tree = cast(*tree.Parser, 0);
+    p.doc_open = 0;
+    p.doc_pre_n = 0;
+    p.doc_mark = cast(*tree.Mark, 0);
+    p.doc_modules = 0;
+    p.doc_style = cast(*dom.Node, 0);
     p.write_node = cast(*dom.Node, 0);
     p.win_fired = 0;
     p.win_since = 0;
@@ -1150,6 +1175,7 @@ fn begin(p as *Page, u as *u8, vw as f64, vh as f64) as void {
     p.vw = vw;
     p.vh = vh;
     if (fetcher.next_dest == 0) { fetcher.next_dest = fetcher.D_DOCUMENT; }
+    if (p.parent == null && style.slow() == 0) { fetcher.next_tee = 1; }
     fetcher.get(cast(*u8, p), p.era, TAG_DOC, cast(*u8, 0), u, 1);
 }
 
@@ -1170,6 +1196,8 @@ fn cancel(p as *Page) as void {
     _last_era = _last_era + 1;
     p.era = _last_era;
     p.waiting_doc = 0;
+    // What was coming will not: what there is of it stays.
+    if (p.doc_open == 1) { _doc_close(p); }
     fetcher.cancel(cast(*u8, p));
     ws.abort(cast(*u8, p), 0 - 1);
 }
@@ -1333,6 +1361,150 @@ fn _font_arrived(p as *Page, j as *fetcher.Job) as void {
         let is *u8 as u = cast(*u8, &j.url);
         webfont.add(cast(*sh.FontFace, j.data), u, url.len_of(u), j.r.data, j.r.len);
     }
+}
+
+// --- A document shown as it comes ---
+//
+// What comes of a page goes to the parser as it does, and what that makes is shown and its scripts
+// run, up to where it has got. The whole of it comes too, in the end, and must begin as what came.
+let is i64 as n_doc_parts with mut = 0;
+fn doc_parts() as i64 { return n_doc_parts; }
+fn doc_coming(p as *Page) as i64 { return p.doc_open; }
+fn _doc_keep(p as *Page, s as *u8, n as i64) as void {
+    if (p.doc_pre_n + n > p.doc_pre_cap) {
+        let is i64 as cap with mut = 65536;
+        while (cap < (p.doc_pre_n + n) * 2) { cap = cap * 2; }
+        let is *u8 as b = mem.core.mmap_anon(cap);
+        if (p.doc_pre_n > 0) { mem.memcpy(b, p.doc_pre, p.doc_pre_n); }
+        if (p.doc_pre_cap > 0) { mem.core.munmap(p.doc_pre, p.doc_pre_cap); }
+        p.doc_pre = b;
+        p.doc_pre_cap = cap;
+    }
+    mem.memcpy(cast(*u8, cast(i64, p.doc_pre) + p.doc_pre_n), s, n);
+    p.doc_pre_n = p.doc_pre_n + n;
+}
+fn _doc_has_body(p as *Page) as i64 {
+    let is *dom.Node as h with mut = p.doc.node.first;
+    while (h != null && h.kind != dom.ELEMENT) { h = h.next; }
+    if (h == null) { return 0; }
+    let is *dom.Node as b with mut = h.first;
+    while (b != null) {
+        if (b.kind == dom.ELEMENT && (b.tag == tg.BODY || b.tag == tg.FRAMESET)) { return 1; }
+        b = b.next;
+    }
+    return 0;
+}
+// The scripts the parser has come to the end of since it was last asked.
+fn _doc_scripts(p as *Page) as void {
+    let is *ScriptSlot as none with mut = cast(*ScriptSlot, 0);
+    let is *tree.Mark as m with mut = tree.next_mark(p.tree, p.doc_mark);
+    while (m != null) {
+        m.node.flags = m.node.flags | FLAG_SHEET_SEEN;
+        p.doc_modules = p.doc_modules | _slot_of(p, m.node, &none);
+        p.doc_mark = m;
+        p.units_all = 0;
+        m = tree.next_mark(p.tree, m);
+    }
+}
+// The sheets that came since, but one the parser is still in. Those a script put in are its own.
+fn _doc_sheets(p as *Page) as void {
+    let is *dom.Node as in with mut = cast(*dom.Node, 0);
+    if (p.tree != null && p.doc_open == 1) { in = tree.within(p.tree); }
+    _ask_new = 1;
+    _ask_but = in;
+    _ask_was = p.doc_style;
+    p.doc_style = cast(*dom.Node, 0);
+    if (in != null && in.kind == dom.ELEMENT && in.tag == tg.STYLE) { p.doc_style = in; }
+    _ask_sheets(p);
+    _ask_new = 0;
+}
+// What the parser made is in the document: its sheets, scripts and head, and the page again.
+fn _doc_more(p as *Page) as void {
+    shadow.flatten(&p.doc);
+    _read_head(p);
+    if (p.tree != null) { _doc_scripts(p); }
+    _doc_sheets(p);
+    if (p.loaded == 1) {
+        _js_own(p);
+        dom.tree_gen = dom.tree_gen + 1;
+        dom.box_gen = dom.box_gen + 1;
+        p.doc.style_full = 1;
+        p.dirty = 1;
+        _load_images(p);
+        _img_fire(p);
+    }
+    _all_in(p);
+}
+fn _doc_close(p as *Page) as void {
+    p.doc_open = 0;
+    if (p.tree != null) {
+        tree.close(p.tree);
+        _doc_scripts(p);
+        if (p.doc_modules == 1) { _modules_last(p); p.units_all = 0; }
+        p.doc_modules = 0;
+    }
+    if (p.doc_pre_cap > 0) { mem.core.munmap(p.doc_pre, p.doc_pre_cap); }
+    p.doc_pre = cast(*u8, 0);
+    p.doc_pre_cap = 0;
+    if (p.scripts_first == null) { _tree_done(p); }
+}
+// n bytes more of the document job j asked for. The first begin it, as _doc_arrived does.
+fn doc_part(p as *Page, j as *fetcher.Job, s as *u8, n as i64) as void {
+    if (n <= 0) { return; }
+    n_doc_parts = n_doc_parts + 1;
+    if (p.doc_open == 1) {
+        _doc_keep(p, s, n);
+        if (p.tree == null) { return; }
+        tree.feed(p.tree, s, n);
+        tree.run(p.tree);
+        _doc_more(p);
+        return;
+    }
+    _net_note("net: document ", cast(*u8, &j.url), j.rh.status);
+    unload(p);
+    _start_document(p);
+    p.waiting_doc = 0;
+    _copy_url(cast(*u8, &p.url), cast(*u8, &j.rh.final));
+    decl.saw_viewport = 0;
+    p.tree = cast(*tree.Parser, mem.core.mmap_anon(sizeof(tree.Parser)));
+    if (tree.start(p.tree, &p.doc, s, n) != 0) {
+        mem.core.munmap(cast(*u8, p.tree), sizeof(tree.Parser));
+        p.tree = cast(*tree.Parser, 0);
+    } else {
+        tree.keep_marks(p.tree);
+        tree.more(p.tree);
+        tree.run(p.tree);
+    }
+    p.doc_open = 1;
+    _doc_keep(p, s, n);
+    style.init(&p.engine, &p.style_a, &p.docs_a, cast(*u8, &p.base));
+    anim.init(&p.motion, &p.engine);
+    let is *sh.Sheet as us = cast(*sh.Sheet, arena.alloc(&p.docs_a, sizeof(sh.Sheet)));
+    sh.init(us, &p.docs_a);
+    ua.load(us);
+    style.add_sheet(&p.engine, us);
+    p.ua_sheet = us;
+    _doc_more(p);
+    if (p.sheets_out > 0 && p.vw > 0.0) { _preload_images(p); }
+    _preconnect(p);
+}
+// The whole of it has come. 0 when it is not what came, or cannot be told: it is to be read anew.
+fn doc_end(p as *Page, j as *fetcher.Job) as i64 {
+    if (p.doc_open == 0) { return 0; }
+    if (j.ok == 1) {
+        if (p.tree == null || j.r.len < p.doc_pre_n || mem.memcmp(j.r.data, p.doc_pre, p.doc_pre_n) != 0) { return 0; }
+        if (j.r.len > p.doc_pre_n) { tree.feed(p.tree, cast(*u8, cast(i64, j.r.data) + p.doc_pre_n), j.r.len - p.doc_pre_n); }
+    }
+    if (p.tree == null) { return 0; }
+    p.doc_open = 2;
+    tree.run(p.tree);
+    _doc_close(p);
+    _doc_more_end(p);
+    return 1;
+}
+fn _doc_more_end(p as *Page) as void {
+    _doc_more(p);
+    _preconnect(p);
 }
 
 fn _doc_arrived(p as *Page, j as *fetcher.Job) as void {
@@ -1640,6 +1812,7 @@ fn _write_end(p as *Page) as void {
         s = s.next;
     }
     p.units_all = 0;
+    if (p.tree != null) { p.doc_mark = tree.last_mark(p.tree); }
     p.write_node = cast(*dom.Node, 0);
 }
 
@@ -1703,6 +1876,7 @@ fn _slot_ready(s as *ScriptSlot, state as i64) as i64 {
     return cast(i64, (state & 1) == 0);
 }
 fn _turns_here(p as *Page) as i64 {
+    if (p.doc_open == 1) { return 0; }
     let is *ScriptSlot as s with mut = p.scripts_first;
     while (s != null) {
         if (s.when == 0 && s.unit == 0 && s.done == 0) { return 0; }
@@ -1856,10 +2030,12 @@ fn _run_scripts(p as *Page) as void {
 // stay blank because its scripts are big or are still on their way.
 fn _all_in(p as *Page) as void {
     if (p.sheets_out != 0) { return; }
-    if (p.scripts_first == null) { p.scripts_ran = 1; }
+    // Nothing of it to show yet.
+    if (p.doc_open == 1 && p.loaded == 0 && _doc_has_body(p) == 0) { return; }
+    if (p.scripts_first == null && p.doc_open == 0) { p.scripts_ran = 1; }
     if (p.loaded == 0) { _sheets_in(p); }
     // As soon as the first is here: the rest run in their order as they come (__runScriptSlot).
-    if (p.scripts_ran == 0 && (p.scripts_out == 0 || (style.slow() == 0 && _any_ready(p) == 1))) { p.scripts_wait = 1; }
+    if (p.scripts_ran == 0 && p.scripts_first != null && ((p.scripts_out == 0 && p.doc_open == 0) || (style.slow() == 0 && _any_ready(p) == 1))) { p.scripts_wait = 1; }
 }
 fn _scripts_go(p as *Page) as void {
     p.scripts_wait = 0;
@@ -2577,7 +2753,7 @@ fn settled(p as *Page) as i64 {
         if (fr.synth == 1 || settled(fr.pg) == 0) { return 0; }
         fr = fr.next;
     }
-    if (p.loaded == 0 || p.sheets_out != 0 || p.scripts_out != 0 || p.images_out != 0 || p.fetches_out != 0) { return 0; }
+    if (p.doc_open == 1 || p.loaded == 0 || p.sheets_out != 0 || p.scripts_out != 0 || p.images_out != 0 || p.fetches_out != 0) { return 0; }
     if (p.scripts_ran == 0 || (p.js_dispatch != 0 && p.win_fired == 0)) { return 0; }
     return 1;
 }
@@ -4130,7 +4306,7 @@ fn _js_frame(user as *u8, op as i64, a as i64) as i64 {
             k = a;
             while (un != null && k > 0) { un = un.next; k = k - 1; }
         }
-        if (un == null && p.units_all == 0) { if (_only_async(p) == 1) { return 0 - 2; } _ahead(p); return 0 - 1; }
+        if (un == null && (p.units_all == 0 || p.doc_open == 1)) { if (p.doc_open == 0 && _only_async(p) == 1) { return 0 - 2; } _ahead(p); return 0 - 1; }
         if (un == null) { p.units_gone = 1; _tree_done(p); return 0; }
         p.unit_now = un;
         slot_answer[0] = cast(i64, un.text);

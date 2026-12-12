@@ -74,6 +74,7 @@ let is i64 as TAB_TITLE with imut = 96;    // bytes of a page's title on its tab
 // One tab: its widgets, and the document it owns. A Doc stays in its slot for as long
 // as the tab lives, so a view can keep pointing at its list; `order` is what moves.
 struct Doc {
+    doc_painted as i64;     // the document it is getting has been shown
     focus_pg as *pg.Page;   // the frame that has the keyboard, when one does
     used  as i64;
     load_push as i64;
@@ -937,6 +938,7 @@ fn _answer(j as *fetcher.Job) as void {
         return;
     }
     if (pg.is_current(d.pg, j) == 0) { return; }
+    if (pg.is_document(j) == 1 && pg.doc_coming(d.pg) == 1 && pg.doc_end(d.pg, j) == 1) { _doc_shown(d); return; }
     if (pg.is_document(j) == 1) {
         // The document that was showing is about to go, and all that points into it.
         _let_go_of_page(d);
@@ -948,6 +950,7 @@ fn _answer(j as *fetcher.Job) as void {
     pg.arrived(d.pg, j);
     if (d.pg.loaded == 0) { return; }
     if (shown == 0 || was_document == 1) {
+        d.doc_painted = 1;
         _first_paint(d);
         d.laid_at = time.now_ms();
         _keep_js(d);
@@ -975,6 +978,32 @@ fn _show_pictures(d as *Doc) as void {
 }
 
 // Finished work, from the fetcher's threads, comes round through here.
+// More of a document that is shown as it comes.
+fn _doc_shown(d as *Doc) as void {
+    if (d.pg.loaded == 0) { return; }
+    if (d.doc_painted == 0) {
+        d.doc_painted = 1;
+        _first_paint(d);
+        d.laid_at = time.now_ms();
+    } else {
+        _restyle(d);
+        pg.js_clear();
+        _name_tab(d);
+    }
+    _keep_js(d);
+    d.pictures_due = 1;
+}
+fn _doc_part(d as *Doc, j as *fetcher.Job, p as *u8, n as i64) as void {
+    if (n <= 0) { return; }
+    if (pg.doc_coming(d.pg) == 0) {
+        _let_go_of_page(d);
+        _release_images(d);
+        dl.clear(&d.list);
+        d.doc_painted = 0;
+    }
+    pg.doc_part(d.pg, j, p, n);
+    _doc_shown(d);
+}
 fn _answer_part(j as *fetcher.Job) as void {
     let is i64 as head with mut = 0;
     let is i64 as n with mut = 0;
@@ -988,7 +1017,10 @@ fn _answer_part(j as *fetcher.Job) as void {
         d = _doc_holding(j.owner);
         if (d != null) { page = cast(*pg.Page, j.owner); framed = 1; }
     }
-    if (d != null && pg.is_current(page, j) == 1) {
+    if (d != null && framed == 0 && pg.is_document(j) == 1) {
+        if (pg.is_current(page, j) == 1) { _doc_part(d, j, p, n); }
+    }
+    else if (d != null && pg.is_current(page, j) == 1) {
         pg.fetch_part(page, j, head, p, n);
         if (framed == 1) {
             if (pg.js_changed() != 0) { pg.js_clear(); _restyle_frames(d); }

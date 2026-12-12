@@ -79,6 +79,8 @@ struct Job {
     scap     as i64;
     s_next   as *Job;
     a_next   as *Job;
+    tee  as i64;        // a document, told of while it comes
+    rh   as net.Resource; // its head, from the same
     r  as net.Resource;
     ok as i64;
     next as *Job;
@@ -102,6 +104,7 @@ let is i64 as MODE_MEDIA with imut = 3;
 let is i64 as next_media with mut = 0;
 let is i64 as MODE_SAME_ORIGIN with imut = 2;
 let is i64 as next_dest with mut = 0;
+let is i64 as next_tee with mut = 0;
 // For the next request alone: 1 going back or forward to it (an answer kept past its age will do),
 // 2 loading it again (nothing kept will).
 let is i64 as next_kept_mode with mut = 0;
@@ -530,6 +533,30 @@ fn _sink(arg as *u8, kind as i64, p as *u8, n as i64) as i64 {
     if (tell == 1) { call(_notify, _notify_user); }
     return cast(i64, j.r.stop == 0);
 }
+// A document's bytes while they come, for the page's thread; the whole of it comes with the job.
+fn _tee(arg as *u8, kind as i64, p as *u8, n as i64) as i64 {
+    let is *Job as j = cast(*Job, arg);
+    sync.mutex_lock(&_lock);
+    if (kind == 0) {
+        mem.core.memcpy(cast(*u8, &j.rh), cast(*u8, &j.r), sizeof(net.Resource));
+        j.s_head = 1;
+        sync.mutex_unlock(&_lock);
+        return 1;
+    }
+    _hold(j, p, n);
+    if (j.s_queued == 0) {
+        j.s_queued = 1;
+        j.s_next = cast(*Job, 0);
+        if (_sq_tail == null) { _sq = j; }
+        else { _sq_tail.s_next = j; }
+        _sq_tail = j;
+    }
+    let is i64 as tell = cast(i64, _told == 0);
+    _told = 1;
+    sync.mutex_unlock(&_lock);
+    if (tell == 1) { call(_notify, _notify_user); }
+    return 1;
+}
 fn _script_request(f as *u8, j as *Job) as void {
     let is *u8 as u = cast(*u8, &j.url);
     let is *u8 as from = cast(*u8, &j.from);
@@ -811,6 +838,7 @@ fn _worker(arg as i64) as i64 {
             // Kept from an earlier answer that said it stays good this long: not asked again.
             if (_kept_take(j) == 1) { j.ok = 1; }
             else {
+                if (j.tee == 1) { j.r.tee = cast(*u8, fn_ptr(_tee)); j.r.tee_arg = cast(*u8, j); }
                 j.ok = cast(i64, net.get(f, u, &j.r) == 0);
                 if (j.ok == 1) { _kept_put(j); }
             }
@@ -864,6 +892,8 @@ fn _make(owner as *u8, era as i64, tag as i64, data as *u8, u as *u8) as *Job {
     j.dimg_ok = 0 - 1;
     _copy(cast(*u8, &j.url), MAX_URL, u);
     j.dest = next_dest;
+    j.tee = next_tee;
+    next_tee = 0;
     j.kept_mode = next_kept_mode;
     next_kept_mode = 0;
     j.by_user = next_user;

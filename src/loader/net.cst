@@ -15,6 +15,8 @@ use "caustic-net/core/errno.cst" as errno;
 use "caustic-net/transport/transport.cst" as tp;
 use "caustic-net/tls/client.cst" as tlsc;
 use "caustic-net/client/decode.cst" as decode;
+use "caustic-compact/stream.cst" as compact;
+use "caustic-compact/core/bytes.cst" as cbytes;
 use "caustic-net/proto/http1.cst" as http;
 use "caustic-media/text/sfnt/woff.cst" as woff;
 use "caustic-net/proto/cookie.cst" as cookie;
@@ -77,6 +79,13 @@ struct Resource {
     sink_arg as *u8;
     head_sent as i64;
     stop     as i64;
+    // A document looked at while it comes, which also comes whole as ever: tee is told (arg, 0, 0, 0)
+    // with the head known, then (arg, 1, bytes, n) as what it says is known. Set before the call.
+    tee      as *u8;
+    tee_arg  as *u8;
+    tee_on   as i64;
+    tee_sent as i64;
+    tee_next as i64;
 }
 
 // Who this browser says it is. "Mozilla/5.0" is the word every browser has opened with since the
@@ -573,6 +582,59 @@ fn _head_known(f as *fetch.Fetch, r as *Resource) as void {
     r.head_sent = 1;
 }
 // Takes in a whole answer that was to be kept, undone from its Content-Encoding, where f.body has it.
+// Whether the answer whose head has come can be looked at while it comes: a page, in UTF-8.
+fn _tee_head(f as *fetch.Fetch, r as *Resource) as void {
+    r.tee_on = 0;
+    r.tee_sent = 0;
+    r.tee_next = 4096;
+    if (cast(i64, r.tee) == 0 || fetch.fetch_status(f) != 200) { return; }
+    _head_known(f, r);
+    // Not to be taken for one whose bytes went to a sink.
+    r.head_sent = 0;
+    if (_type_starts(r, "text/html") == 0) { return; }
+    let is [256]u8 as head with mut;
+    head[0] = cast(u8, 0);
+    fetch.fetch_header(f, "content-type", &head[0], 256);
+    let is i64 as hn = _strlen(&head[0]);
+    let is i64 as at = _after_charset(&head[0], hn);
+    if (at >= 0 && _is_latin1(cast(*u8, cast(i64, &head) + at), hn - at) == 1) { return; }
+    r.tee_on = 1;
+    if (at >= 0) { r.tee_on = 2; }
+}
+fn _tee_tell(r as *Resource, p as *u8, n as i64) as void {
+    if (n <= r.tee_sent) { return; }
+    if (r.tee_sent == 0) {
+        if (n < 1024) { return; }
+        if (r.tee_on == 1) {
+            let is i64 as m = _after_charset(p, 1024);
+            if (m >= 0 && _is_latin1(cast(*u8, cast(i64, p) + m), 1024 - m) == 1) { r.tee_on = 0; return; }
+        }
+        call(r.tee, r.tee_arg, 0, 0, 0);
+    }
+    call(r.tee, r.tee_arg, 1, cast(i64, p) + r.tee_sent, n - r.tee_sent);
+    r.tee_sent = n;
+}
+// More of it has come. What is compressed is undone from its start each time there is twice as
+// much: together no more than twice what undoing it once takes. Its last bytes are held back.
+fn _tee_more(f as *fetch.Fetch, r as *Resource) as void {
+    if (r.tee_on == 0) { return; }
+    let is i64 as enc = decode.response_encoding(&f.r);
+    if (enc == decode.ENC_NONE || enc == decode.ENC_IDENTITY) { _tee_tell(r, f.body.ptr, f.body.len); return; }
+    if (enc < 0 || f.body.len < r.tee_next) { return; }
+    r.tee_next = f.body.len * 2;
+    let is i64 as fmt with mut = 0 - 1;
+    if (enc == decode.ENC_GZIP) { fmt = compact.FMT_GZIP; }
+    if (enc == decode.ENC_BROTLI) { fmt = compact.FMT_BROTLI; }
+    if (enc == decode.ENC_ZSTD) { fmt = compact.FMT_ZSTD; }
+    if (fmt < 0) { r.tee_on = 0; return; }
+    let is cbytes.Bytes as tmp with mut = cbytes.bytes_new(65536);
+    if (cast(i64, tmp.ptr) == 0) { return; }
+    sync.mutex_lock(&fetch._decode_lock);
+    compact.stream_decompress(fmt, f.body.ptr, f.body.len, &tmp);
+    sync.mutex_unlock(&fetch._decode_lock);
+    _tee_tell(r, tmp.ptr, tmp.len - 512);
+    cbytes.bytes_free(&tmp);
+}
 fn _keep_plain(f as *fetch.Fetch) as i64 {
     f.encoding = decode.response_encoding(&f.r);
     if (f.encoding < 0) { return f.encoding; }
@@ -662,6 +724,7 @@ fn _h2_once(f as *fetch.Fetch, h as *h2.H2, u as *parsed.Url, method as *u8, req
     if (lim <= 0) { lim = fetch.DEFAULT_LIMIT; }
     bytes.bytes_reset(&f.body);
     let is *u8 as piece = mem.core.mmap_anon(PIECE);
+    if (sinking == 0) { _tee_head(f, r); }
     while (1 == 1) {
         let is i64 as n = h2.read(s, piece, PIECE, &r.stop);
         if (n < 0) { rc = n; break; }
@@ -669,6 +732,7 @@ fn _h2_once(f as *fetch.Fetch, h as *h2.H2, u as *parsed.Url, method as *u8, req
         if (whole == 1) {
             if (sinking == 0 && f.body.len + n > lim) { rc = fetch.FETCH_ERR_LIMIT; break; }
             if (bytes.bytes_append(&f.body, piece, n) < 0) { rc = fetch.FETCH_ERR_LIMIT; break; }
+            if (sinking == 0) { _tee_more(f, r); }
         }
         else if (call(r.sink, r.sink_arg, 1, cast(i64, piece), n) == 0) { rc = ERR_STOPPED; break; }
     }
@@ -773,7 +837,19 @@ fn _script_once(f as *fetch.Fetch, u as *parsed.Url, method as *u8, deadline as 
         if (lim <= 0) { lim = fetch.DEFAULT_LIMIT; }
         bufread.br_set_deadline(&br, deadline);
         bytes.bytes_reset(&f.body);
-        let is i64 as got = http.body_read_all(&bd, &f.body, lim);
+        _tee_head(f, r);
+        let is i64 as got with mut = 0;
+        if (r.tee_on == 0) { got = http.body_read_all(&bd, &f.body, lim); }
+        else {
+            let is *u8 as bit = mem.core.mmap_anon(PIECE);
+            while (bd.done == 0 && bd.mode != http.BODY_NONE) {
+                got = http.body_read(&bd, bit, PIECE);
+                if (got <= 0) { break; }
+                if (f.body.len + got > lim || bytes.bytes_append(&f.body, bit, got) < 0) { got = http.HTTP_ERR_SPACE; break; }
+                _tee_more(f, r);
+            }
+            mem.core.munmap(bit, PIECE);
+        }
         if (got < 0) {
             if (got == http.HTTP_ERR_SPACE) { return fetch.FETCH_ERR_LIMIT; }
             return got;
