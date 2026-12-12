@@ -2133,9 +2133,51 @@ fn touched_n() as i64 { return _touched_n; }
 // Whether an element was styled in the last styling of a part (style_touched).
 fn styled_last(n as *dom.Node) as i64 { return cast(i64, n.styled_at == _pass); }
 fn touched_at(i as i64) as *dom.Node { return _touched_list[i]; }
+// The element before n among its parent's, when the cascade reads nothing of n that it did not
+// read of that one: no rule looks at siblings, places, what is inside or a container, and the two
+// have the same name, attributes and state, under the same parent.
+let is *dom.Node as _share_from with mut = cast(*dom.Node, 0);
+let is i64 as _shared with mut = 0;
+fn shared() as i64 { return _shared; }
+fn _alike(e as *Engine, a as *dom.Node, n as *dom.Node) as i64 {
+    if (slow() == 1 || e.any_struct == 1 || e.any_sibling == 1 || e.has_has == 1 || e.containers == 1 || e.asks_value == 1) { return 0; }
+    if (a.style == null || a.style_era != e.era || a.styled_at != _pass) { return 0; }
+    if (n.ns != dom.NS_HTML || a.ns != dom.NS_HTML || n.tag != a.tag || n.tag == tg.NONE) { return 0; }
+    if (n.tag == tg.INPUT || n.tag == tg.TEXTAREA || n.tag == tg.OPTION || n.tag == tg.SELECT || n.tag == tg.BUTTON) { return 0; }
+    if (n.parent != a.parent || n.scope != a.scope || n.host_scope != 0 || a.host_scope != 0) { return 0; }
+    if (n.shadow != null || a.shadow != null || n.in_slot != null || a.in_slot != null) { return 0; }
+    if (n.anim_css_n > 0 || a.anim_css_n > 0 || n.nattr != a.nattr) { return 0; }
+    let is i64 as st = dom.FLAG_HOVER | dom.FLAG_ACTIVE | dom.FLAG_FOCUS | dom.FLAG_FOCUS_WITHIN | dom.FLAG_FOCUS_RING | dom.FLAG_TARGET;
+    if ((n.flags & st) != (a.flags & st)) { return 0; }
+    let is i64 as k with mut = 0;
+    while (k < n.nattr) {
+        let is *dom.Attr as x = &n.attrs[k];
+        let is *dom.Attr as y = &a.attrs[k];
+        if (x.ns != y.ns || x.name_len != y.name_len || x.value_len != y.value_len) { return 0; }
+        if (_bytes_eq(x.name, y.name, x.name_len, 0) == 0 || _bytes_eq(x.value, y.value, x.value_len, 0) == 0) { return 0; }
+        if (x.name_len == 5 && _bytes_eq(x.name, "style", 5, 0) == 1) { return 0; }
+        k = k + 1;
+    }
+    return 1;
+}
+fn _copied(e as *Engine, from as *Style) as *Style {
+    if (from == null) { return from; }
+    let is *Style as st = cast(*Style, arena.alloc(e.a, sizeof(Style)));
+    st.v = from.v;
+    st.vars = from.vars;
+    st.late = from.late;
+    st.placeholder = cast(*Style, 0);
+    st.layout_as = cast(*Style, 0);
+    return st;
+}
 fn _walk(e as *Engine, n as *dom.Node, ps as *Style, depth as i64) as void {
+    let is *dom.Node as like with mut = _share_from;
+    _share_from = cast(*dom.Node, 0);
     if (depth > MAX_DEPTH) { return; }
-    let is *Style as st = _compute(e, n, ps, sh.PSEUDO_NONE);
+    if (like != null && _alike(e, like, n) == 0) { like = cast(*dom.Node, 0); }
+    let is *Style as st with mut = cast(*Style, 0);
+    if (like != null) { st = _copied(e, cast(*Style, like.style)); _shared = _shared + 1; }
+    else { st = _compute(e, n, ps, sh.PSEUDO_NONE); }
     _styled = _styled + 1;
     if (_touched_on == 1) {
         if (_touched_n < TOUCHED_MOST) { _touched_list[_touched_n] = n; }
@@ -2149,8 +2191,13 @@ fn _walk(e as *Engine, n as *dom.Node, ps as *Style, depth as i64) as void {
         if (e.reflow == 0 && same_for_layout(old, st) == 0) { e.reflow = 1; }
         return;
     }
-    st.before = _compute(e, n, st, sh.PSEUDO_BEFORE);
-    st.after = _compute(e, n, st, sh.PSEUDO_AFTER);
+    if (like != null) {
+        st.before = _copied(e, cast(*Style, like.style).before);
+        st.after = _copied(e, cast(*Style, like.style).after);
+    } else {
+        st.before = _compute(e, n, st, sh.PSEUDO_BEFORE);
+        st.after = _compute(e, n, st, sh.PSEUDO_AFTER);
+    }
     if (n.ns == dom.NS_HTML && (n.tag == tg.INPUT || n.tag == tg.TEXTAREA)) { st.placeholder = _compute(e, n, st, sh.PSEUDO_PLACEHOLDER); }
     if (e.reflow == 0) {
         if (old == null || same_for_layout(old, st) == 0 || same_for_layout(old.before, st.before) == 0 ||
@@ -2163,8 +2210,13 @@ fn _walk(e as *Engine, n as *dom.Node, ps as *Style, depth as i64) as void {
         }
     }
     let is *dom.Node as c with mut = dom.flat_first(n);
+    let is *dom.Node as was with mut = cast(*dom.Node, 0);
     while (c != null) {
-        if (c.kind == dom.ELEMENT) { _walk(e, c, st, depth + 1); }
+        if (c.kind == dom.ELEMENT) {
+            _share_from = was;
+            _walk(e, c, st, depth + 1);
+            was = c;
+        }
         c = dom.flat_next(c);
     }
 }
