@@ -879,11 +879,18 @@ fn _byte(v as f64) as u8 {
 }
 
 // src (premultiplied, with its coverage in it) onto the pixel at d, under the clip's cl of 255.
+// k / 255 for each byte, so that a pixel divides nothing.
+let is [256]f64 as _part with mut;
+fn _parts() as void {
+    if (_part[255] == 1.0) { return; }
+    let is i64 as k with mut = 0;
+    while (k < 256) { _part[k] = cast(f64, k) / 255.0; k = k + 1; }
+}
 fn _put(op as i64, d as *u8, sr as f64, sg as f64, sb as f64, sa as f64, cl as i64) as void {
-    let is f64 as dr = cast(f64, d[0]) / 255.0;
-    let is f64 as dg = cast(f64, d[1]) / 255.0;
-    let is f64 as db = cast(f64, d[2]) / 255.0;
-    let is f64 as da = cast(f64, d[3]) / 255.0;
+    let is f64 as dr = _part[cast(i64, d[0])];
+    let is f64 as dg = _part[cast(i64, d[1])];
+    let is f64 as db = _part[cast(i64, d[2])];
+    let is f64 as da = _part[cast(i64, d[3])];
     let is f64 as rr with mut = 0.0;
     let is f64 as rg with mut = 0.0;
     let is f64 as rb with mut = 0.0;
@@ -948,6 +955,7 @@ fn _put(op as i64, d as *u8, sr as f64, sg as f64, sb as f64, sa as f64, cl as i
 // The paint through the coverage at b, with ox and oy its shift on the canvas.
 fn _emit(c as *Canvas, p as *Paint, op as i64, ga as f64, cov as *u8, b as *raster.Box, ox as f64, oy as f64) as void {
     if (p.none != 0 && _unbounded(op) == 0) { return; }
+    _parts();
     let is i64 as unb = _unbounded(op);
     let is i64 as x0 with mut = b.left;
     let is i64 as y0 with mut = b.top;
@@ -968,6 +976,11 @@ fn _emit(c as *Canvas, p as *Paint, op as i64, ga as f64, cov as *u8, b as *rast
     let is i64 as has_clip = cast(i64, cast(i64, clip) != 0);
     let is i64 as simple = cast(i64, solid == 1 && op == 0);
     let is i64 as full = cast(i64, simple == 1 && ca * ga >= 1.0);
+    // A linear gradient laid over what is there, the most usual one, without a call per pixel.
+    let is i64 as line = cast(i64, p.kind == 1 && p.none == 0 && op == 0);
+    let is f64 as lx = p.x1 - p.x0;
+    let is f64 as ly = p.y1 - p.y0;
+    let is f64 as ll = lx * lx + ly * ly;
     let is i64 as br = cast(i64, _byte(cr));
     let is i64 as bg = cast(i64, _byte(cg));
     let is i64 as bb = cast(i64, _byte(cb_));
@@ -993,8 +1006,23 @@ fn _emit(c as *Canvas, p as *Paint, op as i64, ga as f64, cov as *u8, b as *rast
                 if (full == 1 && cv == 255 && cl == 255) {
                     d[0] = cast(u8, br); d[1] = cast(u8, bg); d[2] = cast(u8, bb); d[3] = cast(u8, 255);
                 } else {
-                    let is f64 as k = cast(f64, cv) / 255.0 * ga;
-                    if (solid == 1) {
+                    let is f64 as k = _part[cv] * ga;
+                    if (line == 1 && cl == 255) {
+                        let is f64 as px = cast(f64, x) + 0.5 - ox;
+                        let is f64 as py = cast(f64, y) + 0.5 - oy;
+                        let is f64 as ux = p.ma * px + p.mc * py + p.me;
+                        let is f64 as uy = p.mb * px + p.md * py + p.mf;
+                        let is f64 as t with mut = ((ux - p.x0) * lx + (uy - p.y0) * ly) / ll;
+                        if (t < 0.0) { t = 0.0; }
+                        if (t > 1.0) { t = 1.0; }
+                        let is i64 as li = cast(i64, t * cast(f64, LUT - 1) + 0.5) * 4;
+                        let is f64 as la = _lut[li + 3] * k;
+                        let is f64 as rest = 1.0 - la;
+                        d[0] = _byte(_lut[li] * k + rest * _part[cast(i64, d[0])]);
+                        d[1] = _byte(_lut[li + 1] * k + rest * _part[cast(i64, d[1])]);
+                        d[2] = _byte(_lut[li + 2] * k + rest * _part[cast(i64, d[2])]);
+                        d[3] = _byte(la + rest * _part[cast(i64, d[3])]);
+                    } else if (solid == 1) {
                         _put(op, d, cr * k, cg * k, cb_ * k, ca * k, cl);
                     } else if (p.none != 0) {
                         _put(op, d, 0.0, 0.0, 0.0, 0.0, cl);
