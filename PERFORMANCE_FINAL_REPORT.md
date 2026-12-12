@@ -59,7 +59,7 @@ Rows in `PERFORMANCE_STATUS.md`: 93, the 84 unique items plus 9 duplicate S-rows
 
 - **S27, and a build from a fresh checkout**: the code is done and verified with the parts below taken from local repositories. Needed on GitHub: caustic-compact `68cb570` on main, tagged `v0.3.0`; caustic-net main (7 commits ahead of origin; `fetch._decode_lock` and TLS 1.2 among them); caustic-av main (2 ahead). Without them `caustic-mk build browser` of a fresh checkout fails.
 - **Merge into main**: not done. main's tree at `6b5b84f` is that of this branch's base `aa99bec` (its history was dated again by the daily publication), so `git rebase --onto main aa99bec` has nothing to conflict with. Merging before the tag exists would publish a Causticfile that cannot be resolved.
-- **A3, A4, H5, H6, H8**: what was not measured or not done is said in the last table of the status.
+- **A4, H8**: no vector instructions were used for A4; YouTube's element count was not had (45 s were not enough on the loaded machine). A3 was tried and not kept, H5-H7 measured: last table of the status.
 - **F1.2**: what changes size inside flex, grid and tables, columns, shadow trees and container queries is laid out whole.
 - caustic-compact's zstd and brotli still take a whole body's lengths at their word when it ends early; the browser's streamed prefixes do not go through that.
 

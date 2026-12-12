@@ -244,7 +244,7 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 |---|---|---|
 | A1 | done | `_paint_only`, kept boxes, F4.1/F5.2 |
 | A2 | FIXED | an element like the one before it takes its style (`_alike`, `_copied`): 6000 rows and 300 rules 312-434 -> 148-194 ms a restyle (3 runs each); with three rules 268-282 -> 252-273, no difference. `tests/check/share.html` compares with every element styled by itself; leaving out the attributes fails it. `d1d08cf` |
-| A3 | no gain | 20000 rows, transparent huge pages off against on, 2 runs each: 272-280 against 279-289 ms a restyle, 512-533 against 557-617 ms first. Arena blocks are 1 MB, so `MADV_HUGEPAGE` on one block cannot give a huge page; larger blocks were not tried |
+| A3 | tried, no gain, not kept | 20000 rows, 1 MB blocks against 8 MB ones (the system gives large pages to anyone: `[always]`): first layout 386-490 against 603-660 ms in the first 3 pairs, but 486-885 (mean 638) against 528-702 (mean 594) in 6 more; a restyle 229-335 against 266-346. Doubling from 1 to 8 MB: 4 pairs, no faster. A small page takes 49-55 MB instead of 34-42. Load average 7, so anything under about 15% cannot be told |
 | A4 | FIXED in part | CSS gradients from a packed ramp, rows copied (48 gradients compared byte for byte with the old code); canvas linear gradient 40.5-42.3 -> 31.7-32.6 ms per 0.8 Mpx, same hash over 6 compositions. Vector instructions not used. `2f507ec` |
 | A5 | done as far as F4/F5/F15 rows say | |
 | A6 | done | S25 |
@@ -253,7 +253,7 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 | H2 | confirmed on big heaps | F16: 42-47 -> 11-18 ms |
 | H3 | confirmed none, cache added | F6.4 |
 | H4 | see F6.5 | |
-| H5 | in part | gradients: 41 ms per 0.8 Mpx on the canvas, confirmed (A4). `svg.render` not timed |
-| H6 | not measured | media pages |
-| H7 | not supported | the compiler inlines over the whole program at -O2 (`src/motor/caustic/src/main.cst`, the whole-program inline pass); not measured per helper, `perf` is blocked here |
+| H5 | confirmed | `svg.render` timed where it is called: 304 ms for 600 stroked paths at 900x700, once for what it is made of (the result is kept, F5/S rows); canvas gradient 41 ms per 0.8 Mpx before A4 |
+| H6 | measured, no finding | 720p30 VP9, 6 s, to its end: 8.1 s of CPU in user mode for the whole process, starting included, with 1 CPU allowed, so close to what there is. Threads not told apart (no `perf`) |
+| H7 | refuted for what was looked at | no call to `_to_byte` or `_maxf` of `pixels.cst` in any of 10977 objects: both are inlined; most called are `browser.cst`'s own checks |
 | H8 | in part | elements: Wikipedia "Linux" 8507, Hacker News 811; YouTube did not finish in 45 s on the loaded machine |
