@@ -3536,6 +3536,37 @@ fn _pl_covered(n as *dom.Node) as i64 {
     return 0;
 }
 // Takes in what changed at n, an element of the document. 0 when only a whole layout can.
+// What is out of reach line by line is taken with the nearest box around it, of any kind, that is a
+// block among blocks: all of it is made and laid out again, and what follows it is moved.
+let is i64 as n_part_outer with mut = 0;
+fn part_outers() as i64 { return n_part_outer; }
+fn _pl_outer(p as *Page, b as *bx.Box) as i64 {
+    let is *bx.Box as x with mut = b;
+    while (x != null && x.parent != null && x.parent.parent != null) {
+        let is *bx.Box as up = x.parent;
+        if (up.kind == bx.B_BLOCK && up.inline_ctx == 0 && up.node != null && x.node != null && _pl_plain(x) == 1 && up.first != x) {
+            // Half of the page is as dear as all of it.
+            if (x.h * 2.0 > p.root.h) { return 0; }
+            let is *bx.Box as prev with mut = up.first;
+            while (prev != null && prev.next != x) { prev = prev.next; }
+            if (prev != null && _pl_plain(prev) == 1 && (x.next == null || _pl_plain(x.next) == 1) && _pl_n < 63) {
+                let is *bx.Box as made = layout.boxes_part(&p.c, x.node, up);
+                if (made != null && _pl_plain(made) == 1) {
+                    made.parent = up;
+                    made.next = cast(*bx.Box, 0);
+                    _pl_done[_pl_n] = x.node;
+                    _pl_n = _pl_n + 1;
+                    _pl_changed = _pl_changed + 1;
+                    if (layout.between(&p.c, up, prev, made, made, x.next) == 0) { p.parts_n = 4096; return 0; }
+                    n_part_outer = n_part_outer + 1;
+                    return 1;
+                }
+            }
+        }
+        x = up;
+    }
+    return 0;
+}
 fn _pl_take(p as *Page, n as *dom.Node) as i64 {
     if (_pl_covered(n) == 1) { return 1; }
     let is *dom.Node as e with mut = n;
@@ -3569,15 +3600,16 @@ fn _pl_take(p as *Page, n as *dom.Node) as i64 {
         let is *bx.Box as f = layout.boxes_part(&p.c, n, b.parent);
         if (f != null && _same_boxes(b, f, 0) == 1) { _take_styles(b, f); return 1; }
     }
+    let is *bx.Box as from = b;
     // The block of lines it is in.
     while (b != null && (b.node == null || (b.kind != bx.B_BLOCK && b.kind != bx.B_CELL) || b.inline_ctx != 1 || b.anon != 0 || b.atomic != 0)) {
-        if (b.kind != bx.B_INLINE && b.kind != bx.B_TEXT) { return 0; }
+        if (b.kind != bx.B_INLINE && b.kind != bx.B_TEXT) { return _pl_outer(p, from); }
         b = b.parent;
     }
-    if (b == null || b.parent == null || b.node.kind != dom.ELEMENT || _pl_n >= 64) { return 0; }
+    if (b == null || b.parent == null || b.node.kind != dom.ELEMENT || _pl_n >= 64) { return _pl_outer(p, from); }
     let is *bx.Box as made = layout.boxes_part(&p.c, b.node, b.parent);
-    if (made == null || style.same_for_layout(b.st, made.st) == 0) { return 0; }
-    if (layout.swap(&p.c, made, b) == 0) { return 0; }
+    if (made == null || style.same_for_layout(b.st, made.st) == 0) { return _pl_outer(p, from); }
+    if (layout.swap(&p.c, made, b) == 0) { return _pl_outer(p, from); }
     _pl_done[_pl_n] = b.node;
     _pl_n = _pl_n + 1;
     return 1;
