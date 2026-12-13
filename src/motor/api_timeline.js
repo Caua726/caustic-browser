@@ -236,7 +236,8 @@ var ticking=false,tick=function(){
   var t=doc.timeline.currentTime;
   live.slice().forEach(function(a){if(a._pend)settlePending(a,t);if(!a._gone)upd(a,false)});
   removeReplaced();
-  if(live.some(function(a){return a._pend||a.playState==="running"}))schedule();
+  // One that came to its end since it was looked at above has told nobody yet.
+  if(live.some(function(a){return a._pend||a.playState==="running"||a.playState==="finished"&&!a._was}))schedule();
 };
 var schedule=function(){if(!ticking){ticking=true;requestAnimationFrame(tick)}};
 var removeReplaced=function(){
