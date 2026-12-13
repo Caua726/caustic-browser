@@ -9,11 +9,10 @@ Rows in `PERFORMANCE_STATUS.md`: 93, the 84 unique items plus 9 duplicate S-rows
 | Status | Rows |
 |---|---|
 | VERIFIED_DONE | 71 |
-| FIXED | 15 |
+| FIXED | 16 |
 | NOT_APPLICABLE | 6 |
-| BLOCKED_EXTERNAL | 1 |
 
-`NOT_APPLICABLE`, with evidence in the row: F4.3, F14.1, F16.3, F16.4, S3, S8. Open: S27.
+`NOT_APPLICABLE`, with evidence in the row: F4.3, F14.1, F16.3, F16.4, S3, S8. Open: none.
 
 ## Gates (last run, `build/r81_all.txt`, on the code of the last commit)
 
@@ -58,12 +57,12 @@ Rows in `PERFORMANCE_STATUS.md`: 93, the 84 unique items plus 9 duplicate S-rows
 
 ## Open items and exact prerequisites
 
-- **S27, and a build from a fresh checkout**: the code is done and verified with the parts below taken from local repositories. Needed on GitHub: caustic-compact `68cb570` on main, tagged `v0.3.0`; caustic-net main (7 commits ahead of origin; `fetch._decode_lock` and TLS 1.2 among them); caustic-av main (2 ahead). Without them `caustic-mk build browser` of a fresh checkout fails.
-- **Merge into main**: not done. main's tree at `6b5b84f` is that of this branch's base `aa99bec` (its history was dated again by the daily publication), so `git rebase --onto main aa99bec` has nothing to conflict with. Merging before the tag exists would publish a Causticfile that cannot be resolved.
+- **S27, and a build from a fresh checkout**: closed. caustic-compact v0.3.0 and the main of caustic-net and caustic-av are on GitHub; a fresh clone builds from there with nothing overridden.
+- **Hashes** in these documents are those of `agent/night-browser`. On main the same commits have others (put on top of it, and dated again by the daily publication): they are found by subject.
 - **A4**: no vector instructions. A3 was tried and not kept, H5-H8 measured: last table of the status.
 - **F1.2**: a box over half as tall as the page, and the first block where nothing comes before it up to the root, are laid out whole.
 - caustic-compact's zstd and brotli still take a whole body's lengths at their word when it ends early; the browser's streamed prefixes do not go through that.
 
 ## Dependencies
 
-media v0.0.9, compact v0.3.0 (to publish), image and unicode v0.2.0; net and av from their main. No local path and no override is left in `Causticfile`.
+media v0.0.9, compact v0.3.0, image and unicode v0.2.0; net and av from their main. No local path and no override is left in `Causticfile`.
