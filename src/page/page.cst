@@ -2897,6 +2897,8 @@ fn relayout(p as *Page, vw as f64, vh as f64, l as *dl.List) as void {
     while (p.engine.containers == 1 && rounds < 3 && p.root != null && layout.note_containers(p.root) == 1 &&
            (style.slow() == 1 || style.cq_same() == 0)) {
         rounds = rounds + 1;
+        // Any element may ask, not only those marked.
+        p.doc.style_full = 1;
         _style_again(p, vw, vh);
         arena.free(&p.box_a);
         arena.free(&p.tmp_a);
@@ -3104,7 +3106,7 @@ fn _style_again(p as *Page, vw as f64, vh as f64) as void {
     // beside what is there, which the boxes may hold, and is let go of with all the rest now and then.
     // Everything is styled again to let go of the memory parts have taken, when they have taken as
     // much as all of it did and more, not after so many of them however small.
-    if (p.doc.style_full == 0 && vw == p.engine.vw && vh == p.engine.vh && p.engine.containers == 0 && st_no_small == 0 &&
+    if (p.doc.style_full == 0 && vw == p.engine.vw && vh == p.engine.vh && (p.engine.containers == 0 || style.slow() == 0) && st_no_small == 0 &&
         ((style.slow() == 1 && p.st_small < 512) || (style.slow() == 0 && _arena_bytes(&p.style_a) < p.st_cap)) &&
         (_has_has(p) == 0 || style.has_targeted(&p.engine, &p.doc) == 1)) {
         p.st_small = p.st_small + 1;
@@ -3549,7 +3551,7 @@ fn _pl_outer(p as *Page, b as *bx.Box) as i64 {
             if (x.h * 2.0 > p.root.h) { return 0; }
             let is *bx.Box as prev with mut = up.first;
             while (prev != null && prev.next != x) { prev = prev.next; }
-            if (prev != null && _pl_plain(prev) == 1 && (x.next == null || _pl_plain(x.next) == 1) && _pl_n < 63) {
+            if (prev != null && _pl_plain(prev) == 1 && (x.next == null || _pl_plain(x.next) == 1) && _pl_n < 63 && layout.may_between(up, prev) == 1) {
                 let is *bx.Box as made = layout.boxes_part(&p.c, x.node, up);
                 if (made != null && _pl_plain(made) == 1) {
                     made.parent = up;
@@ -3638,6 +3640,7 @@ fn _pl_next(x as *dom.Node) as *dom.Node {
 }
 fn _pl_list(p as *Page, n as *dom.Node, b as *bx.Box) as i64 {
     let is *style.Style as st = style.of(n);
+    if (n.slot_first != null) { return 2; }
     if (st == null || st.before != null || st.after != null || st.v.i[pr.P_WHITE_SPACE] != pr.K_NORMAL || n.shadow != null) { return 2; }
     if (style.styled_last(n) == 1) {
         if (style.known_same_for_layout(n, b.st, st) == 0 && style.same_for_layout(b.st, st) == 0) { return 2; }
@@ -3649,7 +3652,7 @@ fn _pl_list(p as *Page, n as *dom.Node, b as *bx.Box) as i64 {
     while (c != null && x != null && x.node == c) { if (_pl_stays(p, x, b) == 0) { return 2; } prev = x; x = x.next; c = _pl_next(c.next); }
     let is i64 as whole = style.styled_last(n);
     if (c == null && x == null) { if (whole == 1) { _pl_mark(n); b.st = st; } return 1; }
-    if (prev == null) { return 2; }
+    if (prev == null || layout.may_between(b, prev) == 0) { return 2; }
     // The end, the same from the other side: found as the first of those left that is in what is new.
     let is *dom.Node as d with mut = c;
     let is *bx.Box as next with mut = x;
@@ -3722,7 +3725,7 @@ fn _pl_in(p as *Page, n as *dom.Node) as i64 {
 fn _part_layout(p as *Page) as i64 {
     if (_force_layout < 0) { _force_layout = cast(i64, env.getenv("CAUSTIC_FORCE_LAYOUT") != null); }
     if (_force_layout == 1 || style.slow() == 1 || p.root == null || style_part_last == 0) { return 0; }
-    if (p.laid_fonts != layout.fonts_seen() || p.engine.containers == 1 || p.doc.hosts != null) { return 0; }
+    if (p.laid_fonts != layout.fonts_seen()) { return 0; }
     if (p.engine.viewport == 1 && (p.vw != p.engine.vw || p.vh != p.engine.vh)) { return 0; }
     let is i64 as news = dom.moved_n() - p.moved_from;
     if (news > 64 || style.touched_n() > 256 || p.parts_n > 256) { return 0; }
@@ -3760,6 +3763,13 @@ fn _part_layout(p as *Page) as i64 {
     layout.place_again(&p.c, p.root);
     // Whether there is a bar to scroll by is asked of a whole layout.
     if ((p.c.doc_w > p.c.vw) != (w0 > p.c.vw) || (p.c.doc_h > p.c.vh) != (h0 > p.c.vh)) { p.parts_n = 4096; return 0; }
+    // A container of another size, and a query of it with another answer: all of it, styled again.
+    if (p.engine.containers == 1 && layout.note_containers(p.root) == 1 && style.cq_same() == 0) {
+        p.doc.style_full = 1;
+        _style_again(p, p.vw, p.vh);
+        p.parts_n = 4096;
+        return 0;
+    }
     p.doc_w = p.vw;
     p.doc_h = p.vh;
     if (p.c.doc_w > p.doc_w) { p.doc_w = p.c.doc_w; }
