@@ -242,22 +242,26 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 
 | ID | Result | Evidence |
 |---|---|---|
-| A1 | done | `_paint_only`, kept boxes, F4.1/F5.2 |
+| A1 | done for animations; evaluated for restyles, not done | Animations know the area that changed (F5.1, F5.2) and `_paint_only` skips layout. A restyle still copies the list and compares it: 39 changes of one colour on 15001 commands, 3 runs (medians): copy 0.7-1.1 ms, compare 1.7-2.0 ms, of 21.5-23.7 ms a restyle (11-13%), the rest is `pg.refresh`. The list compare is to stay as the safety net, so what is to be had is the copy and part of the compare; real pages had 666-8970 commands (H8). Not taken further |
 | A2 | FIXED | an element like the one before it takes its style (`_alike`, `_copied`): 6000 rows and 300 rules 312-434 -> 148-194 ms a restyle (3 runs each); with three rules 268-282 -> 252-273, no difference. `tests/check/share.html` compares with every element styled by itself; leaving out the attributes fails it. `d1d08cf` |
-| A3 | tried, no gain, not kept | 20000 rows, 1 MB blocks against 8 MB ones (the system gives large pages to anyone: `[always]`): first layout 386-490 against 603-660 ms in the first 3 pairs, but 486-885 (mean 638) against 528-702 (mean 594) in 6 more; a restyle 229-335 against 266-346. Doubling from 1 to 8 MB: 4 pairs, no faster. A small page takes 49-55 MB instead of 34-42. Load average 7, so anything under about 15% cannot be told |
+| A3 | tried, no gain, not kept | 20000 rows, 1 MB blocks against 8 MB ones (the system gives large pages to anyone: `[always]`): first layout 386-490 against 603-660 ms in the first 3 pairs, but 486-885 (mean 638) against 528-702 (mean 594) in 6 more; a restyle 229-335 against 266-346. Doubling from 1 to 8 MB: 4 pairs, no faster. A small page takes 49-55 MB instead of 34-42. Load average 7, so anything under about 15% cannot be told `madvise(MADV_HUGEPAGE)` changes nothing here, `enabled` is `[always]`. Page faults and TLB misses were not counted, only time. |
 | A4 | FIXED | CSS gradients from a packed ramp, rows copied (48 gradients compared byte for byte with the old code); canvas linear gradient 40.5-42.3 -> 31.7-32.6 ms per 0.8 Mpx, same hash over 6 compositions. Straightening a canvas for the window goes two pixels at a time where they are opaque or nothing (`_straighten_row`, 64-bit words, not vector registers): 0.8 Mpx, all opaque 0.97-1.67 -> 0.47-0.56 ms, empty 1.0-2.7 -> 0.38-0.49, opaque canvas 0.94-1.16 -> 0.23-0.49, alpha at random 3.2-3.4 -> 3.5-3.9 (2 runs, loaded machine), byte for byte the same. `b772cfa`. `2f507ec` Vector instructions: the compiler makes them (AVX2, `--cpu=znver3`) of a loop that is plain enough, which the opaque canvas and the rows of a vertical gradient now are: opaque 0.8 Mpx, built as the browser is, 678-734 us at first, 171-186 with words, 82-101 so (3 runs), no byte different, `ymm` registers in what is compiled. The rest reads a table by each pixel or stops where it is mixed. `68890fc`. |
-| A5 | done as far as F4/F5/F15 rows say | |
+| A5 | done in part: F4.1 (bands), F4.2 (hits), F5.2 (patched in place); retained subtrees evaluated, not done | F4.3: making the list is 4.1 of 29.8 ms a change (14%) on 15001 commands; it is made whole and drawn by bands |
 | A6 | done | S25 |
 | A7 | done | S26 |
-| H1 | refuted | 20-script page, earlier report |
-| H2 | confirmed on big heaps | F16: 42-47 -> 11-18 ms |
+| H1 | refuted for a page, true once for the engine | 20 scripts never seen, engine compiled: one unit, compile 0.0 ms, run 309-323 ms, against 31 ms for a page of one line; loaded again 16 ms. On an empty profile the engine itself is compiled once: 15.6 s of 20 s (1 CPU) |
+| H2 | confirmed on big heaps | max and histogram are in `gc_info` (F16.5). F16: 42-47 -> 11-18 ms |
 | H3 | confirmed none, cache added | F6.4 |
-| H4 | see F6.5 | |
+| H4 | measured | connections to port 443 by `strace` (each is a TLS handshake; failed tries count too) and fetches noted by `CAUSTIC_JS_TRACE`: Hacker News 4 for 4, Wikipedia "Linux" 3 for 25, YouTube 11 for 36 (cut at 60 s, 6 fetches failed). Reuse: F6.5 |
 | H5 | confirmed | `svg.render` timed where it is called: 304 ms for 600 stroked paths at 900x700, once for what it is made of (the result is kept, F5/S rows); canvas gradient 41 ms per 0.8 Mpx before A4 |
-| H6 | measured, no finding | 720p30 VP9, 6 s, to its end: 8.1 s of CPU in user mode for the whole process, starting included, with 1 CPU allowed, so close to what there is. Threads not told apart (no `perf`) |
-| H7 | refuted for what was looked at | no call to `_to_byte` or `_maxf` of `pixels.cst` in any of 10977 objects: both are inlined; most called are `browser.cst`'s own checks |
-| H8 | in part | elements: Wikipedia "Linux" 8507, Hacker News 811; YouTube 2454 (within 120 s) |
+| H6 | measured, no finding | 720p30 VP9 4:2:0, 6 s, plays to its end in 12 s of wall time with start: a worker 4.17 s of CPU, the page thread 0.87 s, other threads none. (A 4:4:4 clip did not play: not looked into) |
+| H7 | refuted | of the objects of the build none has `display_list.count`, `display_list.at` or `box.prop` as an outside symbol (0 of them), while `layout.run` and `paint.paint` are in 65: all inlined across modules. `_to_byte` and `_maxf` neither |
+| H8 | measured | elements / commands: Wikipedia "Linux" 8507 / 8970, Hacker News 811 / 666, YouTube 2454 (120 s) / 67 (60 s, still loading) |
 
 ## Found on the way
 
 - An animation that came to its end between being looked at and the next frame being asked for never said so: `finished` did not resolve, `--run` gave up after 60 s and `tests/motor` `waapi` came out short (taken at first for load). From `f33d045`, before this audit. Reproduced 6 of 6 (within 25 to 145 short animations), 0 of 6 after; `tests/check/animend.html`, with a clock that goes on at every look, fails without the fix. `db817bf`.
+
+## The 84 items
+
+93 rows less nine that are another row again: S1 (F12.4), S4 (F5.4), S5 (F5.3), S6 (F15.2), S15 (F12.3), S18 (F15.3), S19 (F9.2), S22 (F18.3), S28 (F19.2). The audit does not list the nine; these are the rows with the same fix and the same commits. Each pair has the same status. 84 left: 63 VERIFIED_DONE, 15 FIXED, 6 NOT_APPLICABLE.
