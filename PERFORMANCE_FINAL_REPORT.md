@@ -14,12 +14,12 @@ Rows in `PERFORMANCE_STATUS.md`: 93, the 84 unique items plus 9 duplicate S-rows
 
 `NOT_APPLICABLE`, with evidence in the row: F4.3, F14.1, F16.3, F16.4, S3, S8. Open: none.
 
-## Gates (2026-11-25, the last commit of code, in a fresh clone of main with every dependency from GitHub)
+## Gates (2026-11-25, `build/r84_all.txt`, the last commit of code; the one before it in a fresh clone of main with every dependency from GitHub)
 
 - `browser --check`, `test_paint`, html5lib tokenizer, `test-opt` at -O1 and -O2: pass.
 - `CAUSTIC_SLOW=1 --check`: the same 51 expected differences as before this work.
 - `tests/motor/run.sh`: 18 the same. Servers: cache, cache_trim, tree (7090 documents), bands, preload, pool, order, write, ahead, stream, gc, decode, part: pass. (`waapi` had come out short in some runs: an animation's end could be lost, a bug from before the audit, fixed here.)
-- Every row of the status that is not `NOT_APPLICABLE` names a commit of this branch that changes code or tests (87 of 87, by script); 59 name a test or suite that is in the tree and run, the others are covered by checks their commits added to `browser --check` or by it as a whole (S20, S29, S30 have none of their own).
+- Every row of the status that is not `NOT_APPLICABLE` names a commit of this branch that changes code or tests (87 of 87, by script); 59 name a test or suite that is in the tree and run, the others are covered by checks their commits added to `browser --check` or by it as a whole (S20, a call taken out of a loop, has none of its own).
 - Most of the 20 minutes is the check sleeping (`_rounds` waits up to 20 ms each). Not changed.
 
 ## Measured results (counters; wall times were noisy, load average 8–19)
