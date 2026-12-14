@@ -237,14 +237,17 @@ fn _write(a as *Anim, st as *style.Style, p as i64, fi as i64, ff as f64, fp as 
 
 // --- Transitions ---
 
-fn _kept(a as *Anim, k as i64) as i64 {
+fn _kept(a as *Anim, k as i64) as i64 { return _kept_in(&a.store, k); }
+
+// A transform copied into ar: one a style holds may be in the frame, freed with it.
+fn _kept_in(ar as *arena.Arena, k as i64) as i64 {
     let is *v.Transform as t = _transform_of(k);
     if (t == null) { return k; }
-    let is *v.Transform as out = cast(*v.Transform, arena.alloc(&a.store, sizeof(v.Transform)));
+    let is *v.Transform as out = cast(*v.Transform, arena.alloc(ar, sizeof(v.Transform)));
     out.n = t.n;
     out.ops = cast(*v.TOp, 0);
     if (t.n > 0) {
-        out.ops = cast(*v.TOp, arena.alloc(&a.store, t.n * sizeof(v.TOp)));
+        out.ops = cast(*v.TOp, arena.alloc(ar, t.n * sizeof(v.TOp)));
         let is i64 as i with mut = 0;
         while (i < t.n) {
             out.ops[i] = t.ops[i];
@@ -252,6 +255,24 @@ fn _kept(a as *Anim, k as i64) as i64 {
         }
     }
     return cast(i64, out);
+}
+
+// Whether two values of property p are the same; a kept transform is a copy, so by content.
+fn _same_value(p as i64, x as i64, y as i64) as i64 {
+    if (x == y) { return 1; }
+    if (p != pr.P_TRANSFORM) { return 0; }
+    let is *v.Transform as tx = _transform_of(x);
+    let is *v.Transform as ty = _transform_of(y);
+    if (tx == null || ty == null) { return cast(i64, tx == ty); }
+    if (tx.n != ty.n) { return 0; }
+    let is *u8 as bx_ = cast(*u8, tx.ops);
+    let is *u8 as by_ = cast(*u8, ty.ops);
+    let is i64 as i with mut = 0;
+    while (i < tx.n * sizeof(v.TOp)) {
+        if (bx_[i] != by_[i]) { return 0; }
+        i = i + 1;
+    }
+    return 1;
 }
 
 fn _find(a as *Anim, n as *dom.Node, pseudo as i64, p as i64) as *Trans {
@@ -313,7 +334,7 @@ fn _element_trans(a as *Anim, n as *dom.Node, pseudo as i64, ns as *style.Style,
                 delay = _time_at(ns, pr.P_TRANSITION_DELAY, i);
             }
             let is *Trans as t with mut = _find(a, n, pseudo, p);
-            if (t != null && t.to_i == ns.v.i[p] && t.to_f == ns.v.f[p] && t.to_p == ns.v.p[p]) {
+            if (t != null && _same_value(p, t.to_i, ns.v.i[p]) == 1 && t.to_f == ns.v.f[p] && t.to_p == ns.v.p[p]) {
                 // On its way to where it is still going.
                 t.st = ns;
                 t.seen = a.round;
@@ -332,6 +353,7 @@ fn _element_trans(a as *Anim, n as *dom.Node, pseudo as i64, ns as *style.Style,
                     t.from_f = os.v.f[p];
                     t.from_p = os.v.p[p];
                     t.to_i = ns.v.i[p];
+                    if (p == pr.P_TRANSFORM) { t.to_i = _kept(a, t.to_i); }
                     t.to_f = ns.v.f[p];
                     t.to_p = ns.v.p[p];
                     t.t0 = a.now + cast(i64, delay * 1000.0);
@@ -364,6 +386,7 @@ fn _element_run(a as *Anim, n as *dom.Node, ns as *style.Style, pseudo as i64) a
     r.st = ns;
     r.base = cast(*pr.Values, arena.alloc(a.e.a, sizeof(pr.Values)));
     *r.base = ns.v;
+    r.base.i[pr.P_TRANSFORM] = _kept_in(a.e.a, r.base.i[pr.P_TRANSFORM]);
     r.kf = kf;
     r.t0 = n.anim_t0;
     r.dur = dur;
