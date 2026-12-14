@@ -153,6 +153,7 @@ struct Page {
     scripts_last  as *ScriptSlot;
     scripts_out   as i64;
     js_dispatch   as i64;
+    js_compiling as i64;  // its scripts are being compiled, the page showing meanwhile
     js_next       as i64;
     js_tick       as i64;
     js_vw         as f64;       // the window's size as the page's scripts last heard it
@@ -261,6 +262,10 @@ fn _copy_url(to as *u8, from as *u8) as void {
 // have to be gone before this, by whoever made them.
 fn unload(p as *Page) as void {
     _drop_frames(p);
+    if (p.js_compiling == 1) {
+        jshost.compile_leave();
+        p.js_compiling = 0;
+    }
     // Its scripts are not called again: what they ran in is given back once none is running.
     jshost.retire(p.js_dispatch);
     p.js_dispatch = 0;
@@ -2051,8 +2056,25 @@ fn _run_scripts(p as *Page) as void {
     p.unit_now = cast(*RunUnit, 0);
     _units_more(p);
     _js_own(p);
-    p.js_dispatch = jshost.run(&p.doc, "", 0);
+    // A window's own page is not waited for while its scripts are compiled; its frames are.
+    if (p.parent == null) { jshost.async = 1; }
+    let is i64 as d = jshost.run(&p.doc, "", 0);
+    jshost.async = 0;
+    if (d == 0 - 1) {
+        p.js_compiling = 1;
+        p.js_dispatch = 0;
+        return;
+    }
+    _took_dispatch(p, d);
+}
+fn _took_dispatch(p as *Page, d as i64) as void {
+    p.js_dispatch = d;
     if (p.js_dispatch != 0) { p.js_next = jshost.last_next; p.js_tick = jshost.last_tick; p.js_msg = jshost.last_msg; p.js_script = jshost.last_script; p.js_done = jshost.last_done; }
+}
+// Thousandths of the way through compiling this page's scripts, or -1 when it is not.
+fn compile_progress(p as *Page) as i64 {
+    if (p.js_compiling == 0) { return 0 - 1; }
+    return jshost.compile_progress();
 }
 
 // What has come is shown as soon as its sheets are in, and scripts run after that: a page does not
@@ -2708,6 +2730,8 @@ fn typing_shows(p as *Page) as i64 {
 // How long until the page's next timer, in ms, or -1.
 // When something is next due here or in a frame, in ms, or -1.
 fn js_wait(p as *Page) as i64 {
+    // Compiling: looked at again soon, as nothing else would wake it.
+    if (p.js_compiling == 1) { return 50; }
     // One beat, so that what is about to be shown gets to the screen first.
     if (p.scripts_wait == 1) { return 1; }
     let is i64 as w with mut = jshost.next_timer(p.js_next);
@@ -2733,6 +2757,18 @@ fn js_step(p as *Page) as i64 {
     _js_own(p);
     jshost.dirty = 0;
     if (p.scripts_wait == 1) { _scripts_go(p); _js_own(p); }
+    if (p.js_compiling == 1) {
+        let is i64 as d = jshost.run_poll(&p.doc);
+        if (d != 0 - 1) {
+            p.js_compiling = 0;
+            p.in_scripts = 1;
+            _took_dispatch(p, d);
+            p.in_scripts = 0;
+            p.win_since = time.now_ms();
+            _js_own(p);
+            r = 1;
+        }
+    }
     _window_load(p);
     if (p.js_dispatch != 0 && p.vw > 0.0 && (p.vw != p.js_vw || p.vh != p.js_vh)) {
         let is i64 as told = cast(i64, p.js_vw > 0.0);
@@ -2787,7 +2823,7 @@ fn settled(p as *Page) as i64 {
         fr = fr.next;
     }
     if (p.doc_open == 1 || p.loaded == 0 || p.sheets_out != 0 || p.scripts_out != 0 || p.images_out != 0 || p.fetches_out != 0) { return 0; }
-    if (p.scripts_ran == 0 || (p.js_dispatch != 0 && p.win_fired == 0)) { return 0; }
+    if (p.scripts_ran == 0 || p.js_compiling == 1 || (p.js_dispatch != 0 && p.win_fired == 0)) { return 0; }
     return 1;
 }
 

@@ -1077,8 +1077,14 @@ fn _reserved() as i64 {
 // A compile runs in a process of its own: what it takes goes back when it is done, and if it
 // runs out of room or falls over, only the script it was for is lost.
 fn _compile(bundle as *u8, text as *u8, n as i64, opt as *u8, out as *u8, link_to as *u8) as i32 {
-    let is i64 as pid = syscall(57);
+    let is i64 as pid = _compile_start(bundle, text, n, opt, out, link_to);
     if (pid < 0) { return _compile_here(bundle, text, n, opt, out, link_to); }
+    return cast(i32, _compile_wait(pid, 0));
+}
+// The compiler in a process of its own; its pid, or -1 when there is none to be had.
+fn _compile_start(bundle as *u8, text as *u8, n as i64, opt as *u8, out as *u8, link_to as *u8) as i64 {
+    let is i64 as pid = syscall(57);
+    if (pid < 0) { return 0 - 1; }
     if (pid == 0) {
         // On top of what this process has already reserved, which is a lot and mostly untouched.
         let is [2]i64 as room;
@@ -1087,14 +1093,102 @@ fn _compile(bundle as *u8, text as *u8, n as i64, opt as *u8, out as *u8, link_t
         syscall(160, 9, cast(i64, &room));
         syscall(231, cast(i64, _compile_here(bundle, text, n, opt, out, link_to)));
     }
+    return pid;
+}
+// What a compiler process ended with: 0 when it made its file; -2 while it is still at it, when
+// not waited for (nohang 1).
+fn _compile_wait(pid as i64, nohang as i64) as i64 {
     let is i32 as status with mut = 0;
-    let is i64 as got with mut = syscall(61, pid, cast(i64, &status), 0, 0);
-    while (got == 0 - 4) { got = syscall(61, pid, cast(i64, &status), 0, 0); }
+    let is i64 as got with mut = syscall(61, pid, cast(i64, &status), nohang, 0);
+    while (got == 0 - 4) { got = syscall(61, pid, cast(i64, &status), nohang, 0); }
+    if (got == 0) { return 0 - 2; }
     if (got < 0) { return 1; }
     // Ended by itself, with what it ended with.
-    if ((status & 127) == 0) { return cast(i32, (status >> 8) & 255); }
+    if ((status & 127) == 0) { return (status >> 8) & 255; }
     io.write_str(2, "js: the compiler fell over\n");
     return 1;
+}
+
+// A page's first compilation, which the window does not wait for. run() starts it when async is
+// 1 and gives -1; run_poll() says -1 until it is done and then runs the page as run() would.
+let is i64 as async with mut = 0;
+let is i64 as _pend_pid with mut = 0;
+let is i64 as _pend_t0 with mut = 0;
+let is i64 as _pend_bytes with mut = 0;
+let is [700]u8 as _pend_tmp with mut;
+let is [640]u8 as _pend_lib with mut;
+// Microseconds a byte of generated text takes to compile, from the last one; a guess before.
+let is i64 as _us_per_kb with mut = 1200;
+// The speed is kept beside the compiled scripts, so the first one of a run has it too.
+fn _speed_path(out as *u8) as i64 {
+    let is [512]u8 as c;
+    if (_cache_dir(cast(*u8, &c)) == 0) { return 0; }
+    let is i64 as a = _cat(out, 0, cast(*u8, &c));
+    _cat(out, a, "/compile-speed");
+    return 1;
+}
+fn _speed_read() as void {
+    let is [600]u8 as p;
+    if (_speed_path(cast(*u8, &p)) == 0) { return; }
+    let is i64 as fd = syscall(2, &p, 0, 0);
+    if (fd < 0) { return; }
+    let is [24]u8 as b;
+    let is i64 as got = syscall(0, fd, &b, 23);
+    syscall(3, fd);
+    let is i64 as v with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < got && b[i] >= 48 && b[i] <= 57) { v = v * 10 + cast(i64, b[i]) - 48; i = i + 1; }
+    if (v > 0) { _us_per_kb = v; }
+}
+fn _speed_write() as void {
+    let is [600]u8 as p;
+    if (_speed_path(cast(*u8, &p)) == 0) { return; }
+    let is i64 as fd = syscall(2, &p, 577, 420);
+    if (fd < 0) { return; }
+    let is [24]u8 as b;
+    let is i64 as n = _itoa(cast(*u8, &b), 0, _us_per_kb);
+    syscall(1, fd, &b, n);
+    syscall(3, fd);
+}
+fn compiling() as i64 { return cast(i64, _pend_pid != 0); }
+// How far it has got, in thousandths, by how long it has taken against how long one this big
+// took last time; -1 when nothing is compiling. It stops short of the end until it is there.
+fn compile_progress() as i64 {
+    if (_pend_pid == 0) { return 0 - 1; }
+    let is i64 as want = _pend_bytes / 1024 * _us_per_kb + 1;
+    let is i64 as k with mut = (_now_us() - _pend_t0) * 1000 / want;
+    if (k > 970) { k = 970; }
+    return k;
+}
+// The page that asked has gone: what it was compiling is left to end by itself.
+let is i64 as _pend_left with mut = 0;
+fn compile_leave() as void { if (_pend_pid != 0) { _pend_left = 1; } }
+// Before another starts: one left behind is kept if it has ended, else stopped.
+fn _pend_settle() as void {
+    if (_pend_pid == 0 || _pend_left == 0) { return; }
+    let is i64 as rc with mut = _compile_wait(_pend_pid, 1);
+    if (rc == 0 - 2) {
+        syscall(62, _pend_pid, 9);
+        rc = _compile_wait(_pend_pid, 0);
+        rc = 1;
+    }
+    if (rc == 0) { syscall(82, &_pend_tmp, &_pend_lib); } else { syscall(87, &_pend_tmp); }
+    _pend_pid = 0;
+    _pend_left = 0;
+}
+fn run_poll(d as *dom.Document) as i64 {
+    if (_pend_pid == 0) { return 0; }
+    let is i64 as rc = _compile_wait(_pend_pid, 1);
+    if (rc == 0 - 2) { return 0 - 1; }
+    _pend_pid = 0;
+    _pend_left = 0;
+    if (rc != 0) { io.write_str(2, "js: the compiler refused the generated text\n"); return 0; }
+    let is i64 as took = _now_us() - _pend_t0;
+    if (_pend_bytes > 65536) { _us_per_kb = took / (_pend_bytes / 1024); _speed_write(); }
+    syscall(82, &_pend_tmp, &_pend_lib);
+    _us("js: compiled while the page showed, ", took);
+    syscall(1, 2, "\n", 1);
+    return run(d, "", 0);
 }
 fn _compile_here(bundle as *u8, text as *u8, n as i64, opt as *u8, out as *u8, link_to as *u8) as i32 {
     let is i64 as csl_n with mut = 0;
@@ -2380,6 +2474,24 @@ fn run(d as *dom.Document, source as *u8, n as i64) as i64 {
         i = 0;
         while (i < gn) { text[rn + i] = gtext[i]; i = i + 1; }
         jsc.release();
+        if (async == 1) { _pend_settle(); }
+        if (async == 1 && _pend_pid == 0) {
+            let is i64 as pid = _compile_start(bundle, text, rn + gn, opt, cast(*u8, &tmp), cast(*u8, 0));
+            if (pid > 0) {
+                syscall(11, text, rn + gn + 1);
+                _speed_read();
+                _pend_pid = pid;
+                _pend_t0 = _now_us();
+                _pend_bytes = rn + gn;
+                let is i64 as k with mut = 0;
+                while (tmp[k] != 0 && k < 699) { _pend_tmp[k] = tmp[k]; k = k + 1; }
+                _pend_tmp[k] = cast(u8, 0);
+                k = 0;
+                while (lib[k] != 0 && k < 639) { _pend_lib[k] = lib[k]; k = k + 1; }
+                _pend_lib[k] = cast(u8, 0);
+                return 0 - 1;
+            }
+        }
         let is i32 as rc = _compile(bundle, text, rn + gn, opt, cast(*u8, &tmp), cast(*u8, 0));
         syscall(11, text, rn + gn + 1);
         if (rc != 0) { io.write_str(2, "js: the compiler refused the generated text\n"); return 0; }
