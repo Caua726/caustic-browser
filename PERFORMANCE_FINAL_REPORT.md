@@ -59,7 +59,7 @@ Rows in `PERFORMANCE_STATUS.md`: 93, the 84 unique items plus 9 duplicate S-rows
 
 - **S27, and a build from a fresh checkout**: closed. caustic-compact v0.3.0 and the main of caustic-net and caustic-av are on GitHub; a fresh clone builds from there with nothing overridden.
 - **Hashes** in these documents are those of `agent/night-browser`. On main the same commits have others (put on top of it, and dated again by the daily publication): they are found by subject.
-- **A4**: words, not vector registers. A3 was tried and not kept, H5-H8 measured: last table of the status.
+- A3 was tried and not kept; A4 uses vector instructions where a loop is plain enough; H5-H8 measured: last table of the status.
 - **F1.2**: a box over half as tall as the page is laid out whole (more was tried, with no gain).
 - caustic-compact's zstd and brotli still take a whole body's lengths at their word when it ends early; the browser's streamed prefixes do not go through that.
 
