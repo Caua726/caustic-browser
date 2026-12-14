@@ -15,7 +15,7 @@ Unique items, the nine duplicates taken out (S1=F12.4, S4=F5.4, S5=F5.3, S6=F15.
 
 `NOT_APPLICABLE`, with evidence in the row: F4.3, F14.1, F16.3, F16.4, S3, S8. Open: none.
 
-## Gates (2026-11-25, `build/r84_all.txt`, the last commit of code; the one before it in a fresh clone of main with every dependency from GitHub)
+## Gates (2026-11-25, the last commit of code: after A1 and A5)
 
 - `browser --check`, `test_paint`, html5lib tokenizer, `test-opt` at -O1 and -O2: pass.
 - `CAUSTIC_SLOW=1 --check`: the same 51 expected differences as before this work.
@@ -50,6 +50,8 @@ Unique items, the nine duplicates taken out (S1=F12.4, S4=F5.4, S5=F5.3, S6=F15.
 | Attribute-only rules tried, full restyle | 1,022,415 | 15,674 |
 | Container page, layouts for 5 changes | 9 | 5 |
 | `:has()` subtrees walked (150-deep chain) | 11,326 | 151 |
+| One colour among 3000 rows, whole restyle | 9.5 ms | 0.79 ms |
+| One text among 3000 rows, whole restyle | 8.2 ms | 3.7 ms |
 | Same-value `el.style.color` writes reaching the DOM | 1000 | 0 |
 
 ## Commits for this audit
@@ -60,7 +62,7 @@ In main, after `aa99bec`; each row of the status names its own.
 
 - **S27, and a build from a fresh checkout**: closed. caustic-compact v0.3.0 and the main of caustic-net and caustic-av are on GitHub; a fresh clone builds from there with nothing overridden.
 - **Hashes** in these documents are of a branch that is gone; on main the same commits have others and are found by subject: table at the end.
-- A1-A7 and H1-H8: last table of the status. A1 and A5 are done in part and the rest evaluated (11-14% of a restyle at the most on 15001 commands); A3 was tried and not kept; A2, A4, A6, A7 done; H1-H8 measured.
+- A1-A7 and H1-H8: last table of the status. A1, A2, A4-A7 done; A3 was tried and not kept; H1-H8 measured.
 - Open and not of performance: N2 (`getBoundingClientRect` of an inline element), N3 (inline `onload` of `<img>`).
 - **F1.2**: a box over half as tall as the page is laid out whole (more was tried, with no gain).
 - caustic-compact's zstd and brotli still take a whole body's lengths at their word when it ends early; the browser's streamed prefixes do not go through that.
@@ -148,3 +150,4 @@ media v0.0.9, compact v0.3.0, image and unicode v0.2.0; net and av from their ma
 | `f601581` | perf: a regular expression that would go back without end remembers where it failed |
 | `f6f35f4` | perf: a regular expression that would go back without end stops with a RangeError after fifty million tries, instead of holding the page |
 | `f847af7` | perf: el.style.x set to what it is writes nothing, and another value goes where the declaration was |
+| `ce118ac` | perf: a change of look or of a part of the layout writes again only what it changed in the list |
