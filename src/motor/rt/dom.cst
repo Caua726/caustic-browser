@@ -49,6 +49,7 @@ let is i64 as H_CANVAS with imut = 47;
 let is i64 as H_COMPUTED with imut = 24;
 let is i64 as H_MEDIAOP with imut = 48;
 let is i64 as H_ATTR_ID with imut = 50;
+let is i64 as H_NEW_DOC with imut = 51;
 fn hc(i as i64) as *u8 { return cast(*u8, host_t[i]); }
 
 let is i64 as P_NODE with mut = 10;
@@ -719,7 +720,11 @@ fn host_get_raw(ov as i64, node as i64, key as i64) as i64 {
     if (w == 17) { return node_list(node, 0); }                        // childNodes
     if (w == 18) { return node_list(node, 1); }                        // children
     if (w == 19) {                                                     // ownerDocument
-        if (node == doc_node) { return NULLV; }
+        if (node == doc_node || call(hc(H_KIND), node) == 9) { return NULLV; }
+        // One of a document a script made is that one's.
+        let is i64 as up with mut = node;
+        while (call(hc(H_PARENT), up) != 0) { up = call(hc(H_PARENT), up); }
+        if (up != node && call(hc(H_KIND), up) == 9) { return wrap(up); }
         return wrap(doc_node);
     }
     if (w == 20) {                                                     // namespaceURI
@@ -748,6 +753,20 @@ fn host_get_raw(ov as i64, node as i64, key as i64) as i64 {
         return made;
     }
     if (w == 26) { return G_global; }                                  // defaultView
+    if (node != doc_node && w >= 27 && w <= 29) {
+        // A document of a script's own: its element, and that one's head and body.
+        let is i64 as root = kin(node, 0, 1);
+        if (w == 29 || root == NULLV) { return root; }
+        let is i64 as x with mut = call(hc(H_LINK), node_of(root), 0);
+        while (x != 0) {
+            if (call(hc(H_KIND), x) == 1) {
+                if (w == 27 && tag_in(x, " body frameset ") == 1) { return wrap(x); }
+                if (w == 28 && tag_in(x, " head ") == 1) { return wrap(x); }
+            }
+            x = call(hc(H_LINK), x, 2);
+        }
+        return NULLV;
+    }
     if (node == doc_node) {
         if (w == 27) { return query_one(node, "body"); }
         if (w == 28) { return query_one(node, "head"); }
@@ -1252,6 +1271,9 @@ fn n_create_ns(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i
     }
     return wrap(call(hc(H_CREATE_NS), ns, cast(i64, s.bytes), s.len));
 }
+fn n_new_doc(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    return wrap(call(hc(H_NEW_DOC)));
+}
 fn n_create_text(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     let is *Str as s = str_of(a);
     return wrap(call(hc(H_TEXT_NODE), cast(i64, s.bytes), s.len));
@@ -1533,8 +1555,8 @@ fn n_get_computed(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) a
     return r;
 }
 let is i64 as P_COMPUTED with mut = 10;
-let is i64 as COMPUTED_N with imut = 35;
-let is [35]i64 as computed_key with mut;
+let is i64 as COMPUTED_N with imut = 36;
+let is [36]i64 as computed_key with mut;
 fn n_computed_prop(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     // background-color to backgroundColor.
     let is *Str as s = str_of(a);
@@ -1983,6 +2005,7 @@ fn dom_init() as void {
     computed_key[32] = lit("animationDuration");
     computed_key[33] = lit("transform");
     computed_key[34] = lit("contentVisibility");
+    computed_key[35] = lit("whiteSpace");
     P_STYLE = obj_new();
     def_n(P_STYLE, "setProperty", fn_ptr(n_set_property)); def_n(P_STYLE, "getPropertyValue", fn_ptr(n_get_property)); def_n(P_STYLE, "removeProperty", fn_ptr(n_remove_property));
     V_relList = obj_new();
@@ -2005,6 +2028,7 @@ fn dom_init() as void {
     P_COLLECTION = obj_new();
     def_prop(g, "NodeList", fn_with_proto(fn_ptr(n_noop), P_NODELIST));
     def_prop(g, "HTMLCollection", fn_with_proto(fn_ptr(n_noop), P_COLLECTION));
+    def_n(g, "__newDoc", fn_ptr(n_new_doc));
     def_n(g, "__domWatch", fn_ptr(n_dom_watch)); def_n(g, "__tplContent", fn_ptr(n_tpl_content));
     let is i64 as c_el = fn_with_proto(fn_ptr(n_noop), P_ELEMENT);
     def_prop(g, "Element", c_el); def_prop(g, "HTMLElement", c_el); def_prop(g, "SVGElement", c_el);
