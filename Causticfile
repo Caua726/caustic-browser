@@ -2,43 +2,44 @@ name "caustic-browser"
 version "0.0.2"
 author "Cauã Alvarenga Neves"
 
-// caustic-browser — build and test surface.
+// Quick start:
 //
-//   caustic-mk run test        the tokenizer and paint tests, then the window, driven
-//   caustic-mk build browser   the window
-//   caustic-mk run clean       build artifacts
+//   caustic-mk build              build the browser (packs the JS engine the first time)
+//   ./build/browser <url>         open a page
+//   caustic-mk run test           every test (the window one needs xvfb-run)
+//   caustic-mk run motor          repack the JS engine after changing src/motor
+//   caustic-mk run clean          start over
 //
-// caustic-net brings the network with nothing linked. caustic-media's toolkit is the
-// window. Its X11 backend links glibc and libX11,
-// libXext, libXi, libXfixes, libXrandr, libXcursor and libxkbcommon, so `browser`
-// needs them to start. The tokenizer and paint tests link nothing.
-depend "caustic-media" in "https://github.com/Caua726/caustic-media" tag "v0.0.9"
-// Containers and codecs.
-depend "caustic-av" in "https://github.com/Caua726/caustic-av"
-// DNS, TLS, HTTP and cookies. Unpinned because its only tag predates client/fetch.cst.
-depend "caustic-net" in "https://github.com/Caua726/caustic-net"
-// Named here because what is above asks for different versions of them, and this manifest
-// decides. Last, as the list is gone through from its end.
+// The window needs libX11, libXext, libXi, libXfixes, libXrandr, libXcursor and
+// libxkbcommon. The tokenizer and paint tests need nothing.
+
+default "browser"
+
+// Libraries, cloned into .caustic/deps on the first build.
+depend "caustic-media"   in "https://github.com/Caua726/caustic-media" tag "v0.0.9"
+depend "caustic-av"      in "https://github.com/Caua726/caustic-av"
+depend "caustic-net"     in "https://github.com/Caua726/caustic-net"   // unpinned: its only tag lacks fetch
+// Pinned here because the libraries above ask for different versions. Keep them last.
 depend "caustic-compact" in "https://github.com/Caua726/caustic-compact" tag "v0.3.0"
 depend "caustic-unicode" in "https://github.com/Caua726/caustic-unicode" tag "v0.2.0"
-depend "caustic-image" in "https://github.com/Caua726/caustic-image" tag "v0.2.0"
+depend "caustic-image"   in "https://github.com/Caua726/caustic-image" tag "v0.2.0"
 
-// Frames take a third to a half of what they do at -O1, and a compile takes twice as
-// long. znver3 is this machine's CPU, so the binary needs AVX2 to start.
-flags "-O2 --cpu=znver3 -j 4"
+// auto: AVX2 when the CPU has it, SSE2 otherwise, so the binary runs anywhere.
+flags "-O2 --cpu=auto -j 4"
+// On a Zen 3 machine: caustic-mk build --profile zen3
+profile "zen3" { flags "--cpu=znver3" }
 
 // ── Targets ──────────────────────────────────────────────────────────
 
-target "browser"  { src "src/main.cst"       out "build/browser" }
+target "browser"    { src "src/main.cst"         out "build/browser" before "motor-if-missing" }
+target "test_tok"   { src "tests/test_tok.cst"   out "build/test_tok" }
 target "test_paint" { src "tests/test_paint.cst" out "build/test_paint" }
-target "test_tok" { src "tests/test_tok.cst" out "build/test_tok" }
 
-// ── Scripts ──────────────────────────────────────────────────────────
+// ── JS engine ────────────────────────────────────────────────────────
 
-// The tokenizer and paint tests open no window and link nothing, so they run
-// anywhere. test-ui opens the real window on a private X server and drives it.
-// The engine, packed into the browser: its runtime, the compiler, the std files they need.
-// Run this before building `browser` the first time and when any of them changes.
+// Its runtime, compiler and std files go into build/motor/motor.pack, which the
+// browser embeds. Without the pack the build still succeeds and the first page with
+// JS crashes, so `browser` packs it whenever it is missing.
 script "motor" {
     "mkdir -p build/motor"
     "sh -c 'cat src/motor/prelude.js src/motor/api_*.js src/motor/prelude_end.js > build/motor/prelude_all.js'"
@@ -47,26 +48,28 @@ script "motor" {
     "./build/motor/pack"
 }
 
+script "motor-if-missing" {
+    "sh -c 'test -s build/motor/motor.pack || caustic-mk run motor'"
+}
+
+// ── Tests ────────────────────────────────────────────────────────────
+
 script "test" {
     "caustic-mk build test_tok"
     "./build/test_tok"
     "caustic-mk build test_paint"
     "./build/test_paint"
     "caustic-mk run test-ui"
-    "echo 'test: tokenizer green, paint green, window green'"
+    "echo 'test: tokenizer, paint and window green'"
 }
 
+// The real window on a private X server.
 script "test-ui" {
     "caustic-mk build browser"
     "env -u WAYLAND_DISPLAY xvfb-run -a ./build/browser --check"
 }
 
-// The tokenizer through BOTH optimizing backends. It is a state machine over a
-// large generated table, which is the shape a second code generator is most
-// likely to disagree about — and a level nobody runs is how an -O1-only pass
-// in the compiler broke every threaded program while every test passed.
-//
-// It costs 0.1 s a level, so there is no argument for checking only one.
+// The tokenizer at -O1 and -O2: the optimizers have disagreed on it before. 0.1 s each.
 script "test-opt" {
     "caustic -q -O1 tests/test_tok.cst -o build/test_tok_o1"
     "./build/test_tok_o1"
@@ -75,23 +78,24 @@ script "test-opt" {
     "echo 'test-opt: tokenizer green at -O1 and -O2'"
 }
 
-// What the published toolchain can build: the tokenizer at all three levels and
-// the paint tests. `browser` is left out because the v0.1.11 release cannot compile
-// caustic-media, and a runner has no reason to have the libraries it opens with.
+// What CI runs: no window, since the released toolchain cannot build caustic-media.
 script "test-ci" {
     "caustic-mk build test_tok"
     "./build/test_tok"
     "caustic-mk run test-opt"
     "caustic-mk build test_paint"
     "./build/test_paint"
-    "echo 'test-ci: tokenizer green at -O0/-O1/-O2, paint green (window not built here)'"
+    "echo 'test-ci: tokenizer and paint green'"
 }
+
+// ── Cleaning ─────────────────────────────────────────────────────────
 
 script "clean" {
     "rm -rf .caustic build"
-    "echo 'clean: build artifacts and resolved dependencies removed'"
+    "echo 'clean: build/ and .caustic/ removed'"
 }
 
+// Also the .cst.s / .cst.s.o files the compiler leaves next to the sources.
 script "distclean" {
     "caustic-mk run clean"
     "find . -name '*.cst.s' -delete"

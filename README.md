@@ -173,9 +173,11 @@ libXrandr, libXcursor and libxkbcommon to start, and `test-ui` needs `xvfb-run` 
 at least one font.
 
 ```sh
-caustic-mk run test         # the tokeniser and paint suites, then the window, driven
-caustic-mk run test-opt     # the tokeniser suite at -O1 and -O2
-caustic-mk build browser && ./build/browser
+caustic-mk build            # the browser; packs the JS engine the first time
+./build/browser <url>
+caustic-mk run test         # tokeniser, paint and the window under xvfb-run
+caustic-mk run motor        # repack the JS engine after changing src/motor
+caustic-mk build --profile zen3   # tuned for Zen 3; the default runs on any x86-64
 ```
 
 ## License
