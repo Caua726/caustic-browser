@@ -14,11 +14,11 @@ Rows in `PERFORMANCE_STATUS.md`: 93, the 84 unique items plus 9 duplicate S-rows
 
 `NOT_APPLICABLE`, with evidence in the row: F4.3, F14.1, F16.3, F16.4, S3, S8. Open: none.
 
-## Gates (last run, `build/r81_all.txt`, on the code of the last commit)
+## Gates (last run, `build/r82_all.txt`, on the code of the last commit)
 
 - `browser --check`, `test_paint`, html5lib tokenizer, `test-opt` at -O1 and -O2: pass.
 - `CAUSTIC_SLOW=1 --check`: the same 51 expected differences as before this work.
-- `tests/motor/run.sh`: 18 the same in 2 runs, 17 in 2 (`waapi` cut short under a load of 10 or more; the binary from before did the same in 1 of 2, alternating). Servers: bands, preload, pool, order, write, ahead, stream, gc, decode, part: pass.
+- `tests/motor/run.sh`: 18 the same. Servers: bands, preload, pool, order, write, ahead, stream, gc, decode, part: pass. (`waapi` had come out short in some runs: an animation's end could be lost, a bug from before the audit, fixed here.)
 - Every row of the status that is not `NOT_APPLICABLE` names a commit that is in this branch (checked by script).
 - Most of the 20 minutes is the check sleeping (`_rounds` waits up to 20 ms each). Not changed.
 
@@ -59,8 +59,8 @@ Rows in `PERFORMANCE_STATUS.md`: 93, the 84 unique items plus 9 duplicate S-rows
 
 - **S27, and a build from a fresh checkout**: closed. caustic-compact v0.3.0 and the main of caustic-net and caustic-av are on GitHub; a fresh clone builds from there with nothing overridden.
 - **Hashes** in these documents are those of `agent/night-browser`. On main the same commits have others (put on top of it, and dated again by the daily publication): they are found by subject.
-- **A4**: words, not vector registers. A3 was tried and not kept, H5-H8 measured: last table of the status. `tests/motor` `waapi` passes 10 of 10 by itself and is cut short in some runs of the suite, where it shares the one CPU.
-- **F1.2**: a box over half as tall as the page, and the first block where nothing comes before it up to the root, are laid out whole.
+- **A4**: words, not vector registers. A3 was tried and not kept, H5-H8 measured: last table of the status.
+- **F1.2**: a box over half as tall as the page is laid out whole (more was tried, with no gain).
 - caustic-compact's zstd and brotli still take a whole body's lengths at their word when it ends early; the browser's streamed prefixes do not go through that.
 
 ## Dependencies
