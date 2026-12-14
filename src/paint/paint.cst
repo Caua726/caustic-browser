@@ -44,7 +44,49 @@ struct Painter {
     inv   as *[6]f64;  // back out of the transform everything now is under
     total as *f64;     // and that transform, null for none
     mv_cur as i64;     // the outermost transform's place in c.mv, -1 when it has none
+    rec    as i64;     // 1 when what each box writes is noted
+    sn     as i64;     // the state as noted last, -1 when it has changed since
+    tick   as i64;
 }
+
+// What one box wrote in a painting: a run of the list and of the hit list, and all that says what
+// it would write again. A block in the flow has one for each phase, in order; a float, a piece of a
+// line and a box with its own turn have one, with everything inside it. [open, close] is when in
+// the painting it was: a run inside another's is inside its interval, and the order of the runs is
+// the order of the intervals, even of those with nothing in them.
+struct Seg {
+    b     as *bx.Box;
+    kind  as i64;
+    c0    as i64;
+    c1    as i64;
+    h0    as i64;
+    h1    as i64;
+    open  as i64;
+    close as i64;
+    alpha as f64;
+    state as i64;
+    look  as i64;      // what of its style says where it is painted: see _sg_look
+    z     as f64;
+    turns as i64;      // a box with its own turn: how many others are painted in it
+}
+struct State {
+    fixed  as i64;
+    cx0    as f64;
+    cy0    as f64;
+    cx1    as f64;
+    cy1    as f64;
+    inv    as *[6]f64;
+    total  as *f64;
+    mv_cur as i64;
+    stamp  as i64;
+}
+let is i64 as SG_UNIT with imut = 4;
+let is i64 as SG_CONTEXT with imut = 5;
+// What a box that holds blocks writes of itself, and those blocks in each phase (SG_KIDS + phase).
+let is i64 as SG_DECO with imut = 6;
+let is i64 as SG_KIDS with imut = 6;
+let is i64 as SG_CANVAS with imut = 20;
+let is i64 as SG_STEP with imut = 1048576;
 
 // A transform the last painting wrote with nothing around it transformed or clipped: its matrix,
 // what is hit under it is tested through inv, and nothing under it is transformed again.
@@ -193,6 +235,7 @@ let is i64 as _hit_grows with mut = 0;
 fn hit_grows() as i64 { return _hit_grows; }
 fn free_hits(c as *bx.Ctx) as void {
     free_hit_index(c);
+    free_segs(c);
     if (c.hcap > 0) { mem.core.munmap(cast(*u8, c.hbuf), c.hcap * sizeof(bx.HitItem)); }
     c.hbuf = cast(*bx.HitItem, 0);
     c.hcap = 0;
@@ -255,6 +298,120 @@ fn _hit_add(p as *Painter, b as *bx.Box, owner as *bx.Box, x as f64, y as f64, w
     e.r3 = 0.0;
     e.r4 = 0.0;
     return 1;
+}
+
+// --- What each box wrote ---
+
+fn _sg_at(c as *bx.Ctx, i as i64) as *Seg { return cast(*Seg, cast(i64, c.sg) + i * sizeof(Seg)); }
+fn _ss_at(c as *bx.Ctx, i as i64) as *State { return cast(*State, cast(i64, c.ss) + i * sizeof(State)); }
+fn free_segs(c as *bx.Ctx) as void {
+    if (c.sgcap > 0) { mem.core.munmap(c.sg, c.sgcap * sizeof(Seg)); }
+    if (c.sscap > 0) { mem.core.munmap(c.ss, c.sscap * sizeof(State)); }
+    c.sg = cast(*u8, 0);
+    c.ss = cast(*u8, 0);
+    c.sgn = 0;
+    c.sgcap = 0;
+    c.ssn = 0;
+    c.sscap = 0;
+    c.sg_list = cast(*u8, 0);
+}
+fn _sg_more(buf as *u8, n as i64, cap as *i64, size as i64) as *u8 {
+    let is i64 as nc with mut = *cap * 2;
+    if (nc < 256) { nc = 256; }
+    let is *u8 as m = mem.core.mmap_anon(nc * size);
+    if (cast(i64, m) == 0 || cast(i64, m) == 0 - 1) { return cast(*u8, 0); }
+    if (n > 0) { mem.core.memcpy(m, buf, n * size); }
+    if (*cap > 0) { mem.core.munmap(buf, *cap * size); }
+    *cap = nc;
+    return m;
+}
+// Where a box is painted, and in whose turn: when this changes, others' order does.
+fn _sg_look(b as *bx.Box) as i64 {
+    let is i64 as r with mut = _own_layer(b);
+    r = r | (_has_transform(b) << 1) | (_is_positioned(b) << 2) | (_clip_of(b) << 3);
+    r = r | (b.is_fixed << 4) | (b.is_abs << 5) | (b.is_float << 6) | (b.atomic << 7);
+    return r | (cast(i64, bx.prop(b, pr.P_Z_INDEX) == pr.K_AUTO) << 8);
+}
+fn _sg_z(b as *bx.Box) as f64 {
+    if (bx.prop(b, pr.P_Z_INDEX) == pr.K_AUTO) { return 0.0; }
+    return b.st.v.f[pr.P_Z_INDEX];
+}
+fn _sg_place(kind as i64) as i64 {
+    if (kind == SG_DECO) { return 3; }
+    if (kind > SG_DECO) { return kind - SG_KIDS + 3; }
+    if (kind >= SG_UNIT) { return 0; }
+    return kind - 1;
+}
+fn _sg_holds(b as *bx.Box) as i64 { return cast(i64, b.inline_ctx == 0 && b.first != null); }
+fn _sg_where(b as *bx.Box) as void {
+    b.was_ax = b.ax;
+    b.was_ay = b.ay;
+    b.was_w = bx.border_w(b);
+    b.was_h = bx.border_h(b);
+    b.was_kx = b.kx;
+    b.was_ky = b.ky;
+    b.was_sx = b.max_sx;
+    b.was_sy = b.max_sy;
+}
+fn _sg_begin(p as *Painter, b as *bx.Box, kind as i64, alpha as f64) as i64 {
+    if (p.rec == 0) { return 0 - 1; }
+    let is *bx.Ctx as c = p.c;
+    if (c.sgn == c.sgcap) {
+        let is *u8 as m = _sg_more(c.sg, c.sgn, &c.sgcap, sizeof(Seg));
+        if (cast(i64, m) == 0) { p.rec = 0; return 0 - 1; }
+        c.sg = m;
+    }
+    if (p.sn < 0) {
+        if (c.ssn == c.sscap) {
+            let is *u8 as m = _sg_more(c.ss, c.ssn, &c.sscap, sizeof(State));
+            if (cast(i64, m) == 0) { p.rec = 0; return 0 - 1; }
+            c.ss = m;
+        }
+        let is *State as s = _ss_at(c, c.ssn);
+        s.fixed = p.fixed;
+        s.cx0 = p.cx0;
+        s.cy0 = p.cy0;
+        s.cx1 = p.cx1;
+        s.cy1 = p.cy1;
+        s.inv = p.inv;
+        s.total = p.total;
+        s.mv_cur = p.mv_cur;
+        s.stamp = 0;
+        p.sn = c.ssn;
+        c.ssn = c.ssn + 1;
+    }
+    let is i64 as i = c.sgn;
+    c.sgn = i + 1;
+    let is *Seg as g = _sg_at(c, i);
+    g.b = b;
+    g.kind = kind;
+    g.c0 = dl.count(p.l);
+    g.h0 = c.nhits;
+    g.open = p.tick;
+    p.tick = p.tick + 1;
+    g.alpha = alpha;
+    g.state = p.sn;
+    g.look = _sg_look(b);
+    g.z = _sg_z(b);
+    g.turns = 0;
+    b.sg[_sg_place(kind)] = i;
+    if (kind == PHASE_BLOCKS || kind == SG_UNIT || kind == SG_CONTEXT) { _sg_where(b); }
+    return i;
+}
+fn _sg_end(p as *Painter, i as i64) as void {
+    if (i < 0 || p.rec == 0) { return; }
+    let is *Seg as g = _sg_at(p.c, i);
+    g.c1 = dl.count(p.l);
+    g.h1 = p.c.nhits;
+    g.close = p.tick;
+    p.tick = p.tick + 1;
+}
+fn _sg_of(c as *bx.Ctx, b as *bx.Box, kind as i64) as i64 {
+    let is i64 as i = b.sg[_sg_place(kind)];
+    if (i < 0 || i >= c.sgn) { return 0 - 1; }
+    let is *Seg as g = _sg_at(c, i);
+    if (g.b != b || g.kind != kind) { return 0 - 1; }
+    return i;
 }
 
 // Outside the curve of a corner of radius r, centred (cx, cy), on the far side of it.
@@ -1430,6 +1587,7 @@ fn _push_clip(p as *Painter, b as *bx.Box, was as *_Clip) as void {
     was.y0 = p.cy0;
     was.x1 = p.cx1;
     was.y1 = p.cy1;
+    p.sn = 0 - 1;
     p.cx0 = _max(p.cx0, x);
     p.cy0 = _max(p.cy0, y);
     p.cx1 = _min(p.cx1, x + w);
@@ -1438,6 +1596,7 @@ fn _push_clip(p as *Painter, b as *bx.Box, was as *_Clip) as void {
 
 fn _pop_clip(p as *Painter, was as *_Clip) as void {
     dl.unclip(p.l);
+    p.sn = 0 - 1;
     p.cx0 = was.x0;
     p.cy0 = was.y0;
     p.cx1 = was.x1;
@@ -1460,13 +1619,26 @@ fn _phase_walk(p as *Painter, b as *bx.Box, phase as i64, alpha as f64) as void 
         _marker(p, b, alpha);
         if (b.inline_ctx == 1) { _lines(p, b, alpha); }
     }
+    _kids(p, b, phase, alpha);
+    if (clip == 1) { _pop_clip(p, &was); }
+    if (phase == PHASE_INLINE) { _box_scrollbar(p, b); }
+}
+
+fn _sg_deco(p as *Painter, b as *bx.Box, alpha as f64) as void {
+    if (_sg_holds(b) == 0) { _box_decorations(p, b, alpha); return; }
+    let is i64 as sg = _sg_begin(p, b, SG_DECO, alpha);
+    _box_decorations(p, b, alpha);
+    _sg_end(p, sg);
+}
+fn _kids(p as *Painter, b as *bx.Box, phase as i64, alpha as f64) as void {
+    let is i64 as sg with mut = 0 - 1;
+    if (_sg_holds(b) == 1) { sg = _sg_begin(p, b, SG_KIDS + phase, alpha); }
     let is *bx.Box as x with mut = b.first;
     while (x != null) {
         _visit(p, x, phase, alpha);
         x = x.next;
     }
-    if (clip == 1) { _pop_clip(p, &was); }
-    if (phase == PHASE_INLINE) { _box_scrollbar(p, b); }
+    _sg_end(p, sg);
 }
 
 fn _visit(p as *Painter, x as *bx.Box, phase as i64, alpha as f64) as void {
@@ -1486,21 +1658,26 @@ fn _visit(p as *Painter, x as *bx.Box, phase as i64, alpha as f64) as void {
         if (phase == PHASE_FLOATS) { _unit(p, x, alpha); }
         return;
     }
-    if (phase == PHASE_BLOCKS) { _box_decorations(p, x, alpha); }
+    let is i64 as sg = _sg_begin(p, x, phase, alpha);
+    if (phase == PHASE_BLOCKS) { _sg_deco(p, x, alpha); }
     _phase_walk(p, x, phase, alpha);
+    _sg_end(p, sg);
 }
 
 // A float or inline-block paints as if it were a small context, without being one for
 // the positioned boxes in it.
 fn _unit(p as *Painter, b as *bx.Box, alpha as f64) as void {
-    _box_decorations(p, b, alpha);
+    let is i64 as sg = _sg_begin(p, b, SG_UNIT, alpha);
+    _sg_deco(p, b, alpha);
     if (b.kind == bx.B_REPLACED) {
         _replaced(p, b, alpha);
+        _sg_end(p, sg);
         return;
     }
     _phase_walk(p, b, PHASE_BLOCKS, alpha);
     _phase_walk(p, b, PHASE_FLOATS, alpha);
     _phase_walk(p, b, PHASE_INLINE, alpha);
+    _sg_end(p, sg);
 }
 
 fn _insert_sorted(p as *Painter, head as **StackItem, b as *bx.Box) as void {
@@ -1617,6 +1794,7 @@ fn _moved_on(p as *Painter, b as *bx.Box, saved as *_Moved) as void {
     _matrix(p, b, mx);
     let is *dl.Cmd as c = dl.moved(p.l, b.ax, b.ay, bx.border_w(b), bx.border_h(b), mx);
     if (c != null) { c.fixed = p.fixed; }
+    p.sn = 0 - 1;
     let is i64 as outer = cast(i64, p.total == null);
     let is i64 as unclipped = cast(i64, p.cx1 - p.cx0 >= 1000000000.0);
     saved.mv_cur = p.mv_cur;
@@ -1672,6 +1850,7 @@ fn _moved_on(p as *Painter, b as *bx.Box, saved as *_Moved) as void {
 
 fn _moved_off(p as *Painter, saved as *_Moved) as void {
     dl.unmoved(p.l);
+    p.sn = 0 - 1;
     p.mv_cur = saved.mv_cur;
     p.inv = saved.inv;
     p.total = saved.total;
@@ -1690,12 +1869,13 @@ fn _escapes(b as *bx.Box, x as *bx.Box, clip as i64) as i64 {
 
 fn _context(p as *Painter, b as *bx.Box, alpha0 as f64) as void {
     let is f64 as alpha = _opacity(b, alpha0);
+    let is i64 as sg = _sg_begin(p, b, SG_CONTEXT, alpha0);
     let is i64 as was_fixed = p.fixed;
-    if (b.is_fixed == 1) { p.fixed = 1; }
+    if (b.is_fixed == 1 && p.fixed == 0) { p.fixed = 1; p.sn = 0 - 1; }
     let is _Moved as mv with mut;
     let is i64 as moves = _has_transform(b);
     if (moves == 1) { _moved_on(p, b, &mv); }
-    if (b.parent != null || b.kind != bx.B_BLOCK || b.anon == 0) { _box_decorations(p, b, alpha); }
+    if (b.parent != null || b.kind != bx.B_BLOCK || b.anon == 0) { _sg_deco(p, b, alpha); }
     let is *StackItem as layers with mut = cast(*StackItem, 0);
     _collect(p, b, &layers);
     let is i64 as clip with mut = 0;
@@ -1710,23 +1890,11 @@ fn _context(p as *Painter, b as *bx.Box, alpha0 as f64) as void {
     if (b.kind == bx.B_REPLACED) {
         _replaced(p, b, alpha);
     } else {
-        let is *bx.Box as x with mut = b.first;
-        while (x != null) {
-            _visit(p, x, PHASE_BLOCKS, alpha);
-            x = x.next;
-        }
-        x = b.first;
-        while (x != null) {
-            _visit(p, x, PHASE_FLOATS, alpha);
-            x = x.next;
-        }
+        _kids(p, b, PHASE_BLOCKS, alpha);
+        _kids(p, b, PHASE_FLOATS, alpha);
         _marker(p, b, alpha);
         if (b.inline_ctx == 1) { _lines(p, b, alpha); }
-        x = b.first;
-        while (x != null) {
-            _visit(p, x, PHASE_INLINE, alpha);
-            x = x.next;
-        }
+        _kids(p, b, PHASE_INLINE, alpha);
     }
     while (e != null) {
         if (_escapes(b, e.b, clip) == 0) { _context(p, e.b, alpha); }
@@ -1743,7 +1911,12 @@ fn _context(p as *Painter, b as *bx.Box, alpha0 as f64) as void {
         }
     }
     if (moves == 1) { _moved_off(p, &mv); }
-    p.fixed = was_fixed;
+    if (p.fixed != was_fixed) { p.fixed = was_fixed; p.sn = 0 - 1; }
+    if (sg >= 0) {
+        e = layers;
+        while (e != null) { _sg_at(p.c, sg).turns = _sg_at(p.c, sg).turns + 1; e = e.next; }
+    }
+    _sg_end(p, sg);
 }
 
 // The canvas takes the root's background, or failing that the body's, so a page's colour
@@ -1782,6 +1955,14 @@ fn paint(c as *bx.Ctx, root as *bx.Box, l as *dl.List, w as f64, h as f64, tmp a
     let is Painter as pn with mut;
     pn.c = c;
     pn.l = l;
+    pn.rec = cast(i64, style.slow() == 0 && _unnoted == 0);
+    pn.sn = 0 - 1;
+    pn.tick = 0;
+    if (_unnoted == 0) {
+        c.sgn = 0;
+        c.ssn = 0;
+        c.sg_list = cast(*u8, 0);
+    }
     pn.fixed = 0;
     pn.tmp = tmp;
     pn.cx0 = 0.0 - 1000000000.0;
@@ -1799,4 +1980,683 @@ fn paint(c as *bx.Ctx, root as *bx.Box, l as *dl.List, w as f64, h as f64, tmp a
     dl.clear(l);
     _canvas(&pn, root, w, h);
     _context(&pn, root, 1.0);
+    if (pn.rec == 0) { return; }
+    let is i64 as i with mut = 0;
+    while (i < c.sgn) {
+        let is *Seg as g = _sg_at(c, i);
+        g.open = g.open * SG_STEP;
+        g.close = g.close * SG_STEP;
+        i = i + 1;
+    }
+    c.sg_list = cast(*u8, l);
+    c.sg_root = root;
+    c.sg_full = c.sgn;
+    c.sg_w = w;
+    c.sg_h = h;
+    _sg_stamp(c, l);
 }
+// For checking: a painting that leaves what the last one noted as it is. c is a copy of its context.
+let is i64 as _unnoted with mut = 0;
+fn paint_unnoted(c as *bx.Ctx, root as *bx.Box, l as *dl.List, w as f64, h as f64, tmp as *arena.Arena) as void {
+    _unnoted = 1;
+    paint(c, root, l, w, h, tmp);
+    _unnoted = 0;
+}
+fn _same_inv(a as *[6]f64, b as *[6]f64) as i64 {
+    if (cast(i64, a) == cast(i64, b)) { return 1; }
+    if (cast(i64, a) == 0 || cast(i64, b) == 0) { return 0; }
+    let is *f64 as x = cast(*f64, a);
+    let is *f64 as y = cast(*f64, b);
+    let is i64 as i with mut = 0;
+    while (i < 6) { if (x[i] != y[i]) { return 0; } i = i + 1; }
+    return 1;
+}
+fn same_hits(a as *bx.Ctx, b as *bx.Ctx) as i64 {
+    if (a.nhits != b.nhits) { return 0; }
+    let is i64 as i with mut = 0;
+    while (i < a.nhits) {
+        let is *bx.HitItem as x = _hi_at(a, i);
+        let is *bx.HitItem as y = _hi_at(b, i);
+        if (x.x != y.x || x.y != y.y || x.w != y.w || x.h != y.h || x.node != y.node || x.box != y.box || x.text != y.text || x.fixed != y.fixed) { return 0; }
+        if (x.cx0 != y.cx0 || x.cy0 != y.cy0 || x.cx1 != y.cx1 || x.cy1 != y.cy1 || _same_inv(x.inv, y.inv) == 0) { return 0; }
+        if (x.r1 != y.r1 || x.r2 != y.r2 || x.r3 != y.r3 || x.r4 != y.r4) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+fn _sg_stamp(c as *bx.Ctx, l as *dl.List) as void {
+    c.sg_era = l.era;
+    c.sg_tree = dom.tree_gen;
+    c.sg_cmds = dl.count(l);
+    c.sg_hits = c.nhits;
+}
+
+// --- Some boxes painted again, where they are ---
+//
+// After a change of look of a few boxes, only what they wrote is written again and put in its
+// place in the list there is. 0 when that cannot be done: nothing was touched then.
+
+let is i64 as n_patches with mut = 0;
+fn patches() as i64 { return n_patches; }
+let is i64 as n_patch_cmds with mut = 0;
+fn patch_cmds() as i64 { return n_patch_cmds; }
+
+// Whether the list is as the last painting left it, of these boxes.
+fn can_patch(c as *bx.Ctx, root as *bx.Box, l as *dl.List) as i64 {
+    if (style.slow() == 1 || cast(i64, c.sg_list) != cast(i64, l) || c.sg_root != root) { return 0; }
+    return cast(i64, c.sg_era == l.era && c.sg_cmds == dl.count(l) && c.sg_hits == c.nhits);
+}
+
+// The box whose runs hold what b paints in the flow of its context, or null.
+fn _pt_unit(b0 as *bx.Box) as *bx.Box {
+    let is *bx.Box as b with mut = b0;
+    while (b != null && (b.kind == bx.B_TEXT || b.kind == bx.B_BR || b.kind == bx.B_INLINE || b.kind == bx.B_COL)) { b = b.parent; }
+    return b;
+}
+fn _pt_kind(u as *bx.Box) as i64 {
+    if (u.parent == null || _own_layer(u) == 1) { return SG_CONTEXT; }
+    if (u.atomic == 1 || u.is_float == 1) { return SG_UNIT; }
+    return PHASE_BLOCKS;
+}
+fn _pt_same(c as *bx.Ctx, b as *bx.Box, kind as i64) as i64 {
+    let is i64 as i = _sg_of(c, b, kind);
+    if (i < 0) { return 0; }
+    let is *Seg as g = _sg_at(c, i);
+    return cast(i64, g.look == _sg_look(b) && g.z == _sg_z(b) && g.close - g.open > 1);
+}
+// Whether everything in b is painted in the turn it was painted in. Those with their own turn
+// that are not in what b writes are put in out.
+let is [64]*bx.Box as _pt_out with mut;
+let is i64 as _pt_n with mut = 0;
+let is [256]*bx.Box as _pt_us with mut;
+let is i64 as _pt_m with mut = 0;
+fn _pt_check(c as *bx.Ctx, b as *bx.Box, inside as i64, depth as i64) as i64 {
+    if (depth > 1024) { return 0; }
+    if (b.kind != bx.B_TEXT && b.kind != bx.B_BR && b.kind != bx.B_COL && b.kind != bx.B_INLINE) {
+        let is i64 as k = _pt_kind(b);
+        if (_pt_same(c, b, k) == 0) { return 0; }
+        if (k == PHASE_BLOCKS && (_pt_same(c, b, PHASE_FLOATS) == 0 || _pt_same(c, b, PHASE_INLINE) == 0)) { return 0; }
+        if (k == SG_CONTEXT) {
+            if (inside == 0) {
+                if (_pt_n >= 64) { return 0; }
+                _pt_out[_pt_n] = b;
+                _pt_n = _pt_n + 1;
+            }
+            // All in it is written with it, whoever's turn it is.
+            return 1;
+        }
+    }
+    let is *bx.Box as x with mut = b.first;
+    while (x != null) {
+        if (_pt_check(c, x, inside, depth + 1) == 0) { return 0; }
+        x = x.next;
+    }
+    return 1;
+}
+
+// The hit list's run [a, b) becomes what was written at its end. 1 when the index still holds.
+fn _pt_hits(c as *bx.Ctx, a as i64, b as i64, from as i64) as i64 {
+    let is i64 as k = c.nhits - from;
+    let is i64 as d = k - (b - a);
+    let is i64 as still with mut = cast(i64, d == 0);
+    let is i64 as i with mut = 0;
+    while (i < k && still == 1) {
+        let is *bx.HitItem as x = _hi_at(c, a + i);
+        let is *bx.HitItem as y = _hi_at(c, from + i);
+        if (x.x != y.x || x.y != y.y || x.w != y.w || x.h != y.h || x.fixed != y.fixed || cast(i64, x.inv) != cast(i64, y.inv)) { still = 0; }
+        if (x.cx0 != y.cx0 || x.cy0 != y.cy0 || x.cx1 != y.cx1 || x.cy1 != y.cy1) { still = 0; }
+        i = i + 1;
+    }
+    if (d == 0) {
+        if (k > 0) { mem.core.memcpy(cast(*u8, _hi_at(c, a)), cast(*u8, _hi_at(c, from)), k * sizeof(bx.HitItem)); }
+        c.nhits = from;
+    } else {
+        let is *u8 as t with mut = cast(*u8, 0);
+        if (k > 0) {
+            t = mem.core.mmap_anon(k * sizeof(bx.HitItem));
+            if (cast(i64, t) == 0 || cast(i64, t) == 0 - 1) { c.nhits = from; return 0 - 1; }
+            mem.core.memcpy(t, cast(*u8, _hi_at(c, from)), k * sizeof(bx.HitItem));
+        }
+        if (d > 0) {
+            i = from - 1;
+            while (i >= b) { *_hi_at(c, i + d) = *_hi_at(c, i); i = i - 1; }
+        } else {
+            i = b;
+            while (i < from) { *_hi_at(c, i + d) = *_hi_at(c, i); i = i + 1; }
+        }
+        if (k > 0) {
+            mem.core.memcpy(cast(*u8, _hi_at(c, a)), t, k * sizeof(bx.HitItem));
+            mem.core.munmap(t, k * sizeof(bx.HitItem));
+        }
+        c.nhits = from + d;
+    }
+    if (still == 0) { c.hits_gen = c.hits_gen + 1; }
+    return still;
+}
+fn _hi_at(c as *bx.Ctx, i as i64) as *bx.HitItem { return cast(*bx.HitItem, cast(i64, c.hits) + i * sizeof(bx.HitItem)); }
+
+// One run written again and put in its place. 0 when it failed half way.
+fn _pt_run(p as *Painter, b as *bx.Box, kind as i64, ar as *dl._Area, all as *i64) as i64 {
+    let is i64 as was = _sg_of(p.c, b, kind);
+    if (was < 0) { return 0; }
+    let is Seg as g with mut = *_sg_at(p.c, was);
+    return _pt_put(p, &g, cast(*bx.Box, 0), ar, all);
+}
+// What goes where g says: g's own run again, or (SG_KIDS) the blocks from g.b up to upto, or the canvas.
+fn _pt_put(p as *Painter, g0 as *Seg, upto as *bx.Box, ar as *dl._Area, all as *i64) as i64 {
+    let is *bx.Ctx as c = p.c;
+    let is Seg as g = *g0;
+    let is i64 as kind = g.kind;
+    let is *bx.Box as b = g.b;
+    let is *State as s = _ss_at(c, g.state);
+    p.fixed = s.fixed;
+    p.cx0 = s.cx0;
+    p.cy0 = s.cy0;
+    p.cx1 = s.cx1;
+    p.cy1 = s.cy1;
+    p.inv = s.inv;
+    p.total = s.total;
+    p.mv_cur = s.mv_cur;
+    p.sn = g.state;
+    p.tick = 0;
+    let is *f64 as under = s.total;
+    let is i64 as n0 = dl.count(p.l);
+    let is i64 as h0 = c.nhits;
+    let is i64 as first = c.sgn;
+    // The transforms of the run are written again too.
+    let is i64 as i with mut = 0;
+    while (i < c.mvn) {
+        let is *MovedRec as r = _mv_at(c, i);
+        if (r.at >= g.c0 && r.at < g.c1) { r.b = cast(*bx.Box, 0); r.at = 0 - 1; }
+        i = i + 1;
+    }
+    let is i64 as m0 = c.mvn;
+    if (kind == SG_CONTEXT) { _context(p, b, g.alpha); }
+    else if (kind == SG_UNIT) { _unit(p, b, g.alpha); }
+    else if (kind == SG_DECO) { _sg_deco(p, b, g.alpha); }
+    else if (kind == SG_CANVAS) { _canvas(p, c.sg_root, c.sg_w, c.sg_h); }
+    else if (kind > SG_KIDS) {
+        let is *bx.Box as x with mut = b;
+        while (x != upto) { _visit(p, x, kind - SG_KIDS, g.alpha); x = x.next; }
+    }
+    else { _visit(p, b, kind, g.alpha); }
+    if (p.rec == 0 || (c.sgn == first && kind <= SG_DECO)) { return 0; }
+    n_patch_cmds = n_patch_cmds + dl.count(p.l) - n0;
+    // When it was, in the interval the run had.
+    let is i64 as step = (g.close - g.open) / (p.tick + 2);
+    if (step < 1) { return 0; }
+    let is i64 as dc = dl.count(p.l) - n0 - (g.c1 - g.c0);
+    let is i64 as dh = c.nhits - h0 - (g.h1 - g.h0);
+    if (dl.splice(p.l, g.c0, g.c1, n0, ar, under, all) == 0) { return 0; }
+    if (_pt_hits(c, g.h0, g.h1, h0) < 0) { return 0; }
+    i = first;
+    while (i < c.sgn) {
+        let is *Seg as x = _sg_at(c, i);
+        x.c0 = x.c0 - n0 + g.c0;
+        x.c1 = x.c1 - n0 + g.c0;
+        x.h0 = x.h0 - h0 + g.h0;
+        x.h1 = x.h1 - h0 + g.h0;
+        x.open = g.open + (x.open + 1) * step;
+        x.close = g.open + (x.close + 1) * step;
+        i = i + 1;
+    }
+    if (kind <= SG_DECO) { _sg_at(c, first).open = g.open; _sg_at(c, first).close = g.close; }
+    i = 0;
+    while (i < c.mvn) {
+        let is *MovedRec as r = _mv_at(c, i);
+        if (i >= m0) { r.at = r.at - n0 + g.c0; }
+        else if (r.at >= g.c1) { r.at = r.at + dc; }
+        i = i + 1;
+    }
+    if (dc != 0 || dh != 0) {
+        i = 0;
+        while (i < first) {
+            let is *Seg as x = _sg_at(c, i);
+            if (x.open > g.close) {
+                x.c0 = x.c0 + dc;
+                x.c1 = x.c1 + dc;
+                x.h0 = x.h0 + dh;
+                x.h1 = x.h1 + dh;
+            } else if (x.close > g.close) {
+                x.c1 = x.c1 + dc;
+                x.h1 = x.h1 + dh;
+            }
+            i = i + 1;
+        }
+    }
+    return 1;
+}
+
+fn _pt_whole(p as *Painter, u as *bx.Box, ar as *dl._Area, all as *i64) as i64 {
+    let is i64 as k = _pt_kind(u);
+    if (_pt_run(p, u, k, ar, all) == 0) { return 0; }
+    if (k != PHASE_BLOCKS) { return 1; }
+    if (_pt_run(p, u, PHASE_FLOATS, ar, all) == 0) { return 0; }
+    return _pt_run(p, u, PHASE_INLINE, ar, all);
+}
+
+// n boxes whose look changed, painted again in l. 1 when done, 0 when it cannot be and nothing was
+// touched, -1 when the list is no longer what it was and has to be made whole.
+fn patch(c as *bx.Ctx, root as *bx.Box, l as *dl.List, tmp as *arena.Arena, bs as **bx.Box, n as i64, ar as *dl._Area, all as *i64) as i64 {
+    if (c.sgn > 4096 && c.sgn > c.sg_full * 2) { return 0; }
+    _pt_n = 0;
+    _pt_m = 0;
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        let is *bx.Box as b = bs[i];
+        let is *bx.Box as u with mut = _pt_unit(b);
+        // The canvas takes their background.
+        if (u == null || u.parent == null || u.parent.parent == null) { return 0; }
+        if (b.node != null && (b.node.tag == tg.HTML || b.node.tag == tg.BODY)) { return 0; }
+        if (u.node != null && (u.node.tag == tg.HTML || u.node.tag == tg.BODY)) { return 0; }
+        let is i64 as outs = _pt_n;
+        if (_pt_check(c, u, cast(i64, _own_layer(u) == 1), 0) == 0) {
+            // A turn changed hands: the one all of it is in is written whole.
+            _pt_n = outs;
+            u = u.parent;
+            while (u != null && (u.kind == bx.B_INLINE || _own_layer(u) == 0)) { u = u.parent; }
+            if (u == null || u.parent == null || u.parent.parent == null || _pt_same(c, u, SG_CONTEXT) == 0) { return 0; }
+        }
+        if (_pt_m >= 256) { return 0; }
+        _pt_us[_pt_m] = u;
+        _pt_m = _pt_m + 1;
+        i = i + 1;
+    }
+    let is Painter as pn with mut;
+    pn.c = c;
+    pn.l = l;
+    pn.tmp = tmp;
+    pn.owner = root;
+    pn.rec = 1;
+    c.sg_list = cast(*u8, 0);
+    i = 0;
+    while (i < n + _pt_n) {
+        let is *bx.Box as u with mut = cast(*bx.Box, 0);
+        if (i < n) { u = _pt_us[i]; } else { u = _pt_out[i - n]; }
+        if (_pt_whole(&pn, u, ar, all) == 0) { return 0 - 1; }
+        i = i + 1;
+    }
+    c.sg_list = cast(*u8, l);
+    _sg_stamp(c, l);
+    n_patches = n_patches + 1;
+    return 1;
+}
+
+
+// --- After a part was laid out again ---
+//
+// Every box is held against where it was painted. One that is where it was and holds what it held is
+// left; one that only moved has what it wrote moved; one that only grew has its own background and
+// edges written again; blocks that came are written between those that stayed, and what those that
+// went wrote is taken out. Whatever does not fit is written whole, by the nearest box that can be.
+
+let is i64 as OP_WHOLE with imut = 1;
+let is i64 as OP_DECO with imut = 2;
+let is i64 as OP_KIDS with imut = 3;
+let is i64 as OP_SHIFT with imut = 4;
+struct Op {
+    kind as i64;
+    b    as *bx.Box;
+    dx   as f64;
+    dy   as f64;
+}
+let is i64 as OP_MOST with imut = 2048;
+let is [2048]Op as _ops with mut;
+let is i64 as _opn with mut = 0;
+let is i64 as _mark with mut = 0;
+let is i64 as _op_over with mut = 0;
+let is [5]i64 as _opc with mut;
+fn op_count(k as i64) as i64 { return _opc[k]; }
+fn _op(kind as i64, b as *bx.Box, dx as f64, dy as f64) as void {
+    if (_opn >= OP_MOST) { _op_over = 1; return; }
+    _ops[_opn].kind = kind;
+    _ops[_opn].b = b;
+    _ops[_opn].dx = dx;
+    _ops[_opn].dy = dy;
+    _opn = _opn + 1;
+}
+// b written whole, with those it holds that have their own turn elsewhere. 0 when it cannot be.
+fn _pw_whole(c as *bx.Ctx, b as *bx.Box, opn as i64) as i64 {
+    _opn = opn;
+    let is i64 as outs = _pt_n;
+    if (_pt_check(c, b, cast(i64, _own_layer(b) == 1), 0) == 0) { _pt_n = outs; return 0; }
+    _op(OP_WHOLE, b, 0.0, 0.0);
+    let is i64 as i with mut = outs;
+    while (i < _pt_n) { _op(OP_WHOLE, _pt_out[i], 0.0, 0.0); i = i + 1; }
+    _pt_n = outs;
+    return 1;
+}
+fn _pw_has(c as *bx.Ctx, b as *bx.Box) as i64 {
+    let is i64 as k = _pt_kind(b);
+    if (_pt_same(c, b, k) == 0) { return 0; }
+    if (k == PHASE_BLOCKS && (_pt_same(c, b, PHASE_FLOATS) == 0 || _pt_same(c, b, PHASE_INLINE) == 0)) { return 0; }
+    return 1;
+}
+fn _pw_free(c as *bx.Ctx, b as *bx.Box) as i64 {
+    let is *State as s = _ss_at(c, _sg_at(c, b.sg[0]).state);
+    return cast(i64, s.cx0 <= 0.0 - 1000000000.0 && s.cy0 <= 0.0 - 1000000000.0 && s.cx1 >= 1000000000.0 && s.cy1 >= 1000000000.0);
+}
+fn _whole_number(v as f64) as i64 { return cast(i64, v == cast(f64, cast(i64, v))); }
+fn _no_box(x as *bx.Box) as i64 { return cast(i64, x.kind == bx.B_TEXT || x.kind == bx.B_BR || x.kind == bx.B_COL); }
+
+// Whether the blocks b holds are those it held, with nothing between: 0 when some came or went,
+// -1 when they are not in order.
+fn _pw_kids(c as *bx.Ctx, b as *bx.Box, phase as i64) as i64 {
+    let is i64 as ki = _sg_of(c, b, SG_KIDS + phase);
+    if (ki < 0) { return 0 - 1; }
+    let is *Seg as k = _sg_at(c, ki);
+    let is i64 as at with mut = k.c0;
+    let is i64 as ht with mut = k.h0;
+    let is i64 as when with mut = k.open;
+    let is i64 as same with mut = 1;
+    let is *bx.Box as x with mut = b.first;
+    while (x != null) {
+        if (_no_box(x) == 0) {
+            if (x.kind == bx.B_INLINE) { return 0 - 1; }
+            let is i64 as kind with mut = phase;
+            let is i64 as here with mut = cast(i64, _own_layer(x) == 0 && x.atomic == 0);
+            if (x.is_float == 1) { kind = SG_UNIT; if (phase != PHASE_FLOATS) { here = 0; } }
+            if (here == 1) {
+                let is i64 as si = _sg_of(c, x, kind);
+                if (si < 0) { same = 0; }
+                else {
+                    let is *Seg as g = _sg_at(c, si);
+                    if (g.open <= when || g.close >= k.close || g.c0 < at || g.h0 < ht) { return 0 - 1; }
+                    if (g.c0 != at || g.h0 != ht) { same = 0; }
+                    at = g.c1;
+                    ht = g.h1;
+                    when = g.close;
+                }
+            }
+        }
+        x = x.next;
+    }
+    if (at != k.c1 || ht != k.h1) { return 0; }
+    return same;
+}
+fn _pw_turns(b as *bx.Box) as i64 {
+    let is i64 as n with mut = 0;
+    let is *bx.Box as x with mut = b.first;
+    while (x != null) {
+        if (_no_box(x) == 0) {
+            if (_own_layer(x) == 1 && x.kind != bx.B_INLINE) { n = n + 1; } else { n = n + _pw_turns(x); }
+        }
+        x = x.next;
+    }
+    return n;
+}
+// Whether b and everything in it moved by (dx, dy) and is otherwise as it was painted.
+fn _pw_rigid(c as *bx.Ctx, b as *bx.Box, dx as f64, dy as f64, depth as i64) as i64 {
+    if (depth > 512 || _no_box(b) == 1) { return cast(i64, depth <= 512); }
+    if (b.sg_mark == _mark) { return 0; }
+    if (b.kind != bx.B_INLINE) {
+        if (_pw_has(c, b) == 0 || b.is_fixed == 1 || _has_transform(b) == 1) { return 0; }
+        if (b.ax != b.was_ax + dx || b.ay != b.was_ay + dy || bx.border_w(b) != b.was_w || bx.border_h(b) != b.was_h) { return 0; }
+        if (b.kx != b.was_kx + dx || b.ky != b.was_ky + dy || b.max_sx != b.was_sx || b.max_sy != b.was_sy) { return 0; }
+        if (_pt_kind(b) == SG_CONTEXT && _sg_at(c, b.sg[0]).turns != _pw_turns(b)) { return 0; }
+        if (b.kind == bx.B_REPLACED && b.node != null && b.node.tag == tg.IFRAME) { return 0; }
+        if (_sg_holds(b) == 1 && b.kind != bx.B_REPLACED) {
+            if (_pw_kids(c, b, PHASE_BLOCKS) != 1 || _pw_kids(c, b, PHASE_FLOATS) != 1 || _pw_kids(c, b, PHASE_INLINE) != 1) { return 0; }
+        }
+    }
+    let is *bx.Box as x with mut = b.first;
+    while (x != null) {
+        if (_pw_rigid(c, x, dx, dy, depth + 1) == 0) { return 0; }
+        x = x.next;
+    }
+    return 1;
+}
+fn _pw_inline(c as *bx.Ctx, b as *bx.Box, depth as i64) as i64 {
+    if (depth > 512) { return 0; }
+    let is *bx.Box as x with mut = b.first;
+    while (x != null) {
+        if (_no_box(x) == 0) {
+            if (x.kind == bx.B_INLINE) {
+                if (x.sg_mark == _mark || _pw_inline(c, x, depth + 1) == 0) { return 0; }
+            } else if (_pw(c, x, depth + 1) == 0) { return 0; }
+        }
+        x = x.next;
+    }
+    return 1;
+}
+// What b needs, put in the list of what to do. 0 when the box around it has to see to it.
+fn _pw(c as *bx.Ctx, b as *bx.Box, depth as i64) as i64 {
+    if (depth > 512 || _op_over == 1 || _pw_has(c, b) == 0) { return 0; }
+    let is i64 as opn = _opn;
+    if (b.sg_mark == _mark) { return _pw_whole(c, b, opn); }
+    let is i64 as k = _pt_kind(b);
+    let is f64 as dx = b.ax - b.was_ax;
+    let is f64 as dy = b.ay - b.was_ay;
+    let is i64 as sized = cast(i64, bx.border_w(b) != b.was_w || bx.border_h(b) != b.was_h || b.max_sx != b.was_sx || b.max_sy != b.was_sy);
+    let is i64 as moved = cast(i64, dx != 0.0 || dy != 0.0 || b.kx != b.was_kx || b.ky != b.was_ky);
+    if (sized == 1 || moved == 1) {
+        if (sized == 0 && _whole_number(dx) == 1 && _whole_number(dy) == 1 && _pw_free(c, b) == 1 && _pw_rigid(c, b, dx, dy, depth) == 1) {
+            _op(OP_SHIFT, b, dx, dy);
+            return 1;
+        }
+        // Only its own background and edges, when nothing else of it goes by where it is or how big.
+        if (_sg_holds(b) == 0 || b.kind == bx.B_REPLACED || _clip_of(b) == 1 || _has_transform(b) == 1 || b.marker != 0 || b.control != 0) { return _pw_whole(c, b, opn); }
+        if (_sg_of(c, b, SG_DECO) >= 0) { _op(OP_DECO, b, 0.0, 0.0); }
+        else if (b.parent != null) { return _pw_whole(c, b, opn); }
+    }
+    if (k == SG_CONTEXT && _sg_at(c, b.sg[0]).turns != _pw_turns(b)) { return _pw_whole(c, b, opn); }
+    if (b.kind == bx.B_REPLACED) { return 1; }
+    if (_sg_holds(b) == 0) {
+        if (_pw_inline(c, b, depth + 1) == 0) { return _pw_whole(c, b, opn); }
+        return 1;
+    }
+    let is i64 as k1 = _pw_kids(c, b, PHASE_BLOCKS);
+    let is i64 as k2 = _pw_kids(c, b, PHASE_FLOATS);
+    let is i64 as k3 = _pw_kids(c, b, PHASE_INLINE);
+    if (k1 < 0 || k2 < 0 || k3 < 0) { return _pw_whole(c, b, opn); }
+    if (k1 == 0 || k2 == 0 || k3 == 0) { _op(OP_KIDS, b, 0.0, 0.0); }
+    let is *bx.Box as x with mut = b.first;
+    while (x != null) {
+        if (_no_box(x) == 0) {
+            let is i64 as came with mut = cast(i64, _own_layer(x) == 0 && x.atomic == 0 && x.is_float == 0 && _sg_of(c, x, PHASE_BLOCKS) < 0);
+            if (x.is_float == 1 && _own_layer(x) == 0 && _sg_of(c, x, SG_UNIT) < 0) { came = 1; }
+            // One that came may hold none with their own turn: those are another's to write.
+            if (came == 1) { if (_pw_turns(x) > 0) { return _pw_whole(c, b, opn); } }
+            else if (_pw(c, x, depth + 1) == 0) { return _pw_whole(c, b, opn); }
+        }
+        x = x.next;
+    }
+    return 1;
+}
+
+// The gaps and the new ones among the blocks of b, in one phase.
+fn _pt_kids(p as *Painter, b as *bx.Box, phase as i64, ar as *dl._Area, all as *i64) as i64 {
+    let is *bx.Ctx as c = p.c;
+    let is *bx.Box as from with mut = b.first;      // the first not written yet
+    let is *bx.Box as x with mut = b.first;
+    let is *bx.Box as last with mut = cast(*bx.Box, 0);
+    let is i64 as news with mut = 0;
+    while (1 == 1) {
+        let is i64 as si with mut = 0 - 1;
+        let is i64 as kind with mut = phase;
+        if (x != null) {
+            let is i64 as here with mut = cast(i64, _no_box(x) == 0 && _own_layer(x) == 0 && x.atomic == 0);
+            if (x.is_float == 1) { kind = SG_UNIT; if (phase != PHASE_FLOATS) { here = 0; } }
+            if (here == 1) {
+                si = _sg_of(c, x, kind);
+                if (si < 0) { news = news + 1; }
+            }
+        }
+        if (x == null || si >= 0) {
+            // Up to x, from the one before it that stayed.
+            let is *Seg as k = _sg_at(c, _sg_of(c, b, SG_KIDS + phase));
+            let is Seg as g with mut;
+            g = *k;
+            let is i64 as lo with mut = k.open;
+            let is i64 as hi with mut = k.close;
+            g.c1 = k.c1;
+            g.h1 = k.h1;
+            if (last != null) {
+                let is i64 as lk with mut = phase;
+                if (last.is_float == 1) { lk = SG_UNIT; }
+                let is *Seg as e = _sg_at(c, _sg_of(c, last, lk));
+                g.c0 = e.c1;
+                g.h0 = e.h1;
+                lo = e.close;
+            }
+            if (si >= 0) {
+                let is *Seg as e = _sg_at(c, si);
+                g.c1 = e.c0;
+                g.h1 = e.h0;
+                hi = e.open;
+            }
+            if (news > 0 || g.c0 != g.c1 || g.h0 != g.h1) {
+                if (hi - lo < 8) { return 0; }
+                g.open = lo + (hi - lo) / 4;
+                g.close = hi - (hi - lo) / 4;
+                g.kind = SG_KIDS + phase;
+                g.b = from;
+                if (news == 0) { g.b = x; }
+                if (_pt_put(p, &g, x, ar, all) == 0) { return 0; }
+            }
+            if (x == null) { return 1; }
+            last = x;
+            from = x.next;
+            news = 0;
+        }
+        x = x.next;
+    }
+    return 1;
+}
+
+let is i64 as _shifts with mut = 0;
+fn _sh(v as f64, d as f64) as f64 {
+    if (v >= 1000000000.0 || v <= 0.0 - 1000000000.0) { return v; }
+    return v + d;
+}
+fn _pt_shift_run(p as *Painter, b as *bx.Box, kind as i64, dx as f64, dy as f64, ar as *dl._Area, all as *i64) as void {
+    let is *bx.Ctx as c = p.c;
+    let is *Seg as g = _sg_at(c, _sg_of(c, b, kind));
+    if (g.c1 > g.c0) { dl.shift(p.l, g.c0, g.c1, dx, dy, ar, _ss_at(c, g.state).total, all); }
+    let is i64 as i with mut = g.h0;
+    while (i < g.h1) {
+        let is *bx.HitItem as e = _hi_at(c, i);
+        e.x = e.x + dx;
+        e.y = e.y + dy;
+        e.cx0 = _sh(e.cx0, dx);
+        e.cx1 = _sh(e.cx1, dx);
+        e.cy0 = _sh(e.cy0, dy);
+        e.cy1 = _sh(e.cy1, dy);
+        i = i + 1;
+    }
+    if (g.h1 > g.h0) { c.hits_gen = c.hits_gen + 1; }
+}
+// own: whether what b writes is moved here, or with the box around it.
+fn _pt_shift(p as *Painter, b as *bx.Box, dx as f64, dy as f64, own as i64, top as i64, ar as *dl._Area, all as *i64) as void {
+    if (_no_box(b) == 1) { return; }
+    let is i64 as in2 with mut = own;
+    let is *bx.Ctx as c = p.c;
+    if (b.kind != bx.B_INLINE) {
+        let is i64 as k = _pt_kind(b);
+        // Those with their own turn are written elsewhere, unless what is around them is their turn's.
+        if (own == 1 || (own == 0 && k == SG_CONTEXT && top == 0)) {
+            _pt_shift_run(p, b, k, dx, dy, ar, all);
+            if (k == PHASE_BLOCKS) {
+                _pt_shift_run(p, b, PHASE_FLOATS, dx, dy, ar, all);
+                _pt_shift_run(p, b, PHASE_INLINE, dx, dy, ar, all);
+            }
+        }
+        in2 = own;
+        if (own == 1) { in2 = 0; }
+        if (k == SG_CONTEXT) { in2 = 2; }
+        let is i64 as i with mut = 0;
+        while (i < 7) {
+            let is i64 as si = b.sg[i];
+            if (si >= 0 && si < c.sgn && _sg_at(c, si).b == b) {
+                let is *State as s = _ss_at(c, _sg_at(c, si).state);
+                if (s.stamp != _shifts) {
+                    s.stamp = _shifts;
+                    s.cx0 = _sh(s.cx0, dx);
+                    s.cx1 = _sh(s.cx1, dx);
+                    s.cy0 = _sh(s.cy0, dy);
+                    s.cy1 = _sh(s.cy1, dy);
+                }
+            }
+            i = i + 1;
+        }
+        _sg_where(b);
+    }
+    let is *bx.Box as x with mut = b.first;
+    while (x != null) {
+        _pt_shift(p, x, dx, dy, in2, 0, ar, all);
+        x = x.next;
+    }
+}
+
+// The list after a part of the boxes was laid out again: n of them had their look changed as well.
+// As patch.
+fn patch_moves(c as *bx.Ctx, root as *bx.Box, l as *dl.List, tmp as *arena.Arena, bs as **bx.Box, n as i64, w as f64, h as f64, ar as *dl._Area, all as *i64) as i64 {
+    if (c.sgn > 4096 && c.sgn > c.sg_full * 2) { return 0; }
+    _mark = _mark + 1;
+    _opn = 0;
+    _op_over = 0;
+    _pt_n = 0;
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        let is *bx.Box as u = _pt_unit(bs[i]);
+        if (u == null) { return 0; }
+        bs[i].sg_mark = _mark;
+        u.sg_mark = _mark;
+        if (u.node != null && (u.node.tag == tg.HTML || u.node.tag == tg.BODY)) { return 0; }
+        i = i + 1;
+    }
+    if (_pw(c, root, 0) == 0 || _op_over == 1) { return 0; }
+    i = 0;
+    while (i < _opn) {
+        let is *bx.Box as u = _ops[i].b;
+        // As good as all of it.
+        if (_ops[i].kind == OP_WHOLE && (u == root || u.parent == root || (u.node != null && u.node.tag == tg.BODY))) { return 0; }
+        i = i + 1;
+    }
+    let is Painter as pn with mut;
+    pn.c = c;
+    pn.l = l;
+    pn.tmp = tmp;
+    pn.owner = root;
+    pn.rec = 1;
+    c.sg_list = cast(*u8, 0);
+    if (w != c.sg_w || h != c.sg_h) {
+        let is Seg as g with mut = *_sg_at(c, root.sg[0]);
+        c.sg_w = w;
+        c.sg_h = h;
+        g.kind = SG_CANVAS;
+        g.c1 = g.c0;
+        g.h1 = g.h0;
+        g.c0 = 0;
+        g.h0 = 0;
+        g.close = g.open - 8;
+        g.open = g.open - 16 - SG_STEP;
+        if (_pt_put(&pn, &g, cast(*bx.Box, 0), ar, all) == 0) { return 0 - 1; }
+    }
+    i = 0;
+    while (i < _opn) {
+        let is *Op as o = &_ops[i];
+        _opc[o.kind] = _opc[o.kind] + 1;
+        if (o.kind == OP_WHOLE) { if (_pt_whole(&pn, o.b, ar, all) == 0) { return 0 - 1; } }
+        else if (o.kind == OP_DECO) {
+            if (_sg_of(c, o.b, SG_DECO) >= 0 && _pt_run(&pn, o.b, SG_DECO, ar, all) == 0) { return 0 - 1; }
+            _sg_where(o.b);
+        }
+        else if (o.kind == OP_KIDS) {
+            if (_pt_kids(&pn, o.b, PHASE_BLOCKS, ar, all) == 0) { return 0 - 1; }
+            if (_pt_kids(&pn, o.b, PHASE_FLOATS, ar, all) == 0) { return 0 - 1; }
+            if (_pt_kids(&pn, o.b, PHASE_INLINE, ar, all) == 0) { return 0 - 1; }
+        } else {
+            _shifts = _shifts + 1;
+            _pt_shift(&pn, o.b, o.dx, o.dy, 1, 1, ar, all);
+        }
+        i = i + 1;
+    }
+    c.sg_list = cast(*u8, l);
+    _sg_stamp(c, l);
+    n_patches = n_patches + 1;
+    n_patch_moves = n_patch_moves + 1;
+    return 1;
+}
+let is i64 as n_patch_moves with mut = 0;
+fn patch_moves_n() as i64 { return n_patch_moves; }

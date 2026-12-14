@@ -1114,13 +1114,21 @@ fn _follow_view() as void {
 let is dl.Snap as _shown with mut;
 
 fn _restyle(d as *Doc) as void {
-    dl.snap(&d.list, &_shown);
     let is *pg.Page as top = pg.top_of(d.pg);
-    pg.refresh(top, &d.list);
+    let is f64 as vw with mut = 0.0;
+    let is f64 as vh with mut = 0.0;
+    _view_size(d, &vw, &vh);
+    let is i64 as how = pg.refresh_shown(top, &d.list, &_shown, pv.scroll_x(br.t, d.view), pv.scroll_y(br.t, d.view), vw, vh);
     pg.list_made();
     top.dirty = 0;
     d.pg.dirty = 0;
-    pv.set_list_changed(br.t, d.view, &d.list, &_shown);
+    let is f64 as x0 with mut = 0.0;
+    let is f64 as y0 with mut = 0.0;
+    let is f64 as x1 with mut = 0.0;
+    let is f64 as y1 with mut = 0.0;
+    if (how == pg.SHOWN_COMPARE) { pv.set_list_changed(br.t, d.view, &d.list, &_shown); }
+    else if (how == pg.SHOWN_ALL) { pv.set_list(br.t, d.view, &d.list); }
+    else if (pg.shown_area(&x0, &y0, &x1, &y1) == 1) { pv.set_list_shown(br.t, d.view, &d.list, x0, y0, x1, y1); }
     pv.set_size(br.t, d.view, top.doc_w, top.doc_h);
     _place_editor(d);
     _keep_moving(d);
@@ -4316,7 +4324,7 @@ fn _part_layout_checks() as void {
     let is i64 as first with mut = 0;
     k = 0;
     while (k < 300) {
-        _so_click(d, "go");
+        _go_step(d);
         // Every time first, then one time in ten, so that parts are put in one after another.
         if ((k < 100 || k % 10 == 9) && pg.same_as_laid_out(d.pg, &d.list) == 0) { bad = bad + 1; if (first == 0) { first = k + 1; } }
         k = k + 1;
@@ -4341,7 +4349,7 @@ fn _part_grow_checks() as void {
     let is i64 as first with mut = 0;
     k = 0;
     while (k < 300) {
-        _so_click(d, "go");
+        _go_step(d);
         if ((k < 100 || k % 10 == 9) && pg.same_as_laid_out(d.pg, &d.list) == 0) { bad = bad + 1; if (first == 0) { first = k + 1; } }
         k = k + 1;
     }
@@ -4366,7 +4374,7 @@ fn _part_shadow_checks() as void {
     let is i64 as first with mut = 0;
     k = 0;
     while (k < 300) {
-        _so_click(d, "go");
+        _go_step(d);
         if (k % 4 == 3 && _same_styled(d) == 0) { st = st + 1; }
         if (k % 10 == 8 && pg.same_as_laid_out(d.pg, &d.list) == 0) { bad = bad + 1; if (first == 0) { first = k + 1; } }
         k = k + 1;
@@ -4391,7 +4399,7 @@ fn _part_cont_checks() as void {
     let is i64 as first with mut = 0;
     k = 0;
     while (k < 300) {
-        _so_click(d, "go");
+        _go_step(d);
         if (k % 4 == 3 && _same_styled(d) == 0) { st = st + 1; }
         if (k % 10 == 8 && pg.same_as_laid_out(d.pg, &d.list) == 0) { bad = bad + 1; if (first == 0) { first = k + 1; } }
         k = k + 1;
@@ -4402,6 +4410,98 @@ fn _part_cont_checks() as void {
     _expect("and styled as when all of it is", cast(i32, st == 0));
     _expect("three hundred changes of what containers hold each show as a layout from nothing", cast(i32, bad == 0));
     _expect("and some of those were laid out in part", cast(i32, style.slow() == 1 || pg.part_layouts() - p0 > 20));
+}
+// A step of a page that changes at random, and whether the list made by it is what painting makes.
+let is i64 as _gs_n with mut = 0;
+let is i64 as _gs_lists with mut = 0;
+let is i64 as _gs_hits with mut = 0;
+let is i64 as _gs_first with mut = 0;
+fn _go_step(d as *Doc) as void {
+    _so_click(d, "go");
+    _gs_n = _gs_n + 1;
+    if (style.slow() == 1 || d.pg.unpainted != 0 || d.pg.dirty == 1) { return; }
+    let is i64 as r = pg.same_as_painted(d.pg, &d.list);
+    if (r == 0) { _gs_lists = _gs_lists + 1; }
+    if (r < 0) { _gs_hits = _gs_hits + 1; }
+    if (r != 1 && _gs_first == 0) { _gs_first = _gs_n; }
+}
+fn _go_steps_right() as void {
+    _perf("steps held against a painting", _gs_n);
+    if (_gs_first > 0) { _perf("part steps wrong: first", _gs_first); _perf("part steps wrong: lists", _gs_lists); _perf("part steps wrong: hits", _gs_hits); }
+    _perf("part steps repainted in part", paint.patch_moves_n());
+    _perf("part ops whole", paint.op_count(1));
+    _perf("part ops own background", paint.op_count(2));
+    _perf("part ops blocks in and out", paint.op_count(3));
+    _perf("part ops moved", paint.op_count(4));
+    _expect("what is painted in part after a layout in part is what a painting of it all is", cast(i32, _gs_first == 0));
+    _expect("and each way of it was taken", cast(i32, style.slow() == 1 || (paint.op_count(1) > 20 && paint.op_count(2) > 20 && paint.op_count(3) > 20 && paint.op_count(4) > 20)));
+}
+// Changes of look at random: what is painted again in its place is what a painting of it all is.
+fn _repaint_checks() as void {
+    let is *Doc as d = _doc(br.cur);
+    open_address(cast(*u8, "tests/check/repaint.html"), 24);
+    let is i64 as k with mut = 0;
+    while (k < 400 && _shows_done(d, "repaint.html") == 0) { _rounds(1); k = k + 1; }
+    _rounds(5);
+    if (_shows_done(d, "repaint.html") == 0) { _expect("the repaint fixture loads", 0); return; }
+    let is i64 as p0 with mut = paint.patches();
+    let is i64 as c0 with mut = paint.patch_cmds();
+    let is i64 as lists with mut = 0;
+    let is i64 as hits with mut = 0;
+    let is i64 as first with mut = 0;
+    pg.shown_check = 1;
+    pg.shown_seen = 0;
+    pg.shown_wrong = 0;
+    k = 0;
+    while (k < 400) {
+        _so_click(d, "go");
+        let is i64 as r = pg.same_as_painted(d.pg, &d.list);
+        if (r == 0) { lists = lists + 1; }
+        if (r < 0) { hits = hits + 1; }
+        if (r != 1 && first == 0) { first = k + 1; }
+        k = k + 1;
+    }
+    pg.shown_check = 0;
+    _perf("repaint: of 400 steps, painted in part", paint.patches() - p0);
+    k = 0;
+    k = 0;
+    _perf("repaint: commands written for them", paint.patch_cmds() - c0);
+    _perf("repaint: commands in the list", dl.count(&d.list));
+    _perf("repaint: areas held against a comparison", pg.shown_seen);
+    if (first > 0) { _perf("repaint: the first wrong", first); _perf("repaint: lists wrong", lists); _perf("repaint: hits wrong", hits); }
+    _expect("four hundred changes of look each list what a painting of it all lists", cast(i32, lists == 0));
+    _expect("and what is under the pointer is the same", cast(i32, hits == 0));
+    _expect("what comparing finds changed is in the area known", cast(i32, pg.shown_wrong == 0));
+    _expect("and most of them were painted in part", cast(i32, style.slow() == 1 || paint.patches() - p0 > 200));
+    open_address(cast(*u8, "tests/check/repaintpart.html"), 28);
+    k = 0;
+    while (k < 400 && _shows_done(d, "repaintpart.html") == 0) { _rounds(1); k = k + 1; }
+    _rounds(5);
+    k = 0;
+    pg.shown_check = 1;
+    let is i64 as wrong0 = pg.shown_wrong;
+    while (k < 400) { _go_step(d); k = k + 1; }
+    pg.shown_check = 0;
+    _expect("what is drawn anew is in the area, when what it is made of changed", cast(i32, pg.shown_wrong == wrong0));
+    open_address(cast(*u8, "tests/check/repaintanim.html"), 28);
+    k = 0;
+    while (k < 400 && _shows_done(d, "repaintanim.html") == 0) { _rounds(1); k = k + 1; }
+    _rounds(3);
+    p0 = paint.patches();
+    c0 = paint.patch_cmds();
+    let is i64 as f0 = _motion_frames;
+    lists = 0;
+    k = 0;
+    while (k < 60) {
+        _rounds(1);
+        if (d.pg.dirty == 0 && pg.same_as_painted(d.pg, &d.list) != 1) { lists = lists + 1; }
+        k = k + 1;
+    }
+    _perf("repaint: frames of what moves", _motion_frames - f0);
+    _perf("repaint: of them written in part", paint.patches() - p0);
+    _perf("repaint: commands written for them", paint.patch_cmds() - c0);
+    _expect("each frame of what moves lists what a painting of it all lists", cast(i32, lists == 0 && _motion_frames - f0 > 10));
+    _expect("having written only what moves", cast(i32, style.slow() == 1 || (paint.patches() - p0 > 10 && paint.patch_cmds() - c0 < (paint.patches() - p0) * 40)));
 }
 // Blocks put among blocks, and taken out.
 fn _part_list_checks() as void {
@@ -4417,7 +4517,7 @@ fn _part_list_checks() as void {
     let is i64 as first with mut = 0;
     k = 0;
     while (k < 300) {
-        _so_click(d, "go");
+        _go_step(d);
         if ((k < 100 || k % 10 == 9) && pg.same_as_laid_out(d.pg, &d.list) == 0) { bad = bad + 1; if (first == 0) { first = k + 1; } }
         k = k + 1;
     }
@@ -4521,7 +4621,7 @@ fn _part_item_checks() as void {
     let is i64 as first with mut = 0;
     k = 0;
     while (k < 300) {
-        _so_click(d, "go");
+        _go_step(d);
         if ((k < 100 || k % 10 == 9) && pg.same_as_laid_out(d.pg, &d.list) == 0) { bad = bad + 1; if (first == 0) { first = k + 1; } }
         k = k + 1;
     }
@@ -4840,6 +4940,8 @@ fn check() as i64 {
         _part_cont_checks();
         _share_checks();
         _anim_end_checks();
+        _repaint_checks();
+        _go_steps_right();
         _kept_near_checks();
         _has_focus_checks();
         return _fails;
@@ -4894,6 +4996,8 @@ fn check() as i64 {
     _part_cont_checks();
     _share_checks();
     _anim_end_checks();
+    _repaint_checks();
+    _go_steps_right();
     _kept_near_checks();
     _has_focus_checks();
 
