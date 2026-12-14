@@ -1,9 +1,8 @@
 # PERFORMANCE STATUS — persistent tracker
 
-Branch `agent/night-browser`, worktree
-`/home/caua/Documentos/Projetos-Pessoais/caustic-browser--agent-night`.
+Done on branch `agent/night-browser`, put on `main` and removed (2026-11-25, as authorized).
 Base `aa99bec`; verified commits `6f93b96`, `4810ca4`, `74211c7` preserved.
-`main` untouched. This file is updated after every verified task.
+This file is updated after every verified task.
 `cc4d68e` is the recovery commit that made batches 1 and 2 verified work; see
 `PERFORMANCE_FINAL_REPORT.md` for hashes, measurements and gates.
 
@@ -265,3 +264,10 @@ byte-identical to `aa99bec`; audit marked *confirmed*), `HYPOTHESIS` (needs meas
 ## The 84 items
 
 93 rows less nine that are another row again: S1 (F12.4), S4 (F5.4), S5 (F5.3), S6 (F15.2), S15 (F12.3), S18 (F15.3), S19 (F9.2), S22 (F18.3), S28 (F19.2). The audit does not list the nine; these are the rows with the same fix and the same commits. Each pair has the same status. 84 left: 63 VERIFIED_DONE, 15 FIXED, 6 NOT_APPLICABLE.
+
+## The recovery items of the goal
+
+| Item | Test (`browser --check`) |
+|---|---|
+| `.item:is(.menu:hover .item)`, `:host(:hover)`, `::slotted(:hover)`, stale style after taking out and putting back | `_nested_checks`, `tests/check/nested.html` (`1bbb19e` on main) |
+| `:has(:focus)` with descendants | `_has_focus_checks`, `tests/check/hasfocus.html`: had no test of its own, the code was right. Leaving out the look at `:has()` answers, or the mark on what loses the focus, fails it; leaving `:has()` out of `_compound_matters` does not, as `:focus-visible` of the browser's own sheet marks a focus anyway |
