@@ -180,6 +180,11 @@ caustic-mk run motor        # repack the JS engine after changing src/motor
 caustic-mk build --profile zen3   # tuned for Zen 3; the default runs on any x86-64
 ```
 
+A crash writes a report to `~/.local/state/caustic-browser/crashes/` (what happened, the
+page, a backtrace with function names, the last things done) and prints its path; nothing
+is sent anywhere. The names come from `build/browser.syms`, which the build writes with
+`uv`. `./build/browser --crash-test` makes one on purpose.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

@@ -1,0 +1,545 @@
+// Crash reports, and the trail of what came before one. Nothing leaves the machine.
+//
+//   install()            catch SIGSEGV, SIGBUS, SIGFPE and SIGILL
+//   set_page(u, n)       the address on the screen, for the report
+//   note(kind, s, n)     one line in the trail: "nav https://…", "js 12 ms", …
+//   note_n / note_xy     the same with a number, or a point
+//
+// A crash writes ~/.local/state/caustic-browser/crashes/crash-<time>-<pid>.txt (or under
+// $XDG_STATE_HOME): what happened, the page, a backtrace, the return addresses on the
+// stack, the registers, the last TRAIL_N notes and /proc/self/maps; stderr gets its path.
+// Functions are named from <executable>.syms, which tools/symbols.py writes after each
+// build: the executable has no symbol table of its own, since caustic-ld leaves it out
+// of anything linked against a shared library.
+//
+// After the report the handler returns with the action reset to the default, so the
+// instruction faults again and the process dies of the real signal, which a debugger
+// or a core dump then sees as it was. CAUSTIC_NO_CRASH_HANDLER=1 leaves it out.
+//
+// Inside the handler: system calls and the buffers below, nothing that allocates.
+
+use "std/env.cst" as env;
+
+let is i64 as TRAIL_N with imut = 256;
+let is i64 as TRAIL_W with imut = 200;
+
+let is [51200]u8 as _trail_txt with mut;   // TRAIL_N * TRAIL_W
+let is [256]i64 as _trail_ms with mut;
+let is [256]i64 as _trail_len with mut;
+let is i64 as _trail_count with mut = 0;   // notes ever written
+let is i64 as _t0 with mut = 0;
+
+let is [2048]u8 as _page with mut;
+let is i64 as _page_n with mut = 0;
+
+let is [1024]u8 as _dir with mut;          // where reports go, no trailing /
+let is [4096]u8 as _exe with mut;
+let is i64 as _exe_size with mut = 0;
+let is i64 as _exe_mtime with mut = 0;
+let is i64 as _text_lo with mut = 0;
+let is i64 as _text_hi with mut = 0;
+
+let is i32 as _on with mut = 0;
+let is i32 as _in_handler with mut = 0;
+let is [65536]u8 as _altstack with mut;
+
+// /proc/self/maps and the symbol file, read when a crash happens.
+let is [262144]u8 as _maps with mut;
+let is i64 as _maps_n with mut = 0;
+let is *u8 as _syms with mut = cast(*u8, 0);
+let is i64 as _syms_n with mut = 0;
+
+// --- Small things the handler writes with ---
+
+fn _len(s as *u8) as i64 {
+    let is i64 as n with mut = 0;
+    while (s[n] != 0) { n = n + 1; }
+    return n;
+}
+fn _put(fd as i64, s as *u8, n as i64) as void {
+    if (n > 0) { syscall(1, fd, s, n); }
+}
+fn _puts(fd as i64, s as *u8) as void { _put(fd, s, _len(s)); }
+fn _hex(fd as i64, v as i64) as void {
+    let is [18]u8 as b;
+    let is i64 as i with mut = 18;
+    let is i64 as x with mut = v;
+    while (i > 2) {
+        i = i - 1;
+        let is i64 as d = x & 15;
+        if (d < 10) { b[i] = cast(u8, 48 + d); } else { b[i] = cast(u8, 87 + d); }
+        x = (x >> 4) & 1152921504606846975;
+        if (x == 0) { break; }
+    }
+    i = i - 2;
+    b[i] = cast(u8, 48);
+    b[i + 1] = cast(u8, 120);
+    _put(fd, cast(*u8, cast(i64, &b) + i), 18 - i);
+}
+fn _dec(fd as i64, v as i64) as void {
+    let is [24]u8 as b;
+    let is i64 as i with mut = 24;
+    let is i64 as x with mut = v;
+    let is i64 as neg = cast(i64, v < 0);
+    if (neg == 1) { x = 0 - x; }
+    i = i - 1;
+    b[i] = cast(u8, 48 + x % 10);
+    x = x / 10;
+    while (x > 0) {
+        i = i - 1;
+        b[i] = cast(u8, 48 + x % 10);
+        x = x / 10;
+    }
+    if (neg == 1) { i = i - 1; b[i] = cast(u8, 45); }
+    _put(fd, cast(*u8, cast(i64, &b) + i), 24 - i);
+}
+fn _now_ms() as i64 {
+    let is [2]i64 as ts;
+    syscall(228, 1, &ts);
+    return ts[0] * 1000 + ts[1] / 1000000;
+}
+
+// --- The trail ---
+
+fn _slot() as *u8 {
+    let is i64 as i = _trail_count % TRAIL_N;
+    _trail_ms[i] = _now_ms() - _t0;
+    return cast(*u8, cast(i64, &_trail_txt) + i * TRAIL_W);
+}
+fn _done(n as i64) as void {
+    _trail_len[_trail_count % TRAIL_N] = n;
+    _trail_count = _trail_count + 1;
+}
+fn _cat(p as *u8, at0 as i64, s as *u8, n as i64) as i64 {
+    let is i64 as at with mut = at0;
+    let is i64 as k with mut = 0;
+    while (k < n && at < TRAIL_W) { p[at] = s[k]; at = at + 1; k = k + 1; }
+    return at;
+}
+fn _cat_dec(p as *u8, at0 as i64, v as i64) as i64 {
+    let is i64 as at with mut = at0;
+    let is [24]u8 as b;
+    let is i64 as i with mut = 24;
+    let is i64 as x with mut = v;
+    if (x < 0) { at = _cat(p, at, "-", 1); x = 0 - x; }
+    i = i - 1;
+    b[i] = cast(u8, 48 + x % 10);
+    x = x / 10;
+    while (x > 0) { i = i - 1; b[i] = cast(u8, 48 + x % 10); x = x / 10; }
+    return _cat(p, at, cast(*u8, cast(i64, &b) + i), 24 - i);
+}
+
+fn note(kind as *u8, s as *u8, n as i64) as void {
+    let is *u8 as p = _slot();
+    let is i64 as at with mut = _cat(p, 0, kind, _len(kind));
+    at = _cat(p, at, " ", 1);
+    at = _cat(p, at, s, n);
+    _done(at);
+}
+fn note_n(kind as *u8, v as i64) as void {
+    let is *u8 as p = _slot();
+    let is i64 as at with mut = _cat(p, 0, kind, _len(kind));
+    at = _cat(p, at, " ", 1);
+    at = _cat_dec(p, at, v);
+    _done(at);
+}
+fn note_xy(kind as *u8, x as f64, y as f64) as void {
+    let is *u8 as p = _slot();
+    let is i64 as at with mut = _cat(p, 0, kind, _len(kind));
+    at = _cat(p, at, " ", 1);
+    at = _cat_dec(p, at, cast(i64, x));
+    at = _cat(p, at, ",", 1);
+    at = _cat_dec(p, at, cast(i64, y));
+    _done(at);
+}
+
+fn set_page(u as *u8, n as i64) as void {
+    let is i64 as k with mut = 0;
+    while (k < n && k < 2047) { _page[k] = u[k]; k = k + 1; }
+    _page_n = k;
+}
+
+// --- Setting it up ---
+
+fn _append(dst as *u8, at0 as i64, s as *u8) as i64 {
+    let is i64 as at with mut = at0;
+    let is i64 as k with mut = 0;
+    while (s[k] != 0 && at < 1000) { dst[at] = s[k]; at = at + 1; k = k + 1; }
+    dst[at] = cast(u8, 0);
+    return at;
+}
+// mkdir -p, one / at a time.
+fn _mkdirs(p as *u8) as void {
+    let is i64 as i with mut = 1;
+    while (p[i] != 0) {
+        if (p[i] == 47) {
+            p[i] = cast(u8, 0);
+            syscall(83, p, 448);
+            p[i] = cast(u8, 47);
+        }
+        i = i + 1;
+    }
+    syscall(83, p, 448);
+}
+
+fn _restorer() as void with naked { asm("mov rax, 15\nsyscall\n"); }
+
+fn install() as void {
+    if (__target_is_linux == 0 || __target_is_x86_64 == 0) { return; }
+    if (env.getenv("CAUSTIC_NO_CRASH_HANDLER") != null) { return; }
+    _t0 = _now_ms();
+    let is i64 as at with mut = 0;
+    let is *u8 as xdg = env.getenv("XDG_STATE_HOME");
+    if (xdg != null && xdg[0] == 47) {
+        at = _append(cast(*u8, &_dir), 0, xdg);
+    } else {
+        let is *u8 as home = env.getenv("HOME");
+        if (home == null || home[0] != 47) { return; }
+        at = _append(cast(*u8, &_dir), 0, home);
+        at = _append(cast(*u8, &_dir), at, "/.local/state");
+    }
+    at = _append(cast(*u8, &_dir), at, "/caustic-browser/crashes");
+    _mkdirs(cast(*u8, &_dir));
+    let is i64 as n = syscall(89, "/proc/self/exe", &_exe, 4000);
+    if (n > 0) { _exe[n] = cast(u8, 0); }
+    let is [144]u8 as st;
+    if (syscall(4, &_exe, &st) == 0) {
+        _exe_size = *cast(*i64, cast(i64, &st) + 48);
+        _exe_mtime = *cast(*i64, cast(i64, &st) + 88);
+    }
+    // The code: the executable segment of the image at 0x400000.
+    let is *u8 as eh = cast(*u8, 4194304);
+    if (eh[0] == 127 && eh[1] == 69 && eh[2] == 76 && eh[3] == 70) {
+        let is i64 as phoff = *cast(*i64, 4194304 + 32);
+        let is i64 as phnum = cast(i64, *cast(*u16, 4194304 + 56));
+        let is i64 as k with mut = 0;
+        while (k < phnum) {
+            let is i64 as ph = 4194304 + phoff + k * 56;
+            let is i64 as kind = cast(i64, *cast(*u32, ph));
+            let is i64 as flags = cast(i64, *cast(*u32, ph + 4));
+            if (kind == 1 && (flags & 1) != 0 && _text_hi == 0) {
+                _text_lo = *cast(*i64, ph + 16);
+                _text_hi = _text_lo + *cast(*i64, ph + 40);
+            }
+            k = k + 1;
+        }
+    }
+    let is [3]i64 as ss;
+    ss[0] = cast(i64, &_altstack);
+    ss[1] = 0;
+    ss[2] = 65536;
+    syscall(131, &ss, 0);
+    // SA_SIGINFO | SA_ONSTACK | SA_RESTORER | SA_RESETHAND
+    let is [4]i64 as act;
+    act[0] = cast(i64, fn_ptr(_on_signal));
+    act[1] = 4 | 134217728 | 67108864 | 2147483648;
+    act[2] = cast(i64, fn_ptr(_restorer));
+    act[3] = 0;
+    syscall(13, 11, &act, 0, 8);
+    syscall(13, 7, &act, 0, 8);
+    syscall(13, 8, &act, 0, 8);
+    syscall(13, 4, &act, 0, 8);
+    _on = 1;
+}
+
+// --- Reading what is there when it happens ---
+
+fn _read_maps() as void {
+    let is i64 as fd = syscall(2, "/proc/self/maps", 0, 0);
+    if (fd < 0) { return; }
+    while (_maps_n < 262144) {
+        let is i64 as got = syscall(0, fd, cast(i64, &_maps) + _maps_n, 262144 - _maps_n);
+        if (got <= 0) { break; }
+        _maps_n = _maps_n + got;
+    }
+    syscall(3, fd);
+}
+fn _hexval(c as i64) as i64 {
+    if (c >= 48 && c <= 57) { return c - 48; }
+    if (c >= 97 && c <= 102) { return c - 87; }
+    return 0 - 1;
+}
+// The mapping that holds a, from /proc/self/maps: *lo and *hi, 0 when none.
+fn _range_of(a as i64, lo as *i64, hi as *i64) as i32 {
+    let is *u8 as m = cast(*u8, &_maps);
+    let is i64 as i with mut = 0;
+    while (i < _maps_n) {
+        let is i64 as x with mut = 0;
+        while (i < _maps_n && _hexval(cast(i64, m[i])) >= 0) { x = x * 16 + _hexval(cast(i64, m[i])); i = i + 1; }
+        i = i + 1;
+        let is i64 as y with mut = 0;
+        while (i < _maps_n && _hexval(cast(i64, m[i])) >= 0) { y = y * 16 + _hexval(cast(i64, m[i])); i = i + 1; }
+        if (a >= x && a < y) { *lo = x; *hi = y; return 1; }
+        while (i < _maps_n && m[i] != 10) { i = i + 1; }
+        i = i + 1;
+    }
+    *lo = 0;
+    *hi = 0;
+    return 0;
+}
+
+// <exe>.syms: "caustic-browser symbols <size of the executable>", then "<hex address> <hex
+// length> <name>" a line, by address. Taken only if written for this very executable.
+fn _load_syms() as void {
+    let is [4200]u8 as p;
+    let is i64 as k with mut = 0;
+    while (_exe[k] != 0) { p[k] = _exe[k]; k = k + 1; }
+    let is *u8 as ext = ".syms";
+    let is i64 as e with mut = 0;
+    while (e < 5) { p[k] = ext[e]; k = k + 1; e = e + 1; }
+    p[k] = cast(u8, 0);
+    let is i64 as fd = syscall(2, &p, 0, 0);
+    if (fd < 0) { return; }
+    let is [144]u8 as st;
+    syscall(5, fd, &st);
+    let is i64 as n = *cast(*i64, cast(i64, &st) + 48);
+    if (n <= 0) { syscall(3, fd); return; }
+    let is i64 as m = syscall(9, 0, n, 1, 2, fd, 0);
+    syscall(3, fd);
+    if (m < 0 && m > 0 - 4096) { return; }
+    let is *u8 as s = cast(*u8, m);
+    // The header's size, after its third space.
+    let is i64 as i with mut = 0;
+    let is i64 as spaces with mut = 0;
+    while (i < n && s[i] != 10 && spaces < 2) { if (s[i] == 32) { spaces = spaces + 1; } i = i + 1; }
+    let is i64 as size with mut = 0;
+    while (i < n && s[i] >= 48 && s[i] <= 57) { size = size * 10 + cast(i64, s[i]) - 48; i = i + 1; }
+    if (size != _exe_size) { return; }
+    _syms = s;
+    _syms_n = n;
+}
+// " in <name> +<offset>", from the symbol file; " after <name>" when pc is past its end,
+// in a function that has no name there; nothing without the file.
+fn _hexnum(s as *u8, i as *i64) as i64 {
+    let is i64 as v with mut = 0;
+    while (*i < _syms_n && _hexval(cast(i64, s[*i])) >= 0) { v = v * 16 + _hexval(cast(i64, s[*i])); *i = *i + 1; }
+    return v;
+}
+fn _name(fd as i64, pc as i64) as void {
+    if (_syms == null) { return; }
+    let is *u8 as s = _syms;
+    let is i64 as i with mut = 0;
+    while (i < _syms_n && s[i] != 10) { i = i + 1; }
+    i = i + 1;
+    let is i64 as best with mut = 0 - 1;
+    let is i64 as best_at with mut = 0;
+    let is i64 as best_len with mut = 0;
+    while (i < _syms_n) {
+        let is i64 as a = _hexnum(s, &i);
+        if (a > pc) { break; }
+        i = i + 1;
+        let is i64 as len = _hexnum(s, &i);
+        best = i + 1;
+        best_at = a;
+        best_len = len;
+        while (i < _syms_n && s[i] != 10) { i = i + 1; }
+        i = i + 1;
+    }
+    if (best < 0) { return; }
+    let is i64 as e with mut = best;
+    while (e < _syms_n && s[e] != 10) { e = e + 1; }
+    if (pc >= best_at + best_len) {
+        _puts(fd, " after ");
+        _put(fd, cast(*u8, cast(i64, s) + best), e - best);
+        return;
+    }
+    _puts(fd, " in ");
+    _put(fd, cast(*u8, cast(i64, s) + best), e - best);
+    _puts(fd, " +");
+    _hex(fd, pc - best_at);
+}
+
+// A word on the stack that is an address just after a call in our code.
+fn _after_call(w as i64) as i32 {
+    if (w < _text_lo + 8 || w >= _text_hi) { return 0; }
+    let is *u8 as p = cast(*u8, w - 7);   // p[7] is the byte at w
+    if (cast(i64, p[2]) == 232) { return 1; }                                // call rel32
+    if (cast(i64, p[5]) == 255 && (cast(i64, p[6]) & 56) == 16) { return 1; }   // call reg
+    if (cast(i64, p[4]) == 255 && (cast(i64, p[5]) & 56) == 16) { return 1; }   // call [reg+d8]
+    if (cast(i64, p[1]) == 255 && (cast(i64, p[2]) & 56) == 16) { return 1; }   // call [rip+d32]
+    if (cast(i64, p[0]) == 255 && (cast(i64, p[1]) & 56) == 16) { return 1; }   // call [reg+d32]
+    return 0;
+}
+
+fn _frame(fd as i64, n as i64, pc as i64) as void {
+    _puts(fd, "  #");
+    _dec(fd, n);
+    _puts(fd, "  ");
+    _hex(fd, pc);
+    // A return address is just past its call: name what is before it.
+    if (n == 0) { _name(fd, pc); } else { _name(fd, pc - 1); }
+    _puts(fd, "\n");
+}
+
+fn _describe(fd as i64, sig as i64, info as *u8, err as i64, rsp as i64) as void {
+    let is i64 as code = cast(i64, *cast(*i32, cast(i64, info) + 8));
+    let is i64 as addr = *cast(*i64, cast(i64, info) + 16);
+    if (sig == 11 || sig == 7) {
+        if (sig == 7) { _puts(fd, "SIGBUS: bus error"); }
+        else if (addr >= 0 && addr < 4096) { _puts(fd, "SIGSEGV: null pointer dereference"); }
+        else if (addr <= rsp + 4096 && addr >= rsp - 1048576) { _puts(fd, "SIGSEGV: stack overflow"); }
+        else { _puts(fd, "SIGSEGV: invalid memory access"); }
+        if ((err & 2) != 0) { _puts(fd, " (write to "); } else { _puts(fd, " (read of "); }
+        _hex(fd, addr);
+        _puts(fd, ")");
+        return;
+    }
+    if (sig == 8) {
+        if (code == 1) { _puts(fd, "SIGFPE: integer division by zero"); return; }
+        _puts(fd, "SIGFPE: arithmetic exception");
+        return;
+    }
+    if (sig == 4) { _puts(fd, "SIGILL: illegal instruction"); return; }
+    _puts(fd, "signal ");
+    _dec(fd, sig);
+}
+
+fn _on_signal(sig as i64, info as *u8, uc as *u8) as void {
+    if (_in_handler == 1) { return; }
+    _in_handler = 1;
+    // ucontext_t: gregs at 40. R8..R15 0-7, RDI 8, RSI 9, RBP 10, RBX 11, RDX 12, RAX 13,
+    // RCX 14, RSP 15, RIP 16, ERR 19.
+    let is *i64 as g = cast(*i64, cast(i64, uc) + 40);
+    let is i64 as rip = g[16];
+    let is i64 as rsp = g[15];
+    let is i64 as rbp = g[10];
+    _read_maps();
+    _load_syms();
+
+    // The file.
+    let is [1200]u8 as path;
+    let is i64 as k with mut = 0;
+    while (_dir[k] != 0) { path[k] = _dir[k]; k = k + 1; }
+    let is [24]u8 as nb;
+    let is *u8 as pre = "/crash-";
+    let is i64 as e with mut = 0;
+    while (e < 7) { path[k] = pre[e]; k = k + 1; e = e + 1; }
+    // seconds since 1970, then the pid
+    let is [2]i64 as now;
+    syscall(228, 0, &now);
+    let is i64 as part with mut = 0;
+    while (part < 2) {
+        let is i64 as v with mut = now[0];
+        if (part == 1) { v = syscall(39); }
+        let is i64 as i with mut = 24;
+        i = i - 1; nb[i] = cast(u8, 48 + v % 10); v = v / 10;
+        while (v > 0) { i = i - 1; nb[i] = cast(u8, 48 + v % 10); v = v / 10; }
+        while (i < 24) { path[k] = nb[i]; k = k + 1; i = i + 1; }
+        if (part == 0) { path[k] = cast(u8, 45); k = k + 1; }
+        part = part + 1;
+    }
+    let is *u8 as ext = ".txt";
+    e = 0;
+    while (e < 4) { path[k] = ext[e]; k = k + 1; e = e + 1; }
+    path[k] = cast(u8, 0);
+    let is i64 as fd with mut = syscall(2, &path, 193, 384);   // O_WRONLY|O_CREAT|O_EXCL, 0600
+    if (fd < 0) { fd = 2; }
+
+    _puts(fd, "caustic-browser crash\n\n");
+    _puts(fd, "what     ");
+    _describe(fd, sig, info, g[19], rsp);
+    _puts(fd, "\npage     ");
+    _put(fd, cast(*u8, &_page), _page_n);
+    _puts(fd, "\nwhen     ");
+    _dec(fd, now[0]);
+    _puts(fd, " (unix time), ");
+    _dec(fd, _now_ms() - _t0);
+    _puts(fd, " ms after start\nbinary   ");
+    _puts(fd, cast(*u8, &_exe));
+    _puts(fd, ", ");
+    _dec(fd, _exe_size);
+    _puts(fd, " bytes, mtime ");
+    _dec(fd, _exe_mtime);
+    _puts(fd, "\nsymbols  ");
+    if (_syms != null) { _puts(fd, "from the .syms beside it"); }
+    else { _puts(fd, "none for this build (caustic-mk build writes them)"); }
+
+    // The chain of frame pointers, each checked to be on the stack before it is read.
+    _puts(fd, "\n\nbacktrace\n");
+    _frame(fd, 0, rip);
+    let is i64 as slo with mut = 0;
+    let is i64 as shi with mut = 0;
+    _range_of(rsp, &slo, &shi);
+    let is i64 as fp with mut = rbp;
+    let is i64 as n with mut = 1;
+    while (n < 64 && shi != 0 && fp >= rsp && fp + 16 <= shi && (fp & 7) == 0) {
+        let is i64 as ret = *cast(*i64, fp + 8);
+        if (_after_call(ret) == 0) { break; }
+        _frame(fd, n, ret);
+        n = n + 1;
+        let is i64 as next = *cast(*i64, fp);
+        if (next <= fp) { break; }
+        fp = next;
+    }
+    // Functions without a frame pointer leave the chain short: every return address on
+    // the stack, which names those too.
+    _puts(fd, "\nreturn addresses on the stack, from the top\n");
+    let is i64 as w with mut = rsp;
+    let is i64 as found with mut = 0;
+    while (shi != 0 && w + 8 <= shi && w < rsp + 262144 && found < 48) {
+        let is i64 as v = *cast(*i64, w);
+        if (_after_call(v) == 1) {
+            _puts(fd, "  [rsp+");
+            _hex(fd, w - rsp);
+            _puts(fd, "]  ");
+            _hex(fd, v);
+            _name(fd, v - 1);
+            _puts(fd, "\n");
+            found = found + 1;
+        }
+        w = w + 8;
+    }
+
+    _puts(fd, "\nregisters\n");
+    let is *u8 as names = "r8 r9 r10r11r12r13r14r15rdirsirbprbxrdxraxrcxrsprip";
+    let is i64 as r with mut = 0;
+    while (r < 17) {
+        _puts(fd, "  ");
+        _put(fd, cast(*u8, cast(i64, names) + r * 3), 3);
+        _puts(fd, " ");
+        _hex(fd, g[r]);
+        if (r % 4 == 3) { _puts(fd, "\n"); }
+        r = r + 1;
+    }
+
+    _puts(fd, "\n\ntrail, oldest first (ms after start)\n");
+    let is i64 as first with mut = 0;
+    if (_trail_count > TRAIL_N) { first = _trail_count - TRAIL_N; }
+    let is i64 as q with mut = first;
+    while (q < _trail_count) {
+        let is i64 as s = q % TRAIL_N;
+        _puts(fd, "  ");
+        _dec(fd, _trail_ms[s]);
+        _puts(fd, "  ");
+        _put(fd, cast(*u8, cast(i64, &_trail_txt) + s * TRAIL_W), _trail_len[s]);
+        _puts(fd, "\n");
+        q = q + 1;
+    }
+
+    _puts(fd, "\nmaps\n");
+    _put(fd, cast(*u8, &_maps), _maps_n);
+    if (fd != 2) {
+        syscall(3, fd);
+        _puts(2, "\ncaustic-browser crashed: ");
+        _describe(2, sig, info, g[19], rsp);
+        _puts(2, "\n  at ");
+        _hex(2, rip);
+        _name(2, rip);
+        _puts(2, "\n  report: ");
+        _puts(2, cast(*u8, &path));
+        _puts(2, "\n");
+    }
+}
+
+// --- For checking that all of the above works ---
+
+fn _test_read(p as *i64) as i64 { return *p + 1; }
+fn _test_deeper(p as *i64) as i64 { return _test_read(p) * 3; }
+// browser --crash-test: a null pointer read two calls down, with a trail behind it.
+fn test() as i64 {
+    set_page("crash-test:", 11);
+    note("nav", "crash-test:", 11);
+    note_xy("click", 120.0, 48.5);
+    note_n("js ms", 12);
+    return _test_deeper(cast(*i64, 0));
+}
