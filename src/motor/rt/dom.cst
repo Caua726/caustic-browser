@@ -1261,7 +1261,39 @@ fn n_create_comment(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64)
     return wrap(call(hc(H_COMMENT), cast(i64, s.bytes), s.len));
 }
 fn n_create_fragment(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 { return wrap(call(hc(H_FRAGMENT))); }
+// A DOMException of this name, as a script would make it: code and all.
+fn dom_throw(name as *u8, msg as *u8) as i64 {
+    let is i64 as ctor = rt_global_or_undef(lit("DOMException"));
+    if (ctor == UNDEF) { return rt_error("Error", msg); }
+    rt_argc = 2;
+    ex.throw(rt_new(ctor, str_new(cast(i64, msg), cstrlen(msg)), str_new(cast(i64, name), cstrlen(name)), UNDEF, UNDEF));
+    return 0;
+}
+// Whether node may go into parent before child (0 for at the end), as the DOM standard's
+// "ensure pre-insertion validity" has it; throws when not. replacing: child is what goes.
+fn pre_insert(parent as i64, node as i64, child as i64, replacing as i64) as void {
+    let is i64 as pk = call(hc(H_KIND), parent);
+    if (pk != 1 && pk != 9 && pk != 11) { dom_throw("HierarchyRequestError", "The parent cannot have children."); }
+    let is i64 as x with mut = parent;
+    while (x != 0) {
+        if (x == node) { dom_throw("HierarchyRequestError", "The new child is an ancestor of the parent."); }
+        x = call(hc(H_PARENT), x);
+    }
+    if (child != 0 && call(hc(H_PARENT), child) != parent) { dom_throw("NotFoundError", "The node before which the new node is to be inserted is not a child of this node."); }
+    let is i64 as nk = call(hc(H_KIND), node);
+    if (nk != 1 && nk != 3 && nk != 4 && nk != 7 && nk != 8 && nk != 10 && nk != 11) { dom_throw("HierarchyRequestError", "Nodes of this type cannot be inserted."); }
+    if ((nk == 3 && pk == 9) || (nk == 10 && pk != 9)) { dom_throw("HierarchyRequestError", "Nodes of this type cannot be inserted here."); }
+    if (pk == 9 && nk == 1) {
+        // One element in a document.
+        let is i64 as c with mut = call(hc(H_LINK), parent, 0);
+        while (c != 0) {
+            if (call(hc(H_KIND), c) == 1 && c != node && (replacing == 0 || c != child)) { dom_throw("HierarchyRequestError", "Only one element on document allowed."); }
+            c = call(hc(H_LINK), c, 2);
+        }
+    }
+}
 fn n_append(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    pre_insert(node_of(t), node_of(a), 0, 0);
     if (mut_watch == 1) {
         let is i64 as ns = watch_before(0, t, a, NULLV);
         call(hc(H_APPEND), node_of(t), node_of(a));
@@ -1274,6 +1306,7 @@ fn n_append(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 
 fn n_insert_before(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
     let is i64 as ref with mut = 0;
     if (b != NULLV && b != UNDEF) { ref = node_of(b); }
+    pre_insert(node_of(t), node_of(a), ref, 0);
     if (mut_watch == 1) {
         let is i64 as ns = watch_before(0, t, a, b);
         call(hc(H_INSERT), node_of(t), node_of(a), ref);
@@ -1295,6 +1328,7 @@ fn n_remove_child(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) a
     return a;
 }
 fn n_replace_child(e as *i64, t as i64, a as i64, b as i64, c as i64, d as i64) as i64 {
+    pre_insert(node_of(t), node_of(a), node_of(b), 1);
     if (mut_watch == 1) {
         let is i64 as ns = watch_before(2, t, a, b);
         call(hc(H_INSERT), node_of(t), node_of(a), node_of(b));

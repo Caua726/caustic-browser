@@ -2023,8 +2023,25 @@ fn _only_async(p as *Page) as i64 {
     }
     return 1;
 }
+// Whether an element has a handler written in HTML (onclick="..."), which needs scripting even
+// with no <script>: the engine makes it a function.
+fn _has_handlers(p as *Page) as i64 {
+    let is *dom.Node as root = p.doc.node;
+    if (root == null) { return 0; }
+    let is *dom.Node as x with mut = _next_element(root, root);
+    while (x != null) {
+        let is i64 as i with mut = 0;
+        while (i < x.nattr) {
+            let is *dom.Attr as a = dom.attr_at(x, i);
+            if (a.name_len > 2 && (a.name[0] == 111 || a.name[0] == 79) && (a.name[1] == 110 || a.name[1] == 78)) { return 1; }
+            i = i + 1;
+        }
+        x = _next_element(root, x);
+    }
+    return 0;
+}
 fn _run_scripts(p as *Page) as void {
-    if (p.scripts_first == null) { return; }
+    if (p.scripts_first == null && _has_handlers(p) == 0) { return; }
     _js_mark_sheets(p);
     p.units_first = cast(*RunUnit, 0);
     p.units_last = cast(*RunUnit, 0);
@@ -2044,7 +2061,10 @@ fn _all_in(p as *Page) as void {
     if (p.sheets_out != 0) { return; }
     // Nothing of it to show yet.
     if (p.doc_open == 1 && p.loaded == 0 && _doc_has_body(p) == 0) { return; }
-    if (p.scripts_first == null && p.doc_open == 0) { p.scripts_ran = 1; }
+    if (p.scripts_first == null && p.doc_open == 0 && p.scripts_ran == 0) {
+        // No <script>, but handlers written in HTML still need the engine to be functions.
+        if (_has_handlers(p) == 1) { p.scripts_wait = 1; } else { p.scripts_ran = 1; }
+    }
     if (p.loaded == 0) { _sheets_in(p); }
     // As soon as the first is here: the rest run in their order as they come (__runScriptSlot).
     if (p.scripts_ran == 0 && p.scripts_first != null && ((p.scripts_out == 0 && p.doc_open == 0) || (style.slow() == 0 && _any_ready(p) == 1))) { p.scripts_wait = 1; }
