@@ -116,6 +116,7 @@ OWN = [
     ("outline-style", 0, "auto " + BSTYLE, "none"),
     ("outline-color", COLOR, "", "currentcolor"),
     ("outline-offset", LEN, "", 0),
+    ("background-attachment", 0, "scroll fixed local", "scroll"),
 ]
 
 INHERITED = [
@@ -150,6 +151,7 @@ INHERITED = [
     ("word-break", 0, "normal break-all keep-all break-word", "normal"),
     ("overflow-wrap", 0, "normal break-word anywhere", "normal"),
     ("-x-decorations", INT, "", 0),
+    ("font-variant-caps", 0, "normal small-caps", "normal"),
 ]
 
 # Everything else the code names, or that shorthands set.

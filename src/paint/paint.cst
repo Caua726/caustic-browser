@@ -660,8 +660,14 @@ fn _tiles(p as *Painter, b as *bx.Box, im as *dl.Image, x as f64, y as f64, w as
         if (has_w == 0 && has_h == 1) { iw = ow * ih / oh; }
     }
     if (iw <= 0.0 || ih <= 0.0) { return; }
-    let is f64 as px = s.f[first + 1] + s.p[first + 1] * (w - iw) / 100.0;
-    let is f64 as py = s.f[first + 2] + s.p[first + 2] * (h - ih) / 100.0;
+    let is f64 as px with mut = s.f[first + 1] + s.p[first + 1] * (w - iw) / 100.0;
+    let is f64 as py with mut = s.f[first + 2] + s.p[first + 2] * (h - ih) / 100.0;
+    // Fixed: placed in the window, not in the box, as far as the page's top left is the
+    // window's. Two fixed ones line up with each other wherever their boxes are.
+    if (first == pr.P_BACKGROUND_REPEAT && s.i[pr.P_BACKGROUND_ATTACHMENT] == pr.K_FIXED) {
+        px = s.f[first + 1] + s.p[first + 1] * (p.c.vw - iw) / 100.0 - x;
+        py = s.f[first + 2] + s.p[first + 2] * (p.c.vh - ih) / 100.0 - y;
+    }
     let is i64 as rep = s.i[first];
     let is i64 as rep_x = cast(i64, rep == pr.K_REPEAT || rep == pr.K_REPEAT_X || rep == pr.K_SPACE || rep == pr.K_ROUND);
     let is i64 as rep_y = cast(i64, rep == pr.K_REPEAT || rep == pr.K_REPEAT_Y || rep == pr.K_SPACE || rep == pr.K_ROUND);
@@ -1037,6 +1043,26 @@ fn _side(p as *Painter, x as f64, y as f64, w as f64, h as f64, kind as i64, col
     }
 }
 
+// Whether two sides that meet at a corner are both there, plain, and of other colours: then
+// the corner is split on its diagonal. Sides drawn with a pattern keep their own drawing.
+fn _corners_differ(b as *bx.Box) as i64 {
+    let is *pr.Values as s = &b.st.v;
+    let is i64 as k with mut = 0;
+    while (k < 4) {
+        let is i64 as st = s.i[pr.P_BORDER_TOP_STYLE + k];
+        if (b.b[k] > 0.0 && st != pr.K_SOLID && st != pr.K_INSET && st != pr.K_OUTSET) { return 0; }
+        k = k + 1;
+    }
+    k = 0;
+    while (k < 4) {
+        let is i64 as n = (k + 1) % 4;
+        if (b.b[k] > 0.0 && b.b[n] > 0.0 && _shade(s.i[pr.P_BORDER_TOP_COLOR + k], s.i[pr.P_BORDER_TOP_STYLE + k], k)
+            != _shade(s.i[pr.P_BORDER_TOP_COLOR + n], s.i[pr.P_BORDER_TOP_STYLE + n], n)) { return 1; }
+        k = k + 1;
+    }
+    return 0;
+}
+
 fn _border(p as *Painter, b as *bx.Box, x as f64, y as f64, w as f64, h as f64, alpha as f64) as void {
     let is *pr.Values as s = &b.st.v;
     let is f64 as tw = b.b[bx.TOP];
@@ -1064,6 +1090,23 @@ fn _border(p as *Painter, b as *bx.Box, x as f64, y as f64, w as f64, h as f64, 
         if (c != null) {
             c.fixed = p.fixed;
             _radii(b, c, w, h);
+            let is i64 as k with mut = 0;
+            while (k < 4) {
+                dl.ring_set(c, k, b.b[k], _shade(s.i[pr.P_BORDER_TOP_COLOR + k], s.i[pr.P_BORDER_TOP_STYLE + k], k));
+                k = k + 1;
+            }
+        }
+        return;
+    }
+    // Sides of different colours meet on the diagonal of their corner, as CSS draws them.
+    if (_corners_differ(b) == 1) {
+        let is *dl.Cmd as c = dl.ring(p.l, x, y, w, h, alpha);
+        if (c != null) {
+            c.fixed = p.fixed;
+            c.radius = 0.0;
+            c.r2 = 0.0;
+            c.r3 = 0.0;
+            c.r4 = 0.0;
             let is i64 as k with mut = 0;
             while (k < 4) {
                 dl.ring_set(c, k, b.b[k], _shade(s.i[pr.P_BORDER_TOP_COLOR + k], s.i[pr.P_BORDER_TOP_STYLE + k], k));

@@ -98,6 +98,40 @@ fn decode(data as *u8, len as i64, im as *dl.Image) as i64 {
     unlock();
     return r;
 }
+// A PNG of grey or RGB with a tRNS chunk: the one colour that is transparent, as 16-bit
+// samples into key (one for grey, three for RGB); 0 when it has none. caustic-image reads tRNS
+// only for a palette.
+fn _png_key(data as *u8, len as i64, key as *i64) as i64 {
+    if (len < 33 || data[0] != 137 || data[1] != 80 || data[2] != 78 || data[3] != 71) { return 0; }
+    let is i64 as ct = cast(i64, data[25]);
+    if (ct != 0 && ct != 2) { return 0; }
+    let is i64 as at with mut = 8;
+    while (at + 12 <= len) {
+        let is i64 as n = (cast(i64, data[at]) << 24) | (cast(i64, data[at + 1]) << 16) | (cast(i64, data[at + 2]) << 8) | cast(i64, data[at + 3]);
+        let is *u8 as t = cast(*u8, cast(i64, data) + at + 4);
+        let is *u8 as d = cast(*u8, cast(i64, data) + at + 8);
+        if (n < 0 || at + 12 + n > len) { return 0; }
+        if (t[0] == 73 && t[1] == 68 && t[2] == 65 && t[3] == 84) { return 0; }   // IDAT: none before it
+        if (t[0] == 116 && t[1] == 82 && t[2] == 78 && t[3] == 83) {               // tRNS
+            let is i64 as want with mut = 2;
+            if (ct == 2) { want = 6; }
+            if (n < want) { return 0; }
+            let is i64 as k with mut = 0;
+            while (k * 2 < want) {
+                key[k] = (cast(i64, d[k * 2]) << 8) | cast(i64, d[k * 2 + 1]);
+                k = k + 1;
+            }
+            return 1;
+        }
+        at = at + 12 + n;
+    }
+    return 0;
+}
+fn _sample(s as *u8, i as i64, step as i64) as i64 {
+    if (step == 2) { return (cast(i64, s[i * 2 + 1]) << 8) | cast(i64, s[i * 2]); }
+    return cast(i64, s[i]);
+}
+
 fn _decode(data as *u8, len as i64, im as *dl.Image) as i64 {
     if (_decode_moving(data, len, im) == 1) { return 1; }
     _still(im);
@@ -126,6 +160,8 @@ fn _decode(data as *u8, len as i64, im as *dl.Image) as i64 {
         cimg.image_free(&src);
         return 0;
     }
+    let is [3]i64 as key with mut;
+    let is i64 as keyed = cast(i64, (chans == 1 || chans == 3) && _png_key(data, len, cast(*i64, &key)) == 1);
     let is i64 as hi = step - 1;
     let is i64 as y with mut = 0;
     while (y < h) {
@@ -146,6 +182,10 @@ fn _decode(data as *u8, len as i64, im as *dl.Image) as i64 {
             if (chans == 4) { dst[x * 4 + 3] = s[step * 3 + hi]; }
             else if (chans == 2) { dst[x * 4 + 3] = s[step + hi]; }
             else { dst[x * 4 + 3] = cast(u8, 255); }
+            if (keyed == 1 && _sample(s, 0, step) == key[0] &&
+                (chans == 1 || (_sample(s, 1, step) == key[1] && _sample(s, 2, step) == key[2]))) {
+                dst[x * 4 + 3] = cast(u8, 0);
+            }
             x = x + 1;
         }
         y = y + 1;
