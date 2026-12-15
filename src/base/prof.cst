@@ -1,0 +1,245 @@
+// Where the time goes, for whoever asks with CAUSTIC_PROF=<seconds>: the instruction running is
+// noted every millisecond of CPU, and after that many seconds, at a moment it is safe to (the end
+// of a call into a page's scripts), what was noted goes to build/prof.txt as functions, the ones
+// seen most first. Names come from the executable's .syms and from the exports of the images the
+// scripts were compiled to. Nothing of this runs without the variable.
+use "std/env.cst" as env;
+
+let is i64 as CAP with imut = 4194304;
+let is *i64 as _pcs with mut = cast(*i64, 0);
+let is i64 as _n with mut = 0;
+let is i64 as _on with mut = 0;
+let is i64 as _due_ms with mut = 0;
+let is i64 as _written with mut = 0;
+
+// The images scripts run from: base, size, file, offset and count of its exports.
+let is [320]i64 as _im with mut;
+let is i64 as _im_n with mut = 0;
+
+fn _now_ms() as i64 {
+    let is [2]i64 as ts;
+    syscall(228, 1, &ts);
+    return ts[0] * 1000 + ts[1] / 1000000;
+}
+fn _restorer() as void with naked { asm("mov rax, 15\nsyscall\n"); }
+fn _on_prof(sig as i64, info as *u8, uc as *u8) as void {
+    if (_n >= CAP) { return; }
+    // ucontext_t: gregs at 40, RIP the 17th.
+    _pcs[_n] = *cast(*i64, cast(i64, uc) + 40 + 16 * 8);
+    _n = _n + 1;
+}
+fn start() as void {
+    if (__target_is_linux == 0 || __target_is_x86_64 == 0) { return; }
+    let is *u8 as v = env.getenv("CAUSTIC_PROF");
+    if (v == null) { return; }
+    let is i64 as secs with mut = 0;
+    let is i64 as i with mut = 0;
+    while (v[i] >= 48 && v[i] <= 57) { secs = secs * 10 + cast(i64, v[i]) - 48; i = i + 1; }
+    if (secs <= 0) { secs = 30; }
+    let is i64 as m = syscall(9, 0, CAP * 8, 3, 34, -1, 0);
+    if (m <= 0) { return; }
+    _pcs = cast(*i64, m);
+    _due_ms = _now_ms() + secs * 1000;
+    // SIGPROF: SA_SIGINFO | SA_RESTORER | SA_RESTART.
+    let is [4]i64 as act;
+    act[0] = cast(i64, fn_ptr(_on_prof));
+    act[1] = 4 | 67108864 | 268435456;
+    act[2] = cast(i64, fn_ptr(_restorer));
+    act[3] = 0;
+    syscall(13, 27, &act, 0, 8);
+    // ITIMER_PROF, every millisecond of CPU.
+    let is [4]i64 as it;
+    it[0] = 0; it[1] = 1000; it[2] = 0; it[3] = 1000;
+    syscall(38, 2, &it, 0);
+    _on = 1;
+}
+fn add_image(base as i64, size as i64, file as *u8, eoff as i64, ecount as i64) as void {
+    if (_on == 0 || _im_n >= 64) { return; }
+    let is i64 as k = _im_n * 5;
+    _im[k] = base; _im[k + 1] = size; _im[k + 2] = cast(i64, file); _im[k + 3] = eoff; _im[k + 4] = ecount;
+    _im_n = _im_n + 1;
+}
+
+// ── Writing it out ──
+let is [65536]u8 as _out with mut;
+let is i64 as _out_n with mut = 0;
+let is i64 as _fd with mut = 0 - 1;
+fn _flush() as void { if (_fd >= 0 && _out_n > 0) { syscall(1, _fd, &_out, _out_n); } _out_n = 0; }
+fn _put(s as *u8, n as i64) as void {
+    let is i64 as i with mut = 0;
+    while (i < n) { if (_out_n >= 65000) { _flush(); } _out[_out_n] = s[i]; _out_n = _out_n + 1; i = i + 1; }
+}
+fn _puts(s as *u8) as void { let is i64 as n with mut = 0; while (s[n] != 0) { n = n + 1; } _put(s, n); }
+fn _dec(v as i64) as void {
+    let is [24]u8 as d;
+    let is i64 as n with mut = 24;
+    let is i64 as x with mut = v;
+    if (x == 0) { n = n - 1; d[n] = cast(u8, 48); }
+    while (x > 0) { n = n - 1; d[n] = cast(u8, 48 + x % 10); x = x / 10; }
+    _put(cast(*u8, cast(i64, &d) + n), 24 - n);
+}
+fn _u32(p as *u8, off as i64) as i64 {
+    return cast(i64, p[off]) + (cast(i64, p[off + 1]) << 8) + (cast(i64, p[off + 2]) << 16) + (cast(i64, p[off + 3]) << 24);
+}
+fn _u64(p as *u8, off as i64) as i64 { return _u32(p, off) + (_u32(p, off + 4) << 32); }
+
+// The executable's names: "hexaddr hexlen name (module)" a line, in order of address.
+let is *u8 as _syms with mut = cast(*u8, 0);
+let is i64 as _syms_n with mut = 0;
+fn _load_syms() as void {
+    let is [4200]u8 as p;
+    let is i64 as n = syscall(89, "/proc/self/exe", &p, 4090);
+    if (n <= 0) { return; }
+    let is *u8 as ext = ".syms";
+    let is i64 as e with mut = 0;
+    while (e < 6) { p[n + e] = ext[e]; e = e + 1; }
+    let is i64 as fd = syscall(2, &p, 0, 0);
+    if (fd < 0) { return; }
+    let is i64 as size = syscall(8, fd, 0, 2);
+    let is i64 as m = syscall(9, 0, size, 1, 2, fd, 0);
+    syscall(3, fd);
+    if (m <= 0) { return; }
+    _syms = cast(*u8, m);
+    _syms_n = size;
+}
+fn _hv(c as i64) as i64 {
+    if (c >= 48 && c <= 57) { return c - 48; }
+    if (c >= 97 && c <= 102) { return c - 87; }
+    return 0 - 1;
+}
+// Where the function holding pc starts, and its name (at *name, *name_n).
+fn _exe_fn(pc as i64, name as *i64, name_n as *i64) as i64 {
+    if (_syms == null) { return 0 - 1; }
+    let is *u8 as s = _syms;
+    let is i64 as i with mut = 0;
+    while (i < _syms_n && s[i] != 10) { i = i + 1; }
+    i = i + 1;
+    let is i64 as best with mut = 0 - 1;
+    while (i < _syms_n) {
+        let is i64 as a with mut = 0;
+        while (i < _syms_n && _hv(cast(i64, s[i])) >= 0) { a = a * 16 + _hv(cast(i64, s[i])); i = i + 1; }
+        if (a > pc) { break; }
+        i = i + 1;
+        while (i < _syms_n && s[i] != 32) { i = i + 1; }
+        i = i + 1;
+        let is i64 as st = i;
+        while (i < _syms_n && s[i] != 10) { i = i + 1; }
+        best = a;
+        *name = cast(i64, s) + st;
+        *name_n = i - st;
+        i = i + 1;
+    }
+    return best;
+}
+// The same in an image: the export at or below pc.
+fn _img_fn(pc as i64, name as *i64, name_n as *i64) as i64 {
+    let is i64 as j with mut = 0;
+    while (j < _im_n) {
+        let is i64 as k = j * 5;
+        let is i64 as base = _im[k];
+        if (pc >= base && pc < base + _im[k + 1]) {
+            let is *u8 as f = cast(*u8, _im[k + 2]);
+            // A file let go of since has nothing to say.
+            if (syscall(26, cast(i64, f) & (0 - 4096), 4096, 1) != 0) { return 0 - 1; }
+            let is i64 as best with mut = 0 - 1;
+            let is i64 as i with mut = 0;
+            while (i < _im[k + 4]) {
+                let is i64 as eo = _im[k + 3] + i * 12;
+                let is i64 as at = base + _u64(f, eo + 4);
+                if (at <= pc && at > best) {
+                    best = at;
+                    let is *u8 as nm = cast(*u8, cast(i64, f) + _u32(f, eo));
+                    let is i64 as l with mut = 0;
+                    while (nm[l] != 0) { l = l + 1; }
+                    *name = cast(i64, nm);
+                    *name_n = l;
+                }
+                i = i + 1;
+            }
+            return best;
+        }
+        j = j + 1;
+    }
+    return 0 - 1;
+}
+fn _sort(a as *i64, n as i64) as void {
+    // Heapsort: no room to ask for, and n is a few million at most.
+    let is i64 as start with mut = n / 2;
+    let is i64 as end with mut = n;
+    while (end > 1) {
+        if (start > 0) { start = start - 1; }
+        else { end = end - 1; let is i64 as t = a[end]; a[end] = a[0]; a[0] = t; }
+        let is i64 as r with mut = start;
+        while (r * 2 + 1 < end) {
+            let is i64 as c with mut = r * 2 + 1;
+            if (c + 1 < end && a[c + 1] > a[c]) { c = c + 1; }
+            if (a[r] < a[c]) { let is i64 as t2 = a[r]; a[r] = a[c]; a[c] = t2; r = c; } else { break; }
+        }
+    }
+}
+// At a safe moment: once the time asked for has passed, the report.
+fn maybe_write() as void {
+    if (_on == 0 || _written == 1 || _now_ms() < _due_ms) { return; }
+    _written = 1;
+    let is [4]i64 as off;
+    off[0] = 0; off[1] = 0; off[2] = 0; off[3] = 0;
+    syscall(38, 2, &off, 0);
+    let is i64 as n = _n;
+    _load_syms();
+    // Each sample becomes the start of its function, so that sorting brings each together.
+    let is i64 as i with mut = 0;
+    let is i64 as nm with mut = 0;
+    let is i64 as nn with mut = 0;
+    while (i < n) {
+        let is i64 as pc = _pcs[i];
+        let is i64 as f with mut = _img_fn(pc, &nm, &nn);
+        if (f < 0) { f = _exe_fn(pc, &nm, &nn); }
+        if (f < 0) { f = pc & (0 - 4096); }
+        _pcs[i] = f;
+        i = i + 1;
+    }
+    _sort(_pcs, n);
+    // The counts: [start, count] pairs, apart from the samples.
+    let is *i64 as pr = cast(*i64, syscall(9, 0, n * 16 + 16, 3, 34, -1, 0));
+    if (cast(i64, pr) <= 0) { return; }
+    let is i64 as m with mut = 0;
+    i = 0;
+    while (i < n) {
+        let is i64 as j with mut = i;
+        while (j < n && _pcs[j] == _pcs[i]) { j = j + 1; }
+        pr[m * 2] = _pcs[i];
+        pr[m * 2 + 1] = j - i;
+        m = m + 1;
+        i = j;
+    }
+    _fd = syscall(2, "build/prof.txt", 577, 420);
+    _puts("samples ");
+    _dec(n);
+    _puts(" (one a millisecond of CPU)\n");
+    // The 80 most seen, by taking the largest left each time.
+    let is i64 as shown with mut = 0;
+    while (shown < 80) {
+        let is i64 as bi with mut = 0 - 1;
+        let is i64 as k with mut = 0;
+        while (k < m) { if (pr[k * 2 + 1] > 0 && (bi < 0 || pr[k * 2 + 1] > pr[bi * 2 + 1])) { bi = k; } k = k + 1; }
+        if (bi < 0) { break; }
+        let is i64 as c = pr[bi * 2 + 1];
+        _dec(c);
+        _puts("  ");
+        _dec(c * 1000 / n / 10);
+        _puts(".");
+        _dec(c * 1000 / n % 10);
+        _puts("%  ");
+        let is i64 as at = pr[bi * 2];
+        nm = 0;
+        nn = 0;
+        if (_img_fn(at, &nm, &nn) < 0) { _exe_fn(at, &nm, &nn); }
+        if (nn > 0) { _put(cast(*u8, nm), nn); } else { _puts("?"); }
+        _puts("\n");
+        pr[bi * 2 + 1] = 0;
+        shown = shown + 1;
+    }
+    _flush();
+    syscall(3, _fd);
+    _fd = 0 - 1;
+}

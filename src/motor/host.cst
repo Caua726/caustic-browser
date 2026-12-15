@@ -3,6 +3,7 @@
 // these functions, which do what it asks to the document.
 use "../media/player.cst" as mediaplayer;
 use "../base/crash.cst" as crash;
+use "../base/prof.cst" as prof;
 use "../dom/shadow.cst" as shadow;
 use "../paint/canvas2d.cst" as canvas2d;
 use "../paint/display_list.cst" as dl;
@@ -1078,6 +1079,30 @@ fn _reserved() as i64 {
 }
 // A compile runs in a process of its own: what it takes goes back when it is done, and if it
 // runs out of room or falls over, only the script it was for is lost.
+// In a process of its own: the page's scripts translated and compiled into out. 0 when made.
+fn _translate_compile(bundle as *u8, prelude as *u8, pn as i64, source as *u8, n as i64, rt as *u8, rn as i64, opt as *u8, out as *u8) as i64 {
+    let is *u8 as all = cast(*u8, syscall(9, 0, pn + n + 1, 3, 34, -1, 0));
+    let is i64 as i with mut = 0;
+    while (i < pn) { all[i] = prelude[i]; i = i + 1; }
+    i = 0;
+    while (i < n) { all[pn + i] = source[i]; i = i + 1; }
+    let is i64 as gn with mut = 0;
+    jsc.keep_src = 1;
+    jsc.src_from = pn;
+    let is *u8 as gtext = jsc.translate(all, pn + n, &gn);
+    if (cast(i64, gtext) == 0) {
+        io.write_str(2, "js: not run: ");
+        io.write_str(2, jsc.last_error());
+        io.write_str(2, "\n");
+        return 3;
+    }
+    let is *u8 as text = cast(*u8, syscall(9, 0, rn + gn + 1, 3, 34, -1, 0));
+    i = 0;
+    while (i < rn) { text[i] = rt[i]; i = i + 1; }
+    i = 0;
+    while (i < gn) { text[rn + i] = gtext[i]; i = i + 1; }
+    return cast(i64, _compile_here(bundle, text, rn + gn, opt, out, cast(*u8, 0)));
+}
 fn _compile(bundle as *u8, text as *u8, n as i64, opt as *u8, out as *u8, link_to as *u8) as i32 {
     let is i64 as pid = _compile_start(bundle, text, n, opt, out, link_to);
     if (pid < 0) { return _compile_here(bundle, text, n, opt, out, link_to); }
@@ -1255,6 +1280,7 @@ fn _page_load(path as *u8) as *LoadedPage {
         fi = fi + 1;
     }
     if (cast(i64, f) <= 0 || image.open_in(f, size, &lp.im, cast(*i64, &lp.room)) == 0) { return cast(*LoadedPage, 0); }
+    prof.add_image(lp.im.base, lp.im.size, f, lp.im.eoff, lp.im.ecount);
     lp.fsize = size;
     lp.used = 1;
     lp.dying = 0;
@@ -1921,6 +1947,7 @@ let is i64 as _ahead_only with mut = 0;
 let is i64 as _ahead_started with mut = 0;
 let is i64 as _ahead_found with mut = 0;
 fn ahead_started() as i64 { return _ahead_started; }
+fn prof_point() as void { prof.maybe_write(); }
 // How far the compilations running ahead have got, in thousandths: those ended of those started
 // since all were last idle. -1 when none is running.
 let is i64 as _ahead_batch with mut = 0;
@@ -2464,6 +2491,39 @@ fn run(d as *dom.Document, source as *u8, n as i64) as i64 {
     }
     _cat(cast(*u8, &lib), a, ".csl");
     let is i64 as have = syscall(21, &lib, 4);
+    // Not waited for: translating and compiling both in a process of its own, the window going on.
+    if (have != 0 && async == 1) {
+        _pend_settle();
+        if (_pend_pid == 0) {
+            _cache_trim(cast(*u8, &cache));
+            let is [700]u8 as atmp;
+            let is i64 as aa with mut = _cat(cast(*u8, &atmp), 0, cast(*u8, &lib));
+            aa = _cat(cast(*u8, &atmp), aa, ".building-");
+            aa = _itoa(cast(*u8, &atmp), aa, syscall(39));
+            let is i64 as pid = syscall(57);
+            if (pid == 0) {
+                let is [2]i64 as room;
+                room[0] = _reserved() + COMPILE_ROOM;
+                room[1] = room[0];
+                syscall(160, 9, cast(i64, &room));
+                syscall(231, _translate_compile(bundle, prelude, pn, source, n, rt, rn, opt, cast(*u8, &atmp)));
+            }
+            if (pid > 0) {
+                _speed_read();
+                _pend_pid = pid;
+                _pend_t0 = _now_us();
+                // What the compiler is given is about the text with the runtime before it.
+                _pend_bytes = (n + pn) * 6 + rn;
+                let is i64 as k with mut = 0;
+                while (atmp[k] != 0 && k < 699) { _pend_tmp[k] = atmp[k]; k = k + 1; }
+                _pend_tmp[k] = cast(u8, 0);
+                k = 0;
+                while (lib[k] != 0 && k < 639) { _pend_lib[k] = lib[k]; k = k + 1; }
+                _pend_lib[k] = cast(u8, 0);
+                return 0 - 1;
+            }
+        }
+    }
     if (have != 0) {
         // Only what is about to be written can take the cache over its limit.
         _cache_trim(cast(*u8, &cache));
