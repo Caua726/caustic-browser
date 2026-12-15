@@ -161,12 +161,29 @@ fn read_escape(b as *u8, n0 as i64) as i64 {
 }
 let is [40]*u8 as puncts with mut;
 let is i64 as puncts_ready with mut = 0;
+let is [1024]i64 as pfirst with mut;
+let is [128]i64 as pfirst_n with mut;
+let is *u8 as one_char with mut = cast(*u8, 0);
 fn init_puncts() as void {
     puncts[0] = ">>>="; puncts[1] = "..."; puncts[2] = "==="; puncts[3] = "!=="; puncts[4] = ">>>"; puncts[5] = "<<="; puncts[6] = ">>="; puncts[7] = "**=";
     puncts[8] = "=>"; puncts[9] = "=="; puncts[10] = "!="; puncts[11] = "<="; puncts[12] = ">="; puncts[13] = "&&="; puncts[14] = "||="; puncts[15] = "??=";
     puncts[16] = "&&"; puncts[17] = "||"; puncts[18] = "??"; puncts[19] = "**";
     puncts[20] = "?."; puncts[21] = "++"; puncts[22] = "--"; puncts[23] = "+="; puncts[24] = "-="; puncts[25] = "*="; puncts[26] = "/="; puncts[27] = "%=";
     puncts[28] = "&="; puncts[29] = "|="; puncts[30] = "^="; puncts[31] = "<<"; puncts[32] = ">>"; puncts[33] = cast(*u8, 0);
+    // By first character, in the same order; and each character as a string of its own, made
+    // once for the life of the process.
+    let is i64 as c with mut = 0;
+    while (c < 128) { pfirst_n[c] = 0; c = c + 1; }
+    let is i64 as i with mut = 0;
+    while (cast(i64, puncts[i]) != 0) {
+        let is *u8 as pp = puncts[i];
+        let is i64 as f = cast(i64, pp[0]);
+        if (pfirst_n[f] < 8) { pfirst[f * 8 + pfirst_n[f]] = i; pfirst_n[f] = pfirst_n[f] + 1; }
+        i = i + 1;
+    }
+    one_char = cast(*u8, syscall(9, 0, 4096, 3, 34, -1, 0));
+    c = 0;
+    while (c < 256) { one_char[c * 2] = cast(u8, c); one_char[c * 2 + 1] = cast(u8, 0); c = c + 1; }
     puncts_ready = 1;
 }
 let is i64 as tk_prev_start with mut = 0;
@@ -341,16 +358,19 @@ fn next() as void {
     }
     if (c == 96) { pos = pos + 1; tk = T_TPL; tk_s = "`"; return; }
     if (puncts_ready == 0) { init_puncts(); }
-    let is i64 as i with mut = 0;
-    while (cast(i64, puncts[i]) != 0) {
-        let is *u8 as p = puncts[i];
-        let is i64 as j with mut = 0;
-        while (cast(i64, p[j]) != 0 && at(pos + j) == cast(i64, p[j])) { j = j + 1; }
-        if (cast(i64, p[j]) == 0 && !(i == 20 && is_dig(at(pos + 2)) == 1)) { pos = pos + j; tk = T_P; tk_s = p; return; }
-        i = i + 1;
+    if (c < 128) {
+        let is i64 as q with mut = 0;
+        while (q < pfirst_n[c]) {
+            let is i64 as i = pfirst[c * 8 + q];
+            let is *u8 as p = puncts[i];
+            let is i64 as j with mut = 1;
+            while (cast(i64, p[j]) != 0 && at(pos + j) == cast(i64, p[j])) { j = j + 1; }
+            if (cast(i64, p[j]) == 0 && !(i == 20 && is_dig(at(pos + 2)) == 1)) { pos = pos + j; tk = T_P; tk_s = p; return; }
+            q = q + 1;
+        }
     }
     tk = T_P;
-    tk_s = dupn(cast(*u8, cast(i64, src) + pos), 1);
+    tk_s = cast(*u8, cast(i64, one_char) + c * 2);
     if (c == 64 || c == 35 || c == 92 || c >= 127 || c < 32) { tk_bad_at = tk_start; }
     pos = pos + 1;
 }
@@ -449,10 +469,10 @@ let is i64 as E_BIG with imut = 62;
 let is *u8 as in_first_ptr with mut = cast(*u8, 0);
 fn nn(k as i64) as *N {
     let is *N as n = cast(*N, ja(sizeof(N)));
-    n.k = k; n.op = cast(*u8, 0); n.s = cast(*u8, 0); n.num = 0.0; n.flag = 0; n.st = 0; n.opt = 0; n.is_gen = 0; n.is_async = 0;
-    n.a = cast(*N, 0); n.b = cast(*N, 0); n.c = cast(*N, 0); n.d = cast(*N, 0); n.list = cast(*N, 0); n.next = cast(*N, 0);
+    // The arena's memory is new from the system, zero already (ja_free gives it all back).
+    n.k = k;
     n.ev = in_first_ptr;
-    n.scope = cast(*Scope, 0); n.fnc = cast(*Func, 0); n.outl = 0; n.iife = 0; n.srcs = 0; n.srce = 0; n.pos = tk_start; n.home = 0; n.nocons = 0;
+    n.pos = tk_start;
     return n;
 }
 fn push(parent as *N, tail as *N, x as *N) as *N {

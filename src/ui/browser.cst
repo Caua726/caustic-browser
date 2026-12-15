@@ -371,6 +371,7 @@ fn open(p as *ui.program.Program) as i32 {
     theme.apply(br.a);
     br.win = ui.app.window_open(br.a, 980.0, 730.0);
     if (br.win == 0) { return 0; }
+    jshost.pump_fn = cast(*u8, fn_ptr(_pump));
     ui.app.set_title(br.a, br.win, NAME, ui.len(NAME));
     br.t = ui.app.tree(br.a, br.win);
     br.r = ui.app.router(br.a, br.win);
@@ -2642,11 +2643,35 @@ fn _ctx_chosen(t as *ui.tree.Tree, m as i64, arg as *u8, user as *u8) as void {
 fn run() as void {
     _start_fetching();
     while (ui.host.step(br.hs, 0 - 1) == 1) {
+        _unhold();
         _follow_width();
         _follow_editor();
         _service();
         _follow_view();
+        _unhold();
     }
+}
+
+// A script that runs long: its window still answers the compositor and paints, with what was
+// on the page and a word that scripts are running, while clicks and keys wait for it to end.
+let is i64 as _held with mut = 0;
+fn _pump() as void {
+    if (br.n == 0 || ui.app.window_valid(br.a, br.win) == 0) { return; }
+    if (_held == 0) {
+        _held = 1;
+        ui.app.set_held(br.a, br.win, 1);
+        let is *Doc as d = _doc(br.cur);
+        if (_has_page(d) == 1) { pv.set_busy(br.t, d.view, 1); }
+    }
+    ui.host.step_busy(br.hs);
+}
+fn _unhold() as void {
+    if (_held == 0) { return; }
+    _held = 0;
+    if (ui.app.window_valid(br.a, br.win) == 0) { return; }
+    ui.app.set_held(br.a, br.win, 0);
+    let is *Doc as d = _doc(br.cur);
+    if (_has_page(d) == 1) { pv.set_busy(br.t, d.view, 0); }
 }
 
 fn _release_frame_image(im as *dl.Image) as void { pv.release_image(br.t, im); }
@@ -2681,6 +2706,7 @@ fn _rounds(n as i64) as void {
     let is i64 as k with mut = 0;
     while (k < n) {
         ui.host.step(br.hs, 20);
+        _unhold();
         _follow_width();
         _follow_editor();
         _service();
